@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory)] [string] $SourceRoot,
-  [Parameter(Mandatory)] [ValidateSet('baseline', 'current')] [string] $Prefix
+  [Parameter(Mandatory)] [ValidateSet('baseline', 'current', 'input_only', 'windows_only')] [string] $Prefix
 )
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath $SourceRoot).Path
@@ -12,7 +12,8 @@ if ($LASTEXITCODE -ne 0 -or $actualSource -cne $expectedSource) { throw 'Unexpec
 if ($LASTEXITCODE -ne 0) { throw 'Source must be unchanged before diagnostic instrumentation' }
 
 $expectedTracks = @('30-graphics.ps1', '31-angle.ps1', '32-fonts.ps1')
-if ($Prefix -eq 'current') { $expectedTracks += @('33-input.ps1', '34-windows.ps1') }
+if ($Prefix -in @('current', 'input_only')) { $expectedTracks += '33-input.ps1' }
+if ($Prefix -in @('current', 'windows_only')) { $expectedTracks += '34-windows.ps1' }
 $expectedTracks += @('36-popups.ps1', '37-webview.ps1')
 $evidence = Join-Path $source "pr642-webview-$Prefix"
 New-Item -ItemType Directory -Path $evidence -ErrorAction Stop | Out-Null

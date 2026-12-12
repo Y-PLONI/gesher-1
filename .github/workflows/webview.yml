@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        prefix: [baseline, current]
+        prefix: [input_only, windows_only]
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -69,60 +69,6 @@ jobs:
           name: pr642-diagnostic-webview-${{ matrix.prefix }}-${{ github.run_id }}-a${{ github.run_attempt }}
           path: |
             source/pr642-webview-${{ matrix.prefix }}/
-            source/pr642-source-proof.json
-            source/pr642-diagnostic-owners.json
-          if-no-files-found: warn
-          retention-days: 7
-
-  native-diagnostic:
-    name: DIAGNOSTIC_ONLY Native (windows-2025)
-    if: github.actor == 'palmoni5' && github.ref == 'refs/heads/palmoni5/pr642-diagnostics-20261213'
-    runs-on: windows-2025
-    timeout-minutes: 30
-    steps:
-      - name: Check out the diagnostic harness
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: diagnostic-harness
-          persist-credentials: false
-          sparse-checkout: tools/ci
-
-      - name: Check out the unchanged original integration source
-        uses: actions/checkout@v4
-        with:
-          ref: 1eca17f28418b420f9e667bfc1bead8418395723
-          path: source
-          fetch-depth: 2
-          persist-credentials: false
-
-      - name: Verify and assemble the exact historical supplier bundle
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          python diagnostic-harness/tools/ci/pr642_diagnostic_bundle.py --source-root source
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run the focused native diagnostic
-        shell: pwsh
-        run: |
-          Write-Host 'DIAGNOSTIC_ONLY: this observation does not qualify the PR or required gates'
-          $source = (Resolve-Path -LiteralPath source).Path
-          $runner = Join-Path $source 'tools/ci/Invoke-Pr642NativeDiagnostics.ps1'
-          if (Test-Path -LiteralPath $runner) { throw 'Diagnostic helper already exists in original source' }
-          Copy-Item -LiteralPath diagnostic-harness/tools/ci/Invoke-Pr642NativeDiagnostics.ps1 -Destination $runner
-          Set-Location -LiteralPath $source
-          & $runner -Dir (Join-Path $source 'dist') -EvidenceDirectory (Join-Path $source 'pr642-native') -ExpectedSourceSha '1eca17f28418b420f9e667bfc1bead8418395723'
-          exit $LASTEXITCODE
-
-      - name: Preserve diagnostic text and source identities
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr642-diagnostic-native-windows-2025-${{ github.run_id }}-a${{ github.run_attempt }}
-          path: |
-            source/pr642-native/
             source/pr642-source-proof.json
             source/pr642-diagnostic-owners.json
           if-no-files-found: warn
