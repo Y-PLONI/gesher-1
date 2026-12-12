@@ -128,6 +128,9 @@ foreach ($transactionExe in 'elf_load_transaction_test.exe', 'elf_load_transacti
     A64Run "$a64/$transactionExe" @((NoDrive "$a64/elf-load-transaction-arm64"), '--arm64') 120
   } @('elf_load_transaction_test all passed')
 }
+Check 'arm64: LD_LIBRARY_PATH takes priority over the requesting object RUNPATH' {
+  A64Run "$a64/elf_load_transaction_test.exe" @((NoDrive "$a64/elf-load-transaction-arm64"), '--arm64', '--runpath-environment') 120
+} @('elf_load_transaction_test all passed')
 
 # Read-only relocations are applied before guest constructors execute. This
 # goes through the bounded guest runner and cannot pass with a missing fixture.
@@ -142,6 +145,13 @@ Check 'arm64: an arm64-v8a libc/pthread .so runs its checks through the shim' {
   A64Run "$a64/arm64_elf_test.exe" @((NoDrive "$a64/libc_test_arm64.so"), (NoDrive "$a64"))
 } @('libc_test: all passed', 'sleep contracts: complete', 'arm64_elf_test all passed',
     'Bionic realtime range contracts: all passed', 'Bionic tgkill contracts: all passed')
+
+# Blocking record locks (N36) from translated arm64 guest code: the in-process
+# part of tests/native/record_lock_wait_contract.inc (wakeups, OFD and process
+# ownership, arrival order, EINTR and SA_RESTART through the shim).
+Check 'arm64: blocking record locks (F_SETLKW, F_OFD_SETLKW) from an arm64-v8a .so' {
+  A64Run "$a64/arm64_elf_test.exe" @((NoDrive "$a64/record_lock_wait_test_arm64.so"))
+} @('record_lock_wait: all passed', 'arm64_elf_test all passed')
 
 # bionic's libstdc++.so from a translated guest (tests/native/libstdcxx_test.cc):
 # dlopen/dlsym of every export, operator new/delete crossing malloc/free, and
@@ -169,6 +179,23 @@ try {
     @((NoDrive "$a64/arm64_abi_test.so"), (NoDrive "$a64")) @('Fatal signal 4 (SIGILL)') 132
 } finally {
   Remove-Item Env:GESHER_ARM64_ABI_CRASH -ErrorAction SilentlyContinue
+}
+
+# Code the guest unmapped is gone (N13): a call of it is SIGSEGV, as a jump to
+# any unmapped address is on a device, never a run of the translation made
+# while it was mapped.
+foreach ($gone in @(
+    @('unmapped-code', 'arm64: a guest call of code it unmapped is a SIGSEGV crash report'),
+    @('unmapped-svc', 'arm64: a guest call of code it unmapped with a raw syscall is a SIGSEGV crash report'),
+    @('exec-removed', 'arm64: a guest call of code it made non-executable is a SIGSEGV crash report'))) {
+  $env:GESHER_ARM64_ABI_CRASH = $gone[0]
+  try {
+    A64Crash $gone[1] "$a64/arm64_elf_test.exe" `
+      @((NoDrive "$a64/arm64_abi_test.so"), (NoDrive "$a64")) `
+      @('unmapped code: calling', 'Fatal signal 11 (SIGSEGV)') 139
+  } finally {
+    Remove-Item Env:GESHER_ARM64_ABI_CRASH -ErrorAction SilentlyContinue
+  }
 }
 
 # ADR 0086: the arm64 stand-in libart.so and libdexfile.so for NetEase Yidun's
@@ -261,7 +288,10 @@ if (Test-Path "$a64exec/libexectest.so") {
 # a child that forks, and 120 forks while four threads run translated code.
 Check 'arm64: guest fork, vfork and raw clone make real children; wait4 reports their status' {
   A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-exec", 'arm64-fork-exec', (NoDrive "$a64/arm64-fork-exec")) 300
-} @('arm64_fork_exec all passed', 'fork + execve: the program''s death by SIGTERM is the child''s',
+} @('arm64_fork_exec all passed', 'NETLINK_ROUTE replies and file status are shared across guest fork',
+      'fork + execve: the program''s death by SIGTERM is the child''s',
+    'fork + raw execve system call: the program runs with the pipe as its output',
+    'fork + raw execve of a missing program: -ENOENT',
     'fork + posix_spawn in the child: it starts the program and waits for it')
 # Forks while other threads hold each system call path's locks (and threads
 # start and leave, holding ntdll's loader lock), signals sent at once, a fork
@@ -284,6 +314,12 @@ Check 'arm64: a library constructor forks; the loader works in both processes' {
     'ctor', (NoDrive "$a64/libarm64forkctor.so")) 120
   Remove-Item Env:LD_LIBRARY_PATH
 } @('loader usable after: ok')
+Check 'arm64: a library constructor waits for a thread that forks (#683); the loader works in both processes' {
+  $env:LD_LIBRARY_PATH = NoDrive $a64
+  A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-adversarial", 'arm64-fork-adversarial',
+    'ctorthread', (NoDrive "$a64/libarm64forkctor.so")) 120
+  Remove-Item Env:LD_LIBRARY_PATH
+} @('ctorthread: forks from a thread a constructor waits for: 5 of 5 children ok', 'loader usable after: ok')
 Check 'arm64: a fork while another thread is in a dl_iterate_phdr callback; the child unmaps the reservation' {
   $env:LD_LIBRARY_PATH = NoDrive $a64
   A64Run "$a64/gesher-exec.exe" @('--elf', "$a64/arm64-fork-adversarial", 'arm64-fork-adversarial',

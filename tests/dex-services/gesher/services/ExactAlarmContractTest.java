@@ -711,6 +711,81 @@ public final class ExactAlarmContractTest {
                 check(get(source, "state").toString().equals("RESUMED") && (int)get(source, "exactAlarmSettings") == 0,
                         "Closing Settings restores the live source activity once");
             }
+            // Enrollment uses the same production task cover/result owner, even
+            // when invalid receiver metadata makes the Settings visit cancel.
+            Class<?> adminDialogType = type("DeviceAdminRequests$Dialog");
+            Object adminDialog = java.lang.reflect.Proxy.newProxyInstance(adminDialogType.getClassLoader(),
+                    new Class<?>[]{adminDialogType}, (proxy, method, arguments) -> {
+                        throw new AssertionError("An enrollment without a receiver must never offer activation");
+                    });
+            java.util.ArrayDeque<Runnable> adminQueue = new java.util.ArrayDeque<>();
+            Object adminRequests = make(type("DeviceAdminRequests"), new Class<?>[]{type("PackageManagerService"),
+                    java.util.concurrent.Executor.class, adminDialogType}, h.pm,
+                    (java.util.concurrent.Executor)adminQueue::add, adminDialog);
+            Object previousAdminRequests = get(h.pm, "mDeviceAdminRequests");
+            set(h.pm, "mDeviceAdminRequests", adminRequests);
+            try {
+                order.clear(); delivered.clear();
+                runAs(EXACT_UID, EXACT_PID, () -> {
+                    int result = ((android.app.IActivityTaskManager)h.atm).startActivity(h.thread, EXACT_PKG,
+                            null, new Intent("android.app.action.ADD_DEVICE_ADMIN"), null,
+                            (IBinder)get(source, "token"), "enrollment", 44, 0, null, null);
+                    check(result == ActivityManager.START_SUCCESS, "Actual starter dispatches administrator Settings");
+                });
+                check(adminQueue.size() == 1 && delivered.isEmpty()
+                        && order.indexOf("PauseActivityItem") >= 0 && order.indexOf("StopActivityItem") > order.indexOf("PauseActivityItem"),
+                        "Enrollment remains pending after ordered pause/stop until the Settings visit completes");
+                adminQueue.remove().run();
+                check(delivered.size() == 1 && delivered.get(0).mResultCode == android.app.Activity.RESULT_CANCELED
+                        && delivered.get(0).mRequestCode == 44 && "enrollment".equals(delivered.get(0).mResultWho),
+                        "Invalid enrollment returns cancellation through the actual result route");
+                check(order.indexOf("ResumeActivityItem") > order.indexOf("ActivityResultItem")
+                        && get(source, "state").toString().equals("RESUMED") && (int)get(source, "exactAlarmSettings") == 0,
+                        "Enrollment completion sends result before resume and releases its task cover");
+                order.clear(); delivered.clear();
+                runAs(EXACT_UID, EXACT_PID, () -> {
+                    int result = ((android.app.IActivityTaskManager)h.atm).startActivity(h.thread, EXACT_PKG,
+                            null, new Intent("android.app.role.action.REQUEST_ROLE")
+                                    .putExtra(Intent.EXTRA_ROLE_NAME, "android.app.role.CALL_SCREENING"),
+                            null, (IBinder)get(source, "token"), "role", 45, 0, null, null);
+                    check(result == ActivityManager.START_SUCCESS,
+                            "REQUEST_ROLE without role controller returns START_SUCCESS");
+                });
+                check(delivered.size() == 1 && delivered.get(0).mResultCode == android.app.Activity.RESULT_CANCELED
+                        && delivered.get(0).mRequestCode == 45 && "role".equals(delivered.get(0).mResultWho),
+                        "REQUEST_ROLE delivers RESULT_CANCELED to the requesting activity");
+                order.clear(); delivered.clear();
+                runAs(EXACT_UID, EXACT_PID, () -> {
+                    int result = ((android.app.IActivityTaskManager)h.atm).startActivity(h.thread, EXACT_PKG,
+                            null, new Intent("android.app.role.action.REQUEST_ROLE")
+                                    .putExtra(Intent.EXTRA_ROLE_NAME, "android.app.role.CALL_SCREENING"),
+                            null, (IBinder)get(source, "token"), null, -1, 0, null, null);
+                    check(result == ActivityManager.START_SUCCESS && delivered.isEmpty(),
+                            "REQUEST_ROLE without a request code returns START_SUCCESS and no result");
+                });
+                order.clear(); delivered.clear();
+                runAs(EXACT_UID, EXACT_PID, () -> {
+                    int result = ((android.app.IActivityTaskManager)h.atm).startActivity(h.thread, EXACT_PKG,
+                            null, new Intent("android.app.action.ADD_DEVICE_ADMIN"), null,
+                            null, null, -1, 0, null, null);
+                    check(result == ActivityManager.START_SUCCESS, "Unparented enrollment finishes safely without a launch exception");
+                });
+                check(adminQueue.isEmpty() && delivered.isEmpty()
+                        && get(source, "state").toString().equals("RESUMED") && (int)get(source, "exactAlarmSettings") == 0,
+                        "A direct caller without origin cannot enqueue enrollment or retain a task cover even without NEW_TASK flag");
+                order.clear(); delivered.clear();
+                runAs(EXACT_UID, EXACT_PID, () -> {
+                    int result = ((android.app.IActivityTaskManager)h.atm).startActivity(h.thread, EXACT_PKG,
+                            null, new Intent("android.app.action.ADD_DEVICE_ADMIN").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), null,
+                            (IBinder)get(source, "token"), "new-task-enrollment", 45, 0, null, null);
+                    check(result == ActivityManager.START_SUCCESS, "Parented NEW_TASK enrollment finishes without a launch exception");
+                });
+                check(adminQueue.isEmpty() && delivered.size() == 1
+                        && delivered.get(0).mResultCode == android.app.Activity.RESULT_CANCELED
+                        && delivered.get(0).mRequestCode == 45 && (int)get(source, "exactAlarmSettings") == 0,
+                        "NEW_TASK enrollment reports canceled to its parent without opening UI or retaining a cover");
+            } finally { set(h.pm, "mDeviceAdminRequests", previousAdminRequests); }
+
             // startActivity without a result token still covers the visible activity.
             selection.set(-1); order.clear(); delivered.clear();
             runAs(EXACT_UID, EXACT_PID, () -> {
@@ -1624,7 +1699,12 @@ public final class ExactAlarmContractTest {
         String previous = System.getenv("ANDROID_DATA");
         java.nio.file.Path data = java.nio.file.Files.createTempDirectory("gesher-exact-alarm-contract-");
         android.system.Os.setenv("ANDROID_DATA", data.toString(), true);
-        try { contracts(true); }
+        try {
+            if (args.length == 1 && "settings-lifecycle".equals(args[0])) {
+                try (TestHarness h = new TestHarness(true)) { settingsLifecycle(h); }
+                System.out.println("ExactAlarmContractTest settings lifecycle passed: " + checks + " checks verified");
+            } else { contracts(true); }
+        }
         finally {
             if (previous == null) android.system.Os.unsetenv("ANDROID_DATA");
             else android.system.Os.setenv("ANDROID_DATA", previous, true);

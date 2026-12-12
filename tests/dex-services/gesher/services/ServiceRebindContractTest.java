@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.content.res.CompatibilityInfo;
 import android.os.Binder;
@@ -146,6 +147,13 @@ public final class ServiceRebindContractTest {
         }
         @Override public void onServiceDisconnected(ComponentName name) { disconnected++; }
         @Override public void onBindingDied(ComponentName name) { died++; }
+        void binderDied(IBinder service) throws Exception {
+            // The fixture uses local Binders. Drive LoadedApk's real death
+            // dispatch at its transport boundary, as the remote driver would.
+            Method death = dispatcher.getClass().getDeclaredMethod("death", ComponentName.class, IBinder.class);
+            death.setAccessible(true);
+            death.invoke(dispatcher, SERVICE, service);
+        }
         @Override public void onNullBinding(ComponentName name) {
             check(SERVICE.equals(name), "Wrong service identity in null callback"); nulls++;
             if (onNull != null) try { onNull.run(); }
@@ -161,13 +169,16 @@ public final class ServiceRebindContractTest {
         final IActivityManager am;
         AppThread thread = new AppThread();
         final Object atm;
+        final Object pm;
+        final ApkPackage owner;
         Object process;
         int pid = PID;
         @SuppressWarnings("unchecked")
         Harness() throws Exception {
             Class<?> pmType = type("PackageManagerService"), atmType = type("ActivityTaskManagerService");
             Class<?> processType = type("ActivityTaskManagerService$ProcessRecord");
-            Object pm = construct(pmType, new Class<?>[]{Collection.class}, List.of(code()));
+            owner = code();
+            pm = construct(pmType, new Class<?>[]{Collection.class}, List.of(owner));
             atm = construct(atmType, new Class<?>[]{pmType}, pm);
             Object implementation = construct(type("ActivityManagerService"), new Class<?>[]{atmType,
                     pmType, type("NotificationManagerService")}, atm, pm, null);
@@ -259,6 +270,10 @@ public final class ServiceRebindContractTest {
                     new Intent(action).setComponent(SERVICE), null, connection.callback,
                     (long) Context.BIND_AUTO_CREATE, OWNER, 0) == 1, "External client did not bind"));
         }
+        void unbindFrom(int clientPid, Connection connection) throws Exception {
+            asCaller(clientPid, () -> check(am.unbindService(connection.callback),
+                    "External client could not release its binding"));
+        }
         @SuppressWarnings("unchecked")
         void clientDied(Object record) throws Exception {
             ((List<Object>) get(atm, "mProcesses")).remove(record);
@@ -269,6 +284,33 @@ public final class ServiceRebindContractTest {
         void forceStopBindings() throws Exception {
             Method stop = services.getClass().getDeclaredMethod("stopPackage", String.class);
             stop.setAccessible(true); stop.invoke(services, OWNER);
+        }
+        /** The package manager's component-disable notification for this service. */
+        @SuppressWarnings("unchecked")
+        void disableService() throws Exception {
+            Method enabled = ApkPackage.class.getDeclaredMethod("setComponentEnabledState", String.class, int.class);
+            enabled.setAccessible(true);
+            enabled.invoke(owner, SERVICE.getClassName(), PackageManager.COMPONENT_ENABLED_STATE_DISABLED);
+            Class<?> changeType = type("PackageManagerService$EnabledChange");
+            Object change = construct(changeType, new Class<?>[]{ApkPackage.class}, owner);
+            ((List<String>) get(change, "components")).add(SERVICE.getClassName());
+            Method cleanup = services.getClass().getDeclaredMethod("cleanupDisabledPackageComponents", changeType);
+            cleanup.setAccessible(true); cleanup.invoke(services, change);
+        }
+        /** The enabled state is persisted for the package: return it to the manifest default. */
+        void restoreServiceEnabledState() throws Exception {
+            Method enabled = ApkPackage.class.getDeclaredMethod("setComponentEnabledState", String.class, int.class);
+            enabled.setAccessible(true);
+            enabled.invoke(owner, SERVICE.getClassName(), PackageManager.COMPONENT_ENABLED_STATE_DEFAULT);
+        }
+        /** Replace the installed code, then let the service's next lifetime check see it. */
+        @SuppressWarnings("unchecked")
+        void replaceCodeAndReconsider() throws Exception {
+            Object record = ((Map<?, ?>) get(services, "mServices")).get(SERVICE);
+            check(record != null, "No running service record to reconsider");
+            ((Map<String, ApkPackage>) get(pm, "mPackages")).put(OWNER, code());
+            Method reconsider = services.getClass().getDeclaredMethod("maybeBringDown", record.getClass());
+            reconsider.setAccessible(true); reconsider.invoke(services, record);
         }
     }
 
@@ -335,15 +377,24 @@ public final class ServiceRebindContractTest {
         h.unbind(last); h.acknowledge(2, false); h.stop();
     }
 
-    private static void independentIntents() throws Exception {
+    private static void independentIntents(boolean nullBinding) throws Exception {
         Harness h = new Harness();
         Connection one = new Connection(Runnable::run), keeper = new Connection(Runnable::run);
-        h.bind(one, "one", Context.BIND_AUTO_CREATE); IBinder first = new Binder(); h.publish(0, first);
-        h.bind(keeper, "keeper", Context.BIND_AUTO_CREATE); IBinder other = new Binder(); h.publish(1, other);
+        h.bind(one, "one", Context.BIND_AUTO_CREATE);
+        IBinder first = nullBinding ? null : new Binder();
+        h.publish(0, first);
+        if (nullBinding) one.nullOnce();
+        h.bind(keeper, "keeper", Context.BIND_AUTO_CREATE);
+        IBinder other = new Binder();
+        h.publish(1, other);
         h.unbind(one); h.acknowledge(0, true);
         Connection next = new Connection(Runnable::run); h.bind(next, "one", 0);
-        check(next.value == first && keeper.value == other && h.thread.binds.size() == 3
-                        && h.thread.binds.get(2).rebind && h.thread.stops == 0,
+        if (nullBinding) next.nullOnce();
+        else check(next.value == first && next.connected == 1,
+                "Rebind did not receive the retained Binder for its Intent");
+        check(keeper.value == other && keeper.connected == 1 && keeper.nulls == 0
+                        && h.thread.binds.size() == 3 && h.thread.binds.get(2).rebind
+                        && h.thread.stops == 0,
                 "An independent auto-create binding did not preserve the service and per-intent Binder");
         h.unbind(next); h.acknowledge(1, false); h.unbind(keeper);
         check(h.thread.stops == 1 && h.connections() == 0, "Last independent binding did not destroy service");
@@ -367,6 +418,57 @@ public final class ServiceRebindContractTest {
         check(h.thread.binds.size() == 3 && h.thread.binds.get(2).rebind,
                 "Synchronous onUnbind acknowledgement was lost");
         h.unbind(after); h.stop();
+    }
+
+    private static void cancelDuringPublication() throws Exception {
+        for (boolean publishNull : new boolean[]{false, true}) {
+            Harness h = new Harness();
+            h.start();
+            Connection first = new Connection(Runnable::run), canceled = new Connection(Runnable::run);
+            Connection replacement = new Connection(Runnable::run);
+            Operation replace = () -> {
+                h.unbind(canceled);
+                h.bind(replacement, "publish-cancel", Context.BIND_AUTO_CREATE);
+            };
+            first.onConnected = replace;
+            first.onNull = replace;
+            h.bind(first, "publish-cancel", Context.BIND_AUTO_CREATE);
+            h.bind(canceled, "publish-cancel", Context.BIND_AUTO_CREATE);
+            IBinder value = publishNull ? null : new Binder();
+            h.publish(0, value);
+            check(canceled.connected == 0 && canceled.nulls == 0,
+                    "Published a cached result to a client removed during delivery");
+            if (publishNull) replacement.nullOnce();
+            else check(replacement.connected == 1 && replacement.value == value,
+                    "Replacement did not receive the live Binder");
+            check(h.thread.binds.size() == 1, "Reentrant bind should use the live publication");
+            h.unbind(first);
+            h.unbind(replacement);
+            h.stop();
+        }
+    }
+
+    private static void replaceProcessDuringPublication() throws Exception {
+        Harness h = new Harness();
+        AppThread client = new AppThread();
+        int clientPid = PID + 100;
+        h.clientProcess(clientPid, client);
+        Connection first = new Connection(Runnable::run), second = new Connection(Runnable::run);
+        Connection trigger = new Connection(Runnable::run);
+        IBinder old = new Binder(), replacement = new Binder();
+        first.onConnected = () -> {
+            first.onConnected = null;
+            h.restartProcess();
+            h.bind(trigger, "publish-generation", Context.BIND_AUTO_CREATE);
+            h.publish(0, replacement);
+        };
+        h.bindFrom(clientPid, client, first, "publish-generation");
+        h.bindFrom(clientPid, client, second, "publish-generation");
+        h.publish(0, old);
+        check(second.connected == 1 && second.value == replacement && second.nulls == 0,
+                "Retired process publication overwrote the replacement Binder");
+        check(trigger.connected == 1 && trigger.value == replacement,
+                "Replacement process did not publish to its new binding");
     }
 
     private static void orderedCalls() throws Exception {
@@ -570,6 +672,66 @@ public final class ServiceRebindContractTest {
         h.unbind(second);
     }
 
+    private static void retainedAcrossServiceDeath() throws Exception {
+        for (boolean published : List.of(true, false)) {
+            Harness h = new Harness();
+            int clientPid = PID + 100;
+            AppThread client = new AppThread();
+            h.clientProcess(clientPid, client);
+            Connection existing = new Connection(Runnable::run);
+            h.bindFrom(clientPid, client, existing, "provider-death");
+            if (published) h.publish(0, new Binder());
+
+            h.restartProcess();
+            check(existing.nulls == 0 && existing.died == 0,
+                    "Recovering service reported a null publication or terminal binding death");
+            check(h.connections() == 1, "Service-process death lost the surviving client");
+            Connection trigger = new Connection(Runnable::run);
+            h.bind(trigger, "provider-death", Context.BIND_AUTO_CREATE);
+            check(h.thread.binds.size() == 1 && !h.thread.binds.get(0).rebind,
+                    "Replacement service did not receive a fresh onBind");
+            IBinder replacement = new Binder();
+            h.publish(0, replacement);
+            check(existing.value == replacement && existing.connected == (published ? 2 : 1)
+                            && existing.nulls == 0 && existing.died == 0,
+                    "Replacement publication did not reach the existing client");
+            h.asCaller(clientPid, () -> check(h.am.unbindService(existing.callback),
+                    "Surviving external connection could not unbind"));
+            h.unbind(trigger);
+        }
+    }
+
+    private static void repeatedPublication() throws Exception {
+        for (boolean publishNull : List.of(false, true)) {
+            Harness h = new Harness();
+            h.start();
+            Connection first = new Connection(Runnable::run);
+            h.bind(first, "cached", Context.BIND_AUTO_CREATE);
+            IBinder original = publishNull ? null : new Binder();
+            IBinder duplicate = publishNull ? new Binder() : null;
+            h.publish(0, original);
+            h.publish(0, duplicate);
+            if (publishNull) first.nullOnce();
+            else check(first.connected == 1 && first.value == original && first.nulls == 0
+                            && first.disconnected == 0,
+                    "Repeated publication replaced an active cached Binder");
+            h.unbind(first);
+            h.acknowledge(0, true);
+            h.publish(0, duplicate);
+
+            Connection rebound = new Connection(Runnable::run);
+            h.bind(rebound, "cached", Context.BIND_AUTO_CREATE);
+            check(h.thread.binds.size() == 2 && h.thread.binds.get(1).rebind,
+                    "Cached publication did not preserve onRebind");
+            if (publishNull) rebound.nullOnce();
+            else check(rebound.connected == 1 && rebound.value == original && rebound.nulls == 0,
+                    "Later bind did not receive the first publication");
+            h.unbind(rebound);
+            h.acknowledge(1, false);
+            h.stop();
+        }
+    }
+
     private static void restarted() throws Exception {
         Harness h = new Harness(); h.start();
         Connection oldClient = new Connection(Runnable::run); h.bind(oldClient, "restart", Context.BIND_AUTO_CREATE);
@@ -583,13 +745,122 @@ public final class ServiceRebindContractTest {
         h.unbind(freshClient); h.acknowledge(0, false); h.stop();
     }
 
+    private static void recoveringProcessDeath() throws Exception {
+        Harness h = new Harness();
+        h.start();
+        int clientPid = PID + 100;
+        AppThread client = new AppThread();
+        h.clientProcess(clientPid, client);
+        Connection active = new Connection(Runnable::run);
+        Connection pending = new Connection(Runnable::run);
+        Connection nullBinding = new Connection(Runnable::run);
+        h.bindFrom(clientPid, client, active, "active");
+        h.bindFrom(clientPid, client, pending, "pending");
+        h.bindFrom(clientPid, client, nullBinding, "null");
+        IBinder old = new Binder();
+        h.publish(0, old);
+        h.publish(2, null);
+        nullBinding.nullOnce();
+
+        h.restartProcess();
+        check(active.nulls == 0 && active.died == 0 && active.disconnected == 0,
+                "Recoverable process death fabricated a binding callback");
+        check(pending.nulls == 0 && pending.died == 0 && pending.connected == 0,
+                "Process death published an onBind result before the service had one");
+        nullBinding.nullOnce();
+        active.binderDied(old);
+        check(active.disconnected == 1, "Binder death did not disconnect the surviving client");
+        h.unbindFrom(clientPid, nullBinding);
+
+        Connection wake = new Connection(Runnable::run);
+        h.bind(wake, "active", Context.BIND_AUTO_CREATE);
+        check(h.thread.binds.size() == 2 && !h.thread.binds.get(0).rebind
+                        && !h.thread.binds.get(1).rebind,
+                "Restart did not bind the two retained intent bindings anew");
+        IBinder fresh = new Binder();
+        h.publish(0, fresh);
+        active.binderDied(old);
+        check(active.value == fresh && active.connected == 2 && active.disconnected == 1
+                        && active.nulls == 0 && active.died == 0,
+                "Surviving binding did not reconnect exactly once");
+        h.publish(1, null);
+        pending.nullOnce();
+        h.unbindFrom(clientPid, active);
+        h.unbindFrom(clientPid, pending);
+        h.unbind(wake);
+        h.stop();
+    }
+
+    private static void terminalProcessDeath(String cause, boolean binderDiedFirst) throws Exception {
+        Harness h = new Harness();
+        h.start();
+        int clientPid = PID + 100;
+        AppThread client = new AppThread();
+        Object clientRecord = h.clientProcess(clientPid, client);
+        Connection active = new Connection(Runnable::run);
+        Connection pending = new Connection(Runnable::run);
+        h.bindFrom(clientPid, client, active, "active");
+        h.bindFrom(clientPid, client, pending, "pending");
+        IBinder old = new Binder();
+        h.publish(0, old);
+        if (binderDiedFirst) {
+            active.binderDied(old);
+            check(active.disconnected == 1 && active.died == 0,
+                    "Binder death alone announced terminal invalidation");
+        }
+        try {
+            switch (cause) {
+                case "force-stop" -> h.forceStopBindings();
+                case "component-disabled" -> h.disableService();
+                case "stale-code" -> h.replaceCodeAndReconsider();
+                case "exit" -> {
+                    set(h.process, "exiting", true);
+                    h.restartProcess();
+                }
+                default -> throw new IllegalArgumentException(cause);
+            }
+
+            if (cause.equals("stale-code")) {
+                // The fixture's clients belong to the replaced package too, whose processes an
+                // update retires; maybeBringDown must still stop the stale instance and drop
+                // its record so the new code starts a fresh one.
+                check(h.thread.stops == 1 && !((Map<?, ?>) get(h.services, "mServices")).containsKey(SERVICE),
+                        "Stale service code was not stopped and removed by maybeBringDown");
+                h.clientDied(clientRecord);
+                check(h.connections() == 0, "Client death retained a stale binding registration");
+                return;
+            }
+            active.binderDied(old);
+            check(active.disconnected == 1 && active.died == 1 && active.nulls == 0,
+                    "Terminal service death did not disconnect and invalidate a published binding");
+            check(pending.connected == 0 && pending.disconnected == 0 && pending.died == 1
+                            && pending.nulls == 0,
+                    "Terminal service death fabricated an onBind result for a pending binding");
+            h.unbindFrom(clientPid, active);
+            check(h.connections() == 1, "Unbind retained a terminal binding registration");
+            h.clientDied(clientRecord);
+            check(h.connections() == 0, "Client death retained a terminal binding registration");
+        } finally {
+            // The later cases install the same package and must find its service enabled.
+            if (cause.equals("component-disabled")) h.restoreServiceEnabledState();
+        }
+    }
+
     public static int contracts(boolean realBinder, String scenario) throws Exception {
         binder = realBinder; checks = 0;
         if (scenario.equals("all") || scenario.equals("retained")) retained();
+        if (scenario.equals("all") || scenario.equals("retained") || scenario.equals("publication")) {
+            repeatedPublication();
+            cancelDuringPublication();
+            replaceProcessDuringPublication();
+        }
         if (scenario.equals("all") || scenario.equals("declined")) declined();
         if (scenario.equals("all") || scenario.equals("delayed")) delayed(false);
         if (scenario.equals("all") || scenario.equals("null")) delayed(true);
-        if (scenario.equals("all") || scenario.equals("intents")) independentIntents();
+        if (scenario.equals("all") || scenario.equals("intents")) {
+            independentIntents(false);
+            independentIntents(true);
+        }
         if (scenario.equals("all") || scenario.equals("reentrant")) reentrant();
         if (scenario.equals("all") || scenario.equals("ordered")) orderedCalls();
         if (scenario.equals("all") || scenario.equals("ordered-destroyed")) orderedDestruction();
@@ -597,10 +868,19 @@ public final class ServiceRebindContractTest {
         if (scenario.equals("all") || scenario.equals("failed-local")) failedLocalDispatch();
         if (scenario.equals("all") || scenario.equals("interleaved")) interleavedAcknowledgements();
         if (scenario.equals("all") || scenario.equals("client-death")) externalClientDeath();
+        if (scenario.equals("all") || scenario.equals("process-death")) retainedAcrossServiceDeath();
         if (scenario.equals("all") || scenario.equals("force-stop")) forceStopQueued();
         if (scenario.equals("all") || scenario.equals("retired")) retiredQueued();
         if (scenario.equals("all") || scenario.equals("destroyed")) destroyed();
         if (scenario.equals("all") || scenario.equals("restarted")) restarted();
+        if (scenario.equals("all") || scenario.equals("process-death")) {
+            recoveringProcessDeath();
+            terminalProcessDeath("exit", false);
+            terminalProcessDeath("exit", true);
+            terminalProcessDeath("force-stop", false);
+            terminalProcessDeath("component-disabled", false);
+            terminalProcessDeath("stale-code", false);
+        }
         check(checks > 0, "No service rebind scenario selected");
         System.out.println("Service rebinding contracts passed: " + checks
                 + " checks; cached/null Binders, true/false/delayed acknowledgements, reentry, ordering, cleanup and restart");

@@ -8,12 +8,20 @@
 // and PTHREAD_RWLOCK_INITIALIZER are all-zero, and the recursive / error-check
 // mutex initializers put the type in bits 14-15 of the first word.
 //
+// A mutex keeps bionic's own layout (pthread_mutex.cpp), because code with its
+// own copy of bionic's mutex functions (Appdome's loader, #683) locks the same
+// objects it passes to pthread_cond_wait here: the lock state is in that first
+// word with the type, and the owner's thread id in the second.
+//
 // All entry points are System V (BIONIC_SYSV), as the .so calls them.
 
 #include "shim_internal.h"
 #include "pthread_cleanup.h"
 
+#include <linux/futex.h>
 #include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <windows.h>
 
 #include <atomic>
@@ -31,6 +39,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <gesher/clocks.h>
 #include <gesher/elf_loader.h>
 #include <gesher/fork.h>
 
@@ -51,15 +60,41 @@ bool FutexWait(Word* w, int32_t expected, DWORD ms = INFINITE) {
   int32_t cmp = expected;
   return InterruptibleAddressWait(reinterpret_cast<volatile void*>(w), &cmp, sizeof(int32_t), ms);
 }
+// Threads in a futex system call on a word (compat/posix syscall.cc): code
+// with its own copy of part of bionic's mutex functions waits there.
+using FutexWakeSyscallWaitersFn = long (*)(volatile int*, int);
+FutexWakeSyscallWaitersFn FutexWakeSyscallWaiters() {
+  static const auto wake = reinterpret_cast<FutexWakeSyscallWaitersFn>(reinterpret_cast<void*>(
+      GetProcAddress(GetModuleHandleW(nullptr), "gesher_futex_wake_syscall_waiters_v1")));
+  return wake;
+}
+// Wakes the waits above and the threads in a futex system call on the same
+// word, as one Linux futex would.
 void FutexWake(Word* w, bool all) {
   if (all) {
     WakeByAddressAll(reinterpret_cast<void*>(w));
   } else {
     WakeByAddressSingle(reinterpret_cast<void*>(w));
   }
+  if (FutexWakeSyscallWaitersFn wake = FutexWakeSyscallWaiters()) {
+    wake(reinterpret_cast<volatile int*>(w), all ? INT_MAX : 1);
+  }
 }
 
-int32_t SelfTid() { return static_cast<int32_t>(GetCurrentThreadId()); }
+int WakePthreadWord(Word* w, bool all, bool shared) {
+  if (!shared) {
+    FutexWake(w, all);
+    return 0;
+  }
+  const int saved_errno = errno;
+  const long result = ::syscall(SYS_futex, reinterpret_cast<volatile int*>(w),
+                                FUTEX_WAKE, all ? INT_MAX : 1, nullptr, nullptr, 0);
+  const int error = result < 0 ? errno : 0;
+  errno = saved_errno;
+  return error;
+}
+
+int32_t SelfTid() { return static_cast<int32_t>(gettid()); }
 
 // --- thread-exit work: key destructors and C++ thread_local destructors ----
 
@@ -82,6 +117,7 @@ thread_local uint64_t t_key_generations[kKeysMax] = {};
 struct ThreadAtExit {
   void (BIONIC_SYSV* dtor)(void*);
   void* obj;
+  elf::Library* owner;
 };
 thread_local std::vector<ThreadAtExit>* t_thread_atexit = nullptr;
 thread_local CleanupStack t_cleanups;
@@ -93,6 +129,7 @@ void RunThreadAtExit() {
     ThreadAtExit e = t_thread_atexit->back();
     t_thread_atexit->pop_back();
     e.dtor(e.obj);
+    elf::ReleaseLifetimePin(e.owner);
   }
   delete t_thread_atexit;
   t_thread_atexit = nullptr;
@@ -403,22 +440,26 @@ int ThreadAttributes(bionic_pthread_t thread, bionic_pthread_attr_t* attr, bool 
 }
 
 // --- mutex -----------------------------------------------------------------
-// Word 0: bionic's type bits (14-15); word 1: the lock (0 free, 1 locked,
-// 2 locked with waiters); word 2: the owner's tid; word 3: recursion count.
+// Bionic's layout (pthread_mutex.cpp, LP64): word 0 is the state, bits 0-1 the
+// lock (0 free, 1 locked, 2 locked with waiters), bits 2-12 how many more times
+// the owner holds a recursive mutex, bit 13 process-shared, bits 14-15 the
+// type; word 1 is the owner's tid for the recursive and error-check types.
 
 // Types: 0 normal, 1 recursive, 2 error-check (bionic's PTHREAD_MUTEX_*).
 constexpr int kMutexNormal = 0, kMutexRecursive = 1;
+constexpr int32_t kMutexStateMask = 3, kMutexLocked = 1, kMutexContended = 2;
+constexpr int32_t kMutexCounterOne = 1 << 2, kMutexCounterMask = 0x7ff << 2;
+constexpr int32_t kMutexSharedMask = 1 << 13, kMutexTypeMask = 3 << 14;
 
-int MutexType(bionic_pthread_mutex_t* m) { return (W(m, 0)->load() >> 14) & 3; }
+Word* MutexState(bionic_pthread_mutex_t* m) { return W(m, 0); }
+Word* MutexOwner(bionic_pthread_mutex_t* m) { return W(m, 1); }
+int MutexType(bionic_pthread_mutex_t* m) { return (MutexState(m)->load() >> 14) & 3; }
+constexpr int64_t kMutexAttrShared = 1 << 4;
 
-void LockWord(Word* s) {
-  int32_t c = 0;
-  if (s->compare_exchange_strong(c, 1, std::memory_order_acquire)) return;
-  if (c != 2) c = s->exchange(2, std::memory_order_acquire);
-  while (c != 0) {
-    FutexWait(s, 2);
-    c = s->exchange(2, std::memory_order_acquire);
-  }
+int SetSharedAttr(int64_t* attr, int value, int64_t mask) {
+  if (value != 0 && value != 1) return kEINVAL;
+  *attr = (*attr & ~mask) | (value == 1 ? mask : 0);
+  return 0;
 }
 
 // Android permits a null pthread deadline (an unbounded wait). Mutexes and
@@ -444,51 +485,237 @@ bool WaitWordUntil(Word* s, int32_t expected, const LinuxTimespec* abstime, bool
   }
 }
 
-// Like LockWord, with Android's immediate-acquisition/validation order.
-int LockWordTimed(Word* s, const LinuxTimespec* abstime, bool monotonic) {
-  int32_t c = 0;
-  if (s->compare_exchange_strong(c, 1, std::memory_order_acquire)) return 0;
+int WaitPthreadWord(Word* word, int32_t expected, const LinuxTimespec* abstime,
+                    bool monotonic, bool shared) {
+  if (!shared) return WaitWordUntil(word, expected, abstime, monotonic) ? 0 : kETIMEDOUT;
+
+  timespec deadline{};
+  if (abstime != nullptr) {
+    deadline.tv_sec = abstime->tv_sec;
+    deadline.tv_nsec = static_cast<long>(abstime->tv_nsec);
+  }
+  int operation = FUTEX_WAIT_BITSET;
+  if (!monotonic) operation |= FUTEX_CLOCK_REALTIME;
+  const int saved_errno = errno;
+  auto* interrupt = AttachSignalInterrupt();
+  const long result = ::syscall(SYS_futex, reinterpret_cast<volatile int*>(word), operation,
+                                expected, abstime == nullptr ? nullptr : &deadline, nullptr,
+                                static_cast<int>(FUTEX_BITSET_MATCH_ANY));
+  const int error = result < 0 ? errno : 0;
+  if (interrupt != nullptr) {
+    DetachSignalInterrupt();
+    DeliverAfterInterrupt();
+  }
+  errno = saved_errno;
+  // The pthread callers recheck their state after a changed word or signal.
+  // A condition variable may return successfully after a spurious wake.
+  return error == kEAGAIN || error == kEINTR ? 0 : error;
+}
+
+// Nonnegative progress counts arrivals. Negative progress counts the members
+// leaving a completed round. One word prevents an arrival from joining a
+// round that advanced from collecting to releasing while that caller waited.
+struct Barrier {
+  uint32_t count;
+  bool shared;
+  Word progress;
+};
+static_assert(sizeof(Barrier) <= sizeof(bionic_pthread_barrier_t));
+static_assert(alignof(Barrier) <= alignof(bionic_pthread_barrier_t));
+static_assert(Word::is_always_lock_free);
+
+Barrier& AsBarrier(bionic_pthread_barrier_t* barrier) {
+  return *reinterpret_cast<Barrier*>(barrier);
+}
+
+void WaitBarrierProgress(Word* progress, int32_t observed, bool shared) {
+  if (!shared) {
+    FutexWait(progress, observed);
+    return;
+  }
+  // A bounded wait also lets us observe progress if opening the Windows
+  // wake queue fails. The barrier state itself is in the shared memory.
+  const int64_t now = gesher::MonotonicNanos();
+  constexpr int64_t kSecond = 1000000000;
+  const LinuxTimespec deadline{now / kSecond + 1, now % kSecond};
+  const int error = WaitPthreadWord(progress, observed, &deadline, true, true);
+  if (error != 0 && error != kETIMEDOUT) Sleep(1);
+}
+
+// Takes a free mutex as bionic's NormalMutexLock and RecursiveOrErrorcheck-
+// MutexWait do: the type and shared bits stay, and the counter is zero while
+// it is free. Returns 0, kETIMEDOUT or a shared wait's error.
+int AcquireMutexState(Word* s, const LinuxTimespec* abstime, bool monotonic) {
+  int32_t old_state = s->load(std::memory_order_relaxed);
+  const int32_t kind = old_state & (kMutexTypeMask | kMutexSharedMask);
+  const int32_t unlocked = kind, locked = kind | kMutexLocked, contended = kind | kMutexContended;
+  // A process-shared mutex waits through the shared futex transport.
+  const bool shared = (kind & kMutexSharedMask) != 0;
+  int32_t expected = unlocked;
+  if (s->compare_exchange_strong(expected, locked, std::memory_order_acquire)) return 0;
   int result = CheckPthreadDeadline(abstime);
   if (result != 0) return result;
-  if (c != 2) c = s->exchange(2, std::memory_order_acquire);
-  while (c != 0) {
-    if (!WaitWordUntil(s, 2, abstime, monotonic)) return kETIMEDOUT;
-    c = s->exchange(2, std::memory_order_acquire);
+  if ((kind & kMutexTypeMask) == 0) {
+    // A normal mutex: whoever finds it free after marking it contended owns it.
+    while (s->exchange(contended, std::memory_order_acquire) != unlocked) {
+      if (int error = WaitPthreadWord(s, contended, abstime, monotonic, shared)) return error;
+    }
+    return 0;
   }
-  return 0;
+  old_state = s->load(std::memory_order_relaxed);
+  for (;;) {
+    if ((old_state & kMutexStateMask) == 0) {
+      // Free: take it, still marked contended since others may be waiting.
+      if (s->compare_exchange_weak(old_state, contended, std::memory_order_acquire)) return 0;
+      continue;
+    }
+    if ((old_state & kMutexStateMask) == kMutexLocked) {
+      const int32_t marked = (old_state & ~kMutexStateMask) | kMutexContended;
+      if (!s->compare_exchange_weak(old_state, marked, std::memory_order_relaxed)) continue;
+      old_state = marked;
+    }
+    if (int error = WaitPthreadWord(s, old_state, abstime, monotonic, shared)) return error;
+    old_state = s->load(std::memory_order_relaxed);
+  }
 }
 
-void UnlockWord(Word* s) {
-  if (s->fetch_sub(1, std::memory_order_release) != 1) {
-    s->store(0, std::memory_order_release);
-    FutexWake(s, false);
+// Releases the state taken above, waking one waiter if it was contended.
+void ReleaseMutexState(Word* s) {
+  const int32_t kind = s->load(std::memory_order_relaxed) & (kMutexTypeMask | kMutexSharedMask);
+  if ((s->exchange(kind, std::memory_order_release) & kMutexStateMask) == kMutexContended) {
+    // The state is released whatever the wake reports: a caller told otherwise
+    // would go on as if it still held the lock. Bionic ignores the wake too.
+    (void)WakePthreadWord(s, false, (kind & kMutexSharedMask) != 0);
   }
 }
 
-// The part of lock/trylock/timedlock before taking the word: recursion and
-// error checks. Returns -1 to go on and take the word, else the result.
-int MutexPreLock(bionic_pthread_mutex_t* m) {
+// The part of lock/trylock/timedlock before taking the state: recursion and
+// error checks. Returns -1 to go on and take the state, else the result.
+int MutexPreLock(bionic_pthread_mutex_t* m, bool trylock) {
   int type = MutexType(m);
   if (type == kMutexNormal) return -1;
-  if (W(m, 2)->load(std::memory_order_relaxed) == SelfTid()) {
-    if (type == kMutexRecursive) {
-      W(m, 3)->fetch_add(1, std::memory_order_relaxed);
-      return 0;
-    }
-    return kEDEADLK;
-  }
-  return -1;
+  if (MutexOwner(m)->load(std::memory_order_relaxed) != SelfTid()) return -1;
+  if (type != kMutexRecursive) return trylock ? kEBUSY : kEDEADLK;
+  Word* s = MutexState(m);
+  if ((s->load(std::memory_order_relaxed) & kMutexCounterMask) == kMutexCounterMask) return kEAGAIN;
+  s->fetch_add(kMutexCounterOne, std::memory_order_relaxed);
+  return 0;
 }
 void MutexTaken(bionic_pthread_mutex_t* m) {
   if (MutexType(m) == kMutexNormal) return;
-  W(m, 2)->store(SelfTid(), std::memory_order_relaxed);
-  W(m, 3)->store(1, std::memory_order_relaxed);
+  MutexOwner(m)->store(SelfTid(), std::memory_order_relaxed);
+}
+
+// --- priority-inheritance mutexes (PTHREAD_PRIO_INHERIT) ---------------------
+// Bionic's LP64 layout (pthread_mutex.cpp): word 0 is PI_MUTEX_STATE (type 3
+// in bits 14-15); then the PIMutex: the type and process-shared bytes, a
+// 16-bit recursion counter, and the owner word at byte 8 that the kernel's
+// PI futex operations own: the owner's TID, FUTEX_WAITERS, FUTEX_OWNER_DIED.
+constexpr int32_t kPiMutexState = 3 << 14;
+constexpr int64_t kMutexAttrProtocolInherit = 1 << 5;  // MUTEXATTR_PROTOCOL_MASK
+struct PiMutex {
+  uint8_t type;
+  bool shared;
+  uint16_t counter;
+  Word owner;
+};
+static_assert(sizeof(PiMutex) == 8 && alignof(PiMutex) == 4);
+
+bool IsPiMutex(bionic_pthread_mutex_t* m) {
+  return MutexState(m)->load(std::memory_order_relaxed) == kPiMutexState;
+}
+PiMutex& AsPiMutex(bionic_pthread_mutex_t* m) {
+  return *reinterpret_cast<PiMutex*>(reinterpret_cast<char*>(m) + 4);
+}
+
+int PiMutexTryLock(PiMutex& mutex) {
+  const int32_t tid = SelfTid();
+  int32_t old_owner = 0;
+  if (mutex.owner.compare_exchange_strong(old_owner, tid, std::memory_order_acquire,
+                                          std::memory_order_relaxed)) {
+    return 0;
+  }
+  if (tid != (old_owner & FUTEX_TID_MASK)) return kEBUSY;
+  if (mutex.type == kMutexNormal) return kEBUSY;
+  if (mutex.type != kMutexRecursive) return kEDEADLK;
+  if (mutex.counter == 0xffff) return kEAGAIN;
+  ++mutex.counter;
+  return 0;
+}
+
+// Bionic's __futex_pi_lock_ex: FUTEX_LOCK_PI2 on the monotonic clock, a
+// realtime deadline converted to it once. The kernel restarts FUTEX_LOCK_PI
+// after a signal handler; so does this, after the handler runs.
+int PiMutexTimedLock(PiMutex& mutex, const LinuxTimespec* abstime, bool monotonic) {
+  int result = PiMutexTryLock(mutex);
+  if (result != kEBUSY) return result;
+  timespec deadline{};
+  if (abstime != nullptr) {
+    if (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000) return kEINVAL;
+    __int128 nanos = static_cast<__int128>(abstime->tv_sec) * 1000000000 + abstime->tv_nsec;
+    if (!monotonic) {
+      timespec realtime{};
+      clock_gettime(CLOCK_REALTIME, &realtime);
+      nanos += static_cast<__int128>(gesher::MonotonicNanos()) -
+               (static_cast<__int128>(realtime.tv_sec) * 1000000000 + realtime.tv_nsec);
+    }
+    if (nanos < 0) return kETIMEDOUT;
+    deadline.tv_sec = static_cast<time_t>(nanos / 1000000000);
+    deadline.tv_nsec = static_cast<long>(nanos % 1000000000);
+  }
+  const int operation = FUTEX_LOCK_PI2 | (mutex.shared ? 0 : FUTEX_PRIVATE_FLAG);
+  const int saved_errno = errno;
+  for (;;) {
+    auto* interrupt = AttachSignalInterrupt();
+    const long locked = ::syscall(SYS_futex, reinterpret_cast<volatile int*>(&mutex.owner),
+                                  operation, 0, abstime == nullptr ? nullptr : &deadline, nullptr, 0);
+    const int error = locked < 0 ? errno : 0;
+    if (interrupt != nullptr) {
+      DetachSignalInterrupt();
+      DeliverAfterInterrupt();
+    }
+    if (error == kEINTR) continue;
+    errno = saved_errno;
+    return error;
+  }
+}
+
+int PiMutexUnlock(PiMutex& mutex) {
+  const int32_t tid = SelfTid();
+  int32_t old_owner = tid;
+  if (mutex.type == kMutexNormal) {
+    if (mutex.owner.compare_exchange_strong(old_owner, 0, std::memory_order_release,
+                                            std::memory_order_relaxed)) {
+      return 0;
+    }
+  } else {
+    old_owner = mutex.owner.load(std::memory_order_relaxed);
+  }
+  if (tid != (old_owner & FUTEX_TID_MASK)) return kEPERM;
+  if (mutex.type == kMutexRecursive && mutex.counter != 0) {
+    --mutex.counter;
+    return 0;
+  }
+  if (old_owner == tid &&
+      mutex.owner.compare_exchange_strong(old_owner, 0, std::memory_order_release,
+                                          std::memory_order_relaxed)) {
+    return 0;
+  }
+  // Waiters (FUTEX_WAITERS) or FUTEX_OWNER_DIED: the kernel hands it on.
+  const int saved_errno = errno;
+  const long unlocked = ::syscall(SYS_futex, reinterpret_cast<volatile int*>(&mutex.owner),
+                                  FUTEX_UNLOCK_PI | (mutex.shared ? 0 : FUTEX_PRIVATE_FLAG), 0,
+                                  nullptr, nullptr, 0);
+  const int error = unlocked < 0 ? errno : 0;
+  errno = saved_errno;
+  return error;
 }
 
 int MutexTimedLock(bionic_pthread_mutex_t* m, const LinuxTimespec* abstime, bool monotonic) {
-  int result = MutexPreLock(m);
+  if (IsPiMutex(m)) return PiMutexTimedLock(AsPiMutex(m), abstime, monotonic);
+  int result = MutexPreLock(m, false);
   if (result >= 0) return result;
-  result = LockWordTimed(W(m, 1), abstime, monotonic);
+  result = AcquireMutexState(MutexState(m), abstime, monotonic);
   if (result != 0) return result;
   MutexTaken(m);
   return 0;
@@ -728,7 +955,26 @@ int BIONIC_SYSV gesher_bionic_pthread_mutexattr_gettype(const bionic_pthread_mut
   *t = static_cast<int>(*a & 0xf);
   return 0;
 }
-int BIONIC_SYSV gesher_bionic_pthread_mutexattr_setpshared(bionic_pthread_mutexattr_t*, int) {
+int BIONIC_SYSV gesher_bionic_pthread_mutexattr_setpshared(bionic_pthread_mutexattr_t* a,
+                                                            int value) {
+  return SetSharedAttr(a, value, kMutexAttrShared);
+}
+int BIONIC_SYSV gesher_bionic_pthread_mutexattr_getpshared(const bionic_pthread_mutexattr_t* a,
+                                                            int* value) {
+  *value = (*a & kMutexAttrShared) != 0;
+  return 0;
+}
+// Only PTHREAD_PRIO_NONE (0) and PTHREAD_PRIO_INHERIT (1), as bionic; an
+// inheriting mutex is a PI mutex (pthread_mutex_init).
+int BIONIC_SYSV gesher_bionic_pthread_mutexattr_setprotocol(bionic_pthread_mutexattr_t* a,
+                                                             int protocol) {
+  if (protocol != 0 && protocol != 1) return kEINVAL;
+  *a = (*a & ~kMutexAttrProtocolInherit) | (protocol == 1 ? kMutexAttrProtocolInherit : 0);
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_mutexattr_getprotocol(const bionic_pthread_mutexattr_t* a,
+                                                             int* protocol) {
+  *protocol = (*a & kMutexAttrProtocolInherit) != 0;
   return 0;
 }
 
@@ -737,26 +983,45 @@ int BIONIC_SYSV gesher_bionic_pthread_mutexattr_setpshared(bionic_pthread_mutexa
 int BIONIC_SYSV gesher_bionic_pthread_mutex_init(bionic_pthread_mutex_t* m,
                                                 const bionic_pthread_mutexattr_t* attr) {
   std::memset(m, 0, sizeof(*m));
+  // bionic's mutexattr: the type in bits 0-3, process-shared in bit 4.
   int type = attr != nullptr ? static_cast<int>(*attr & 3) : 0;
-  W(m, 0)->store(type << 14);
+  int32_t shared = attr != nullptr && (*attr & kMutexAttrShared) != 0 ? kMutexSharedMask : 0;
+  // PTHREAD_PRIO_INHERIT (the protocol in bit 5): bionic's PI mutex.
+  if (attr != nullptr && (*attr & kMutexAttrProtocolInherit) != 0) {
+    MutexState(m)->store(kPiMutexState);
+    PiMutex& pi = AsPiMutex(m);
+    pi.type = static_cast<uint8_t>(type);
+    pi.shared = shared != 0;
+    return 0;
+  }
+  MutexState(m)->store((type << 14) | shared);
   return 0;
 }
-int BIONIC_SYSV gesher_bionic_pthread_mutex_destroy(bionic_pthread_mutex_t*) { return 0; }
+int BIONIC_SYSV gesher_bionic_pthread_mutex_destroy(bionic_pthread_mutex_t* m) {
+  if (!IsPiMutex(m)) return 0;
+  // Bionic's PIMutexDestroy: only an unlocked PI mutex, made unusable.
+  int32_t unlocked = 0;
+  if (!AsPiMutex(m).owner.compare_exchange_strong(unlocked, static_cast<int32_t>(0xffffffff),
+                                                  std::memory_order_relaxed)) {
+    return kEBUSY;
+  }
+  MutexState(m)->store(0xffff);
+  return 0;
+}
 
 int BIONIC_SYSV gesher_bionic_pthread_mutex_lock(bionic_pthread_mutex_t* m) {
-  int r = MutexPreLock(m);
-  if (r >= 0) return r;
-  LockWord(W(m, 1));
-  MutexTaken(m);
-  return 0;
+  return MutexTimedLock(m, nullptr, false);
 }
 
 int BIONIC_SYSV gesher_bionic_pthread_mutex_trylock(bionic_pthread_mutex_t* m) {
-  int r = MutexPreLock(m);
-  if (r == kEDEADLK) return kEBUSY;
+  if (IsPiMutex(m)) return PiMutexTryLock(AsPiMutex(m));
+  int r = MutexPreLock(m, true);
   if (r >= 0) return r;
-  int32_t c = 0;
-  if (!W(m, 1)->compare_exchange_strong(c, 1, std::memory_order_acquire)) return kEBUSY;
+  Word* s = MutexState(m);
+  int32_t unlocked = s->load(std::memory_order_relaxed) & (kMutexTypeMask | kMutexSharedMask);
+  if (!s->compare_exchange_strong(unlocked, unlocked | kMutexLocked, std::memory_order_acquire)) {
+    return kEBUSY;
+  }
   MutexTaken(m);
   return 0;
 }
@@ -776,22 +1041,24 @@ int BIONIC_SYSV gesher_bionic_pthread_mutex_clocklock(
 }
 
 int BIONIC_SYSV gesher_bionic_pthread_mutex_unlock(bionic_pthread_mutex_t* m) {
+  if (IsPiMutex(m)) return PiMutexUnlock(AsPiMutex(m));
   int type = MutexType(m);
+  Word* s = MutexState(m);
   if (type != kMutexNormal) {
-    if (W(m, 2)->load(std::memory_order_relaxed) != SelfTid()) return kEPERM;
-    if (type == kMutexRecursive && W(m, 3)->fetch_sub(1, std::memory_order_relaxed) > 1) {
+    if (MutexOwner(m)->load(std::memory_order_relaxed) != SelfTid()) return kEPERM;
+    if ((s->load(std::memory_order_relaxed) & kMutexCounterMask) != 0) {
+      s->fetch_sub(kMutexCounterOne, std::memory_order_relaxed);
       return 0;
     }
-    W(m, 2)->store(0, std::memory_order_relaxed);
-    W(m, 3)->store(0, std::memory_order_relaxed);
+    MutexOwner(m)->store(0, std::memory_order_relaxed);
   }
-  UnlockWord(W(m, 1));
+  ReleaseMutexState(s);
   return 0;
 }
 
-// Condition variables: word 0 is a sequence number bumped by every signal.
-// Waiting on a recursive mutex held more than once is not supported (as in
-// POSIX, it is undefined).
+// Condition variables: word 0 is a sequence number bumped by each signal;
+// word 1 keeps the Android clock and shared attribute bits.
+constexpr int kCondShared = 1, kCondMonotonic = 2;
 
 int BIONIC_SYSV gesher_bionic_pthread_condattr_init(bionic_pthread_condattr_t* a) {
   *a = 0;
@@ -800,15 +1067,27 @@ int BIONIC_SYSV gesher_bionic_pthread_condattr_init(bionic_pthread_condattr_t* a
 int BIONIC_SYSV gesher_bionic_pthread_condattr_destroy(bionic_pthread_condattr_t*) { return 0; }
 int BIONIC_SYSV gesher_bionic_pthread_condattr_setclock(bionic_pthread_condattr_t* a, int clock) {
   if (clock != 0 && clock != 1) return kEINVAL;
-  *a = clock;
+  *a = (*a & ~int64_t{kCondMonotonic}) | (clock == 1 ? kCondMonotonic : 0);
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_condattr_getclock(const bionic_pthread_condattr_t* a,
+                                                        int* clock) {
+  *clock = (*a & kCondMonotonic) != 0;
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_condattr_setpshared(bionic_pthread_condattr_t* a, int value) {
+  return SetSharedAttr(a, value, kCondShared);
+}
+int BIONIC_SYSV gesher_bionic_pthread_condattr_getpshared(const bionic_pthread_condattr_t* a,
+                                                           int* value) {
+  *value = (*a & kCondShared) != 0;
   return 0;
 }
 
 int BIONIC_SYSV gesher_bionic_pthread_cond_init(bionic_pthread_cond_t* c,
                                                const bionic_pthread_condattr_t* attr) {
   std::memset(c, 0, sizeof(*c));
-  // Word 1 remembers a CLOCK_MONOTONIC condattr (clock id 1) for timedwait.
-  W(c, 1)->store(attr != nullptr && *attr == 1 ? 1 : 0);
+  if (attr != nullptr) W(c, 1)->store(static_cast<int>(*attr & (kCondShared | kCondMonotonic)));
   return 0;
 }
 int BIONIC_SYSV gesher_bionic_pthread_cond_destroy(bionic_pthread_cond_t*) { return 0; }
@@ -820,10 +1099,11 @@ int CondWait(bionic_pthread_cond_t* c, bionic_pthread_mutex_t* m, const LinuxTim
   if (result != 0) return result;
   Word* seq = W(c, 0);
   int32_t observed = seq->load(std::memory_order_relaxed);
-  gesher_bionic_pthread_mutex_unlock(m);
-  bool timed_out = !WaitWordUntil(seq, observed, abstime, monotonic);
-  gesher_bionic_pthread_mutex_lock(m);
-  return timed_out ? kETIMEDOUT : 0;
+  if (int error = gesher_bionic_pthread_mutex_unlock(m)) return error;
+  const bool shared = (W(c, 1)->load() & kCondShared) != 0;
+  const int error = WaitPthreadWord(seq, observed, abstime, monotonic, shared);
+  const int reacquire = gesher_bionic_pthread_mutex_lock(m);
+  return reacquire != 0 ? reacquire : error;
 }
 }  // namespace
 
@@ -834,7 +1114,7 @@ int BIONIC_SYSV gesher_bionic_pthread_cond_wait(bionic_pthread_cond_t* c,
 int BIONIC_SYSV gesher_bionic_pthread_cond_timedwait(bionic_pthread_cond_t* c,
                                                     bionic_pthread_mutex_t* m,
                                                     const LinuxTimespec* abstime) {
-  return CondWait(c, m, abstime, W(c, 1)->load() == 1);
+  return CondWait(c, m, abstime, (W(c, 1)->load() & kCondMonotonic) != 0);
 }
 int BIONIC_SYSV gesher_bionic_pthread_cond_timedwait_monotonic_np(bionic_pthread_cond_t* c,
                                                                  bionic_pthread_mutex_t* m,
@@ -850,13 +1130,11 @@ int BIONIC_SYSV gesher_bionic_pthread_cond_clockwait(
 }
 int BIONIC_SYSV gesher_bionic_pthread_cond_signal(bionic_pthread_cond_t* c) {
   W(c, 0)->fetch_add(1, std::memory_order_release);
-  FutexWake(W(c, 0), false);
-  return 0;
+  return WakePthreadWord(W(c, 0), false, (W(c, 1)->load() & kCondShared) != 0);
 }
 int BIONIC_SYSV gesher_bionic_pthread_cond_broadcast(bionic_pthread_cond_t* c) {
   W(c, 0)->fetch_add(1, std::memory_order_release);
-  FutexWake(W(c, 0), true);
-  return 0;
+  return WakePthreadWord(W(c, 0), true, (W(c, 1)->load() & kCondShared) != 0);
 }
 
 // Read-write locks: word 0 is -1 (a writer), 0 (free) or the reader count;
@@ -864,9 +1142,25 @@ int BIONIC_SYSV gesher_bionic_pthread_cond_broadcast(bionic_pthread_cond_t* c) {
 // Android reserves 29 bits for readers; reject exhaustion before addition.
 constexpr int32_t kRwlockMaxReaders = (1 << 29) - 1;
 
+int BIONIC_SYSV gesher_bionic_pthread_rwlockattr_init(bionic_pthread_rwlockattr_t* a) {
+  *a = 0;
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_rwlockattr_destroy(bionic_pthread_rwlockattr_t*) { return 0; }
+int BIONIC_SYSV gesher_bionic_pthread_rwlockattr_setpshared(bionic_pthread_rwlockattr_t* a,
+                                                             int value) {
+  return SetSharedAttr(a, value, 1);
+}
+int BIONIC_SYSV gesher_bionic_pthread_rwlockattr_getpshared(const bionic_pthread_rwlockattr_t* a,
+                                                             int* value) {
+  *value = (*a & 1) != 0;
+  return 0;
+}
+
 int BIONIC_SYSV gesher_bionic_pthread_rwlock_init(bionic_pthread_rwlock_t* rw,
-                                                 const bionic_pthread_rwlockattr_t*) {
+                                                 const bionic_pthread_rwlockattr_t* attr) {
   std::memset(rw, 0, sizeof(*rw));
+  if (attr != nullptr) W(rw, 2)->store(static_cast<int>(*attr & 1));
   return 0;
 }
 int BIONIC_SYSV gesher_bionic_pthread_rwlock_destroy(bionic_pthread_rwlock_t* rw) {
@@ -893,6 +1187,7 @@ int RwlockTimedLock(bionic_pthread_rwlock_t* rw, const LinuxTimespec* abstime,
                     bool monotonic, bool writer) {
   if (W(rw, 1)->load(std::memory_order_relaxed) == SelfTid()) return kEDEADLK;
   Word* s = W(rw, 0);
+  const bool shared = W(rw, 2)->load(std::memory_order_relaxed) != 0;
   for (;;) {
     int result = writer ? gesher_bionic_pthread_rwlock_trywrlock(rw)
                         : gesher_bionic_pthread_rwlock_tryrdlock(rw);
@@ -903,7 +1198,7 @@ int RwlockTimedLock(bionic_pthread_rwlock_t* rw, const LinuxTimespec* abstime,
     // An unlock can have raced the try call. Do not wait on a free/readable
     // state and lose the wake that happened before this snapshot.
     if (writer ? observed == 0 : observed >= 0) continue;
-    if (!WaitWordUntil(s, observed, abstime, monotonic)) return kETIMEDOUT;
+    if (int error = WaitPthreadWord(s, observed, abstime, monotonic, shared)) return error;
   }
 }
 }  // namespace
@@ -947,13 +1242,89 @@ int BIONIC_SYSV gesher_bionic_pthread_rwlock_unlock(bionic_pthread_rwlock_t* rw)
     if (W(rw, 1)->load(std::memory_order_relaxed) != SelfTid()) return kEPERM;
     W(rw, 1)->store(0, std::memory_order_relaxed);
     s->store(0, std::memory_order_release);
-    FutexWake(s, true);
-  } else if (v > 0) {
-    if (s->fetch_sub(1, std::memory_order_release) == 1) FutexWake(s, true);
-  } else {
-    return kEPERM;
+    return WakePthreadWord(s, true, W(rw, 2)->load() != 0);
   }
+  if (v <= 0) return kEPERM;
+  if (s->fetch_sub(1, std::memory_order_release) == 1)
+    return WakePthreadWord(s, true, W(rw, 2)->load() != 0);
   return 0;
+}
+
+int BIONIC_SYSV gesher_bionic_pthread_barrierattr_init(bionic_pthread_barrierattr_t* a) {
+  *a = 0;
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_barrierattr_destroy(bionic_pthread_barrierattr_t* a) {
+  *a = 0;
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_barrierattr_getpshared(
+    const bionic_pthread_barrierattr_t* a, int* value) {
+  *value = *a & 1;
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_barrierattr_setpshared(
+    bionic_pthread_barrierattr_t* a, int value) {
+  // Android treats values other than PTHREAD_PROCESS_SHARED as private.
+  *a = (*a & ~1) | (value == 1 ? 1 : 0);
+  return 0;
+}
+
+int BIONIC_SYSV gesher_bionic_pthread_barrier_init(
+    bionic_pthread_barrier_t* storage, const bionic_pthread_barrierattr_t* a, unsigned count) {
+  if (count == 0) return kEINVAL;
+  new (storage) Barrier{count, a != nullptr && (*a & 1) != 0, 0};
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_barrier_destroy(bionic_pthread_barrier_t* storage) {
+  auto& barrier = AsBarrier(storage);
+  if (barrier.count == 0) return kEINVAL;
+  int32_t progress;
+  while ((progress = barrier.progress.load(std::memory_order_acquire)) < 0) {
+    WaitBarrierProgress(&barrier.progress, progress, barrier.shared);
+  }
+  if (progress != 0) return kEBUSY;
+  barrier.count = 0;
+  return 0;
+}
+int BIONIC_SYSV gesher_bionic_pthread_barrier_wait(bionic_pthread_barrier_t* storage) {
+  auto& barrier = AsBarrier(storage);
+  const uint32_t count = barrier.count;
+  if (count == 0) return kEINVAL;
+  if (count == 1) {
+    // A single participant has no peers to synchronize with.
+    return -1;  // PTHREAD_BARRIER_SERIAL_THREAD
+  }
+  const bool shared = barrier.shared;
+  auto* progress = &barrier.progress;
+  bool serial;
+  int32_t current = progress->load(std::memory_order_acquire);
+  for (;;) {
+    if (current < 0) {
+      WaitBarrierProgress(progress, current, shared);
+      current = progress->load(std::memory_order_acquire);
+      continue;
+    }
+    if (current == INT_MAX) return kEAGAIN;
+    const int32_t arrived = current + 1;
+    serial = static_cast<uint32_t>(arrived) == count;
+    if (progress->compare_exchange_weak(current, serial ? -arrived : arrived,
+          std::memory_order_acq_rel, std::memory_order_acquire)) break;
+  }
+
+  if (serial) {
+    // The acquire/release arrival chain publishes each participant's writes
+    // when the last arrival switches the counter to the departing phase.
+    WakePthreadWord(progress, true, shared);
+  } else {
+    while ((current = progress->load(std::memory_order_acquire)) >= 0) {
+      WaitBarrierProgress(progress, current, shared);
+    }
+  }
+  if (progress->fetch_add(1, std::memory_order_acq_rel) == -1) {
+    WakePthreadWord(progress, true, shared);
+  }
+  return serial ? -1 : 0;
 }
 
 // Once.
@@ -1026,9 +1397,11 @@ int BIONIC_SYSV gesher_bionic_pthread_setspecific(bionic_pthread_key_t key, cons
 // C++ thread_local destructors (libc++abi calls this for every thread_local
 // object with a destructor). Run when the thread ends, before its keys.
 int BIONIC_SYSV gesher_bionic_cxa_thread_atexit_impl(void (BIONIC_SYSV* dtor)(void*), void* obj,
-                                                    void* /*dso*/) {
+                                                    void* dso) {
   if (t_thread_atexit == nullptr) t_thread_atexit = new std::vector<ThreadAtExit>();
-  t_thread_atexit->push_back({dtor, obj});
+  auto* owner = elf::RetainForAddress(dso);
+  if (owner == nullptr) owner = elf::RetainForAddress(reinterpret_cast<void*>(dtor));
+  t_thread_atexit->push_back({dtor, obj, owner});
   ArmHostExit();
   return 0;
 }
@@ -1036,8 +1409,23 @@ int BIONIC_SYSV gesher_bionic_cxa_thread_atexit_impl(void (BIONIC_SYSV* dtor)(vo
 // pthread_atfork/__register_atfork: run by fork in translated arm64 code
 // (process_bionic.cc, ADR 0092), as bionic runs them: prepare handlers last
 // registered first, parent and child handlers in registration order.
-int BIONIC_SYSV gesher_bionic_register_atfork(void* prepare, void* parent, void* child, void*) {
-  return gesher::bionic::RegisterAtfork(prepare, parent, child);
+// A library's handlers carry its __dso_handle (the NDK's pthread_atfork, in
+// crtbegin_so, passes it): its __cxa_finalize(dso), run by its finalizer when
+// dlclose unloads it, unregisters them (UnregisterAtfork), as bionic does.
+// Handlers without a dso can never be unregistered: their library stays
+// loaded for good.
+int BIONIC_SYSV gesher_bionic_register_atfork(void* prepare, void* parent, void* child, void* dso) {
+  if (dso == nullptr) {
+    elf::KeepResidentForAddress(prepare);
+    elf::KeepResidentForAddress(parent);
+    elf::KeepResidentForAddress(child);
+  }
+  return gesher::bionic::RegisterAtfork(prepare, parent, child, dso);
+}
+// A pthread_atfork that reaches the shim itself (not the NDK's crtbegin_so
+// wrapper) has no dso argument.
+int BIONIC_SYSV gesher_bionic_pthread_atfork(void* prepare, void* parent, void* child) {
+  return gesher_bionic_register_atfork(prepare, parent, child, nullptr);
 }
 
 }  // extern "C"
@@ -1051,9 +1439,17 @@ struct AtforkHandlers {
   void* prepare;
   void* parent;
   void* child;
+  void* dso;  // the registering library's __dso_handle, or null
 };
 std::mutex g_atfork_mutex;
 std::vector<AtforkHandlers> g_atfork;
+// Forks running handlers (prepare taken, parent or child not yet done), under
+// g_atfork_mutex: an unregistration waits for them, so no handler of a
+// library runs after its unload (bionic holds its atfork lock from prepare to
+// parent/child). A handler that unregisters on its own thread does not wait.
+std::condition_variable g_atfork_cv;
+int g_atfork_running = 0;
+thread_local bool t_running_atfork = false;
 
 std::vector<AtforkHandlers> AtforkSnapshot() {
   std::lock_guard<std::mutex> lock(g_atfork_mutex);
@@ -1065,21 +1461,44 @@ void CallHandler(void* handler) {
 
 }  // namespace
 
-int RegisterAtfork(void* prepare, void* parent, void* child) {
+int RegisterAtfork(void* prepare, void* parent, void* child, void* dso) {
   std::lock_guard<std::mutex> lock(g_atfork_mutex);
-  g_atfork.push_back({prepare, parent, child});
+  g_atfork.push_back({prepare, parent, child, dso});
   return 0;
 }
 
+void UnregisterAtfork(void* dso) {
+  if (dso == nullptr) return;
+  std::unique_lock<std::mutex> lock(g_atfork_mutex);
+  if (!t_running_atfork) g_atfork_cv.wait(lock, [] { return g_atfork_running == 0; });
+  std::erase_if(g_atfork, [dso](const AtforkHandlers& h) { return h.dso == dso; });
+}
+
 void RunAtforkPrepare() {
-  std::vector<AtforkHandlers> handlers = AtforkSnapshot();
+  std::vector<AtforkHandlers> handlers;
+  {
+    std::lock_guard<std::mutex> lock(g_atfork_mutex);
+    ++g_atfork_running;
+    handlers = g_atfork;
+  }
+  t_running_atfork = true;
   for (auto it = handlers.rbegin(); it != handlers.rend(); ++it) CallHandler(it->prepare);
 }
 void RunAtforkParent() {
   for (const AtforkHandlers& h : AtforkSnapshot()) CallHandler(h.parent);
+  t_running_atfork = false;
+  {
+    std::lock_guard<std::mutex> lock(g_atfork_mutex);
+    if (g_atfork_running > 0) --g_atfork_running;
+  }
+  g_atfork_cv.notify_all();
 }
 void RunAtforkChild() {
   for (const AtforkHandlers& h : AtforkSnapshot()) CallHandler(h.child);
+  t_running_atfork = false;
+  // Only the forking thread exists here: no other fork is running.
+  std::lock_guard<std::mutex> lock(g_atfork_mutex);
+  g_atfork_running = 0;
 }
 
 void PthreadForkPrepare() {
@@ -1100,7 +1519,7 @@ void PthreadForkChild() {
     if (it->first == self) {
       if (it->second->handle != nullptr) CloseHandle(it->second->handle);
       it->second->handle = current;
-      it->second->tid = static_cast<int32_t>(GetCurrentThreadId());
+      it->second->tid = static_cast<int32_t>(gettid());
       current = nullptr;
       ++it;
       continue;
@@ -1130,7 +1549,7 @@ void PthreadForkChild() {
   }
   if (self != 0) {
     auto* descriptor = reinterpret_cast<ThreadDescriptor*>(self);
-    __atomic_store_n(&descriptor->tid, static_cast<int32_t>(GetCurrentThreadId()), __ATOMIC_RELEASE);
+    __atomic_store_n(&descriptor->tid, static_cast<int32_t>(gettid()), __ATOMIC_RELEASE);
     descriptor->cached_pid = static_cast<uint32_t>(GetCurrentProcessId()) & 0x7fffffffu;
   }
 }
@@ -1304,6 +1723,9 @@ void RegisterPthread(SymbolTable& t) {
   P(pthread_mutexattr_settype);
   P(pthread_mutexattr_gettype);
   P(pthread_mutexattr_setpshared);
+  P(pthread_mutexattr_getpshared);
+  P(pthread_mutexattr_setprotocol);
+  P(pthread_mutexattr_getprotocol);
   P(pthread_mutex_init);
   P(pthread_mutex_destroy);
   P(pthread_mutex_lock);
@@ -1315,6 +1737,9 @@ void RegisterPthread(SymbolTable& t) {
   P(pthread_condattr_init);
   P(pthread_condattr_destroy);
   P(pthread_condattr_setclock);
+  P(pthread_condattr_getclock);
+  P(pthread_condattr_setpshared);
+  P(pthread_condattr_getpshared);
   P(pthread_cond_init);
   P(pthread_cond_destroy);
   P(pthread_cond_wait);
@@ -1323,6 +1748,10 @@ void RegisterPthread(SymbolTable& t) {
   P(pthread_cond_clockwait);
   P(pthread_cond_signal);
   P(pthread_cond_broadcast);
+  P(pthread_rwlockattr_init);
+  P(pthread_rwlockattr_destroy);
+  P(pthread_rwlockattr_setpshared);
+  P(pthread_rwlockattr_getpshared);
   P(pthread_rwlock_init);
   P(pthread_rwlock_destroy);
   P(pthread_rwlock_rdlock);
@@ -1336,6 +1765,13 @@ void RegisterPthread(SymbolTable& t) {
   P(pthread_rwlock_clockrdlock);
   P(pthread_rwlock_clockwrlock);
   P(pthread_rwlock_unlock);
+  P(pthread_barrierattr_init);
+  P(pthread_barrierattr_destroy);
+  P(pthread_barrierattr_getpshared);
+  P(pthread_barrierattr_setpshared);
+  P(pthread_barrier_init);
+  P(pthread_barrier_destroy);
+  P(pthread_barrier_wait);
   P(pthread_once);
   P(pthread_key_create);
   P(pthread_key_delete);
@@ -1344,7 +1780,7 @@ void RegisterPthread(SymbolTable& t) {
 #undef P
   t["__cxa_thread_atexit_impl"] = reinterpret_cast<void*>(&gesher_bionic_cxa_thread_atexit_impl);
   t["__register_atfork"] = reinterpret_cast<void*>(&gesher_bionic_register_atfork);
-  t["pthread_atfork"] = reinterpret_cast<void*>(&gesher_bionic_register_atfork);
+  t["pthread_atfork"] = reinterpret_cast<void*>(&gesher_bionic_pthread_atfork);
 }
 
 }  // namespace gesher::bionic
@@ -1352,6 +1788,7 @@ void RegisterPthread(SymbolTable& t) {
 // fork (gesher/fork.h): the thread registry, descriptor slabs, keys and
 // pthread_atfork list in a forked child.
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, gesher::bionic::g_atfork_mutex);
+GESHER_FORK_LOCK(gesher::kForkOrderLeaf, std::condition_variable, gesher::bionic::g_atfork_cv);
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, gesher::bionic::g_threads_mutex);
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, gesher::bionic::g_descriptor_mutex);
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, gesher::bionic::g_keys_mutex);

@@ -36,8 +36,78 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   (`gesher_guest_entry_shim`) that enters the guest on the calling thread with a
   per-thread, per-nesting-depth `dynarmic::A64::Jit`, maps the System V
   arguments to AAPCS64, runs the guest until it returns to a sentinel X30, and
-  returns X0/X1/V0. A host call straight to a guest pointer faults (guest code
-  is not executable) and the vectored handler resumes it at that stub.
+  returns X0/X1/V0/V1. A host call straight to a guest pointer faults (guest
+  code is not executable) and the vectored handler resumes it at that stub.
+
+- **Procedure call standard (AAPCS64 ↔ System V)**. The two bridges above do
+  not know the signature of the function they call. They are right for what
+  the two conventions place alike once X0–X5 are rdi–r9, X6/X7 the first two
+  System V stack words, and V0–V7 are xmm0–xmm7:
+  - integer and pointer arguments of 32 or 64 bits: guest → host the eight
+    registers and the first 14 words of the guest's stack arguments (22
+    arguments; the copy is a fixed window, `CallHost`), host → guest the
+    six registers and the caller's stack words; `float`/`double` arguments
+    up to eight;
+  - 128-bit values in a V register, all 128 bits both ways: bionic's
+    `long double` (IEEE binary128 on both ABIs) and vectors, as arguments
+    and as results in V0;
+  - results in X0, X0:X1 (a struct of two integers: `ldiv_t`), V0, and
+    V0:V1 ↔ xmm0:xmm1 for two doubles (a `double complex`, a struct of two);
+  - a struct of up to 16 bytes of integers by value that lies wholly within
+    X0–X5 (rdi–r9), or wholly on the stack after X7.
+
+  Where the conventions differ, a function needs its own entry:
+  - printf-like functions called directly (`printf`, `fprintf`, `sprintf`,
+    `snprintf`, `dprintf`, `asprintf`, the `__*_chk` forms, `wprintf`,
+    `fwprintf`, `swprintf`, `syslog`, `__android_log_print`, `gzprintf`; the
+    table in `guest_libc.cc`) are called as their `va_list` forms with a list
+    over the guest's own X registers, V registers and stack
+    (`AddVariadicFunction`): AAPCS64 overflows each register bank to the
+    stack on its own, so the ninth `double` is on the stack while integer
+    registers are free, where System V would read the seventh integer; a
+    `long double` is a whole V register or a 16-byte-aligned stack slot; and
+    any number of stack arguments is read in place. A guest `va_list` passed
+    to a `v*` function is converted the same way, and `scanf`/`execl` take
+    their pointer arguments from the list too;
+  - an indirect result (x8): `mallinfo` has a guest stub that moves x8 to x0;
+  - `nexttoward`, `lroundl` and the other functions of a `long double` need
+    none: the whole V register reaches them;
+  - a struct of more than 16 bytes by value (AAPCS64: a pointer to a copy;
+    System V: on the stack): `AMediaCodec_setAsyncNotifyCallback` has a shim
+    entry taking the pointer;
+  - `struct stat`, `epoll_event`, `jmp_buf` and the other layouts that differ:
+    the guest versions in `guest_libc.cc`.
+
+  **Not handled** (no function the shim exports has such a signature today
+  except the ones bridged above; each needs a signature-aware entry when one
+  appears): a homogeneous aggregate of floats, or of three or four doubles or
+  vectors, as an argument or result (AAPCS64: one V register per member;
+  System V: packed, or in memory); a struct mixing integers and
+  floating-point; any other indirect result or large struct by value;
+  a 16-byte integer struct that starts in X5 (System V passes it in memory,
+  and gives r9 to the next argument) or in X7 (System V expects it at the
+  first stack word); a pair of 128-bit values returned in V0:V1 (two
+  vectors, a `long double complex`: System V returns them in memory); an
+  integer argument past the 22nd of a guest → host call (not copied: the
+  callee reads its caller's frame, and nothing reports it, since the bridge
+  cannot know the count); `bool`, `char` and `short` arguments whose
+  callee relies on the caller having extended them to 32 bits (AAPCS64
+  leaves the upper bits unspecified, x86-64 compilers extend at the call:
+  no shim entry masks them);
+  `__int128` arguments after an odd number of integer arguments (AAPCS64
+  starts them at an even register); more than eight floating-point named
+  arguments, or floating-point stack arguments before X6/X7 are used, in a
+  function that is not in the printf table (`__android_log_buf_print` and
+  `__android_log_assert`, whose `va_list` forms the shim does not export:
+  `stdio_bionic.cc` is under a source qualification gate, so exporting them
+  is a change of its own; and JNI's variadic
+  `Call<Type>Method(env, obj, id, ...)` with more than eight `double`/`float`
+  arguments, and a native method taking that many); and bionic's complex
+  math functions, which the shim does not export at all.
+  `arm64_smoke_test` section 5b sends 128-bit values, a pair of doubles, a
+  pair of integers and twelve integers from the host through a guest function
+  and back; `arm64_abi_test`'s `test_call_abi` calls the shim's functions of
+  each handled class from compiled AAPCS64 code.
 - **Faults** in guest code end the process with an Android-style
   `Fatal signal` report and exit status 128 + signal, never a hang.
 - **Signals** are the shim's (`signal_bionic.cc`, docs/native-libs.md). A
@@ -83,6 +153,21 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   thread's value and an update was lost (a corrupt lock word or counter; the
   smoke test's 128-thread LL/SC count lost 40-55% of its increments).
 
+- **LSE atomics** (FEAT_LSE: LD<op>/ST<op>, SWP, CAS, CASP; and LDAPR):
+  dynarmic does not decode them, and AT_HWCAP does not offer
+  HWCAP_ATOMICS, so code that checks (outline atomics) stays on the
+  translated LL/SC paths. Code built for ARMv8.1 or later runs them anyway
+  (Appdome's loader); dynarmic hands each to `InterpreterFallback`, which
+  performs it as one sequentially consistent host atomic (LDAPR as an
+  acquire load) and continues at PC+4. An access that crosses a 16-byte
+  boundary is SIGBUS (BUS_ADRALN), as on Arm hardware with or without
+  FEAT_LSE2. The monitor's store-exclusive compares values, so an LL/SC
+  sequence another thread runs fails after such a write when the value
+  changed, as after any plain store; unlike on hardware, a write that leaves
+  the value it found (or an A-B-A pair) does not clear the reservation. The
+  write wakes WFE waiters blocked on its granule. Each one leaves translated
+  code, so it is slow, but correct.
+
 - **Hints**: WFE waits for an event instead of being a no-op that turned a
   WFE spin-wait into a busy loop. An event is the thread's event register
   (SEVL, or a SEV since its last WFE) or its Jit's reservation in the
@@ -97,6 +182,28 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   `MRS CNTPCT_EL0` reads QPC with CNTFRQ_EL0 at its frequency (it read 0).
   If that frequency exceeds CNTFRQ_EL0's 32 bits, both use a 1 GHz scale;
   conversion uses a 128-bit intermediate so long-running hosts do not overflow.
+
+- **vDSO** (`compat/arm64/arm64_vdso.cc`): when the translator loads, the
+  arm64 runtime maps `linux-vdso.so.1` into the process, as arm64 Linux does
+  for every process. It is one read-only page registered as guest code.
+  - **What the image has:** an ET_DYN object linked at 0, with one PT_LOAD and
+    a PT_DYNAMIC, a SysV hash, version definitions and section headers. It
+    exports the arm64 kernel's symbols at `LINUX_2.6.39`:
+    `__kernel_rt_sigreturn`, `__kernel_gettimeofday`, `__kernel_clock_gettime`
+    and `__kernel_clock_getres`.
+  - **What each function does:** each one is the system call that the
+    kernel's own vDSO falls back to (`mov x8, #nr; svc #0; ret`). That makes
+    it position-independent, so a copy runs too.
+  - **Where it shows up:**
+    - `getauxval(AT_SYSINFO_EHDR)` and `/proc/self/auxv` (first entry) give
+      its address;
+    - `/proc/self/maps` names it `[vdso]`;
+    - from then on, `/proc/self/auxv` describes the translated CPU: AT_HWCAP
+      and AT_HWCAP2 as `getauxval` reports them, and AT_PLATFORM `aarch64`.
+      Before this, the file gave arm64 code the host's x86 CPUID bits.
+  - **Why:** Appdome's loader (Clalit, #683) sizes a buffer from the vDSO's
+    symbols. Without a vDSO the size was 0, and the loader went on with a
+    failed `mmap`.
 
 - **Instruction cache**: a guest's `IC IVAU` lines (CTR_EL0's IminLine,
   64 bytes) collect into a per-thread range that goes to every live Jit at
@@ -121,12 +228,59 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   translations of those that were writable or not executable before (an
   inline hook written RWX, then mapped R-X); a range that stays R-X keeps
   them. An executable `mmap` drops its whole range (a reused address).
+  An `mprotect` that takes `PROT_EXEC` away makes the pages data: they
+  leave the guest code regions with their translations, and a call there is
+  SIGSEGV until the guest makes them executable again.
+  A translation does not outlive the mapping it came from: `munmap`, the
+  tail of a shrinking `mremap`, the source of a moving one and a `mmap` that
+  is not executable (a `MAP_FIXED` data mapping, a `PROT_NONE` decommit) take
+  their pages out of the guest code regions and drop every Jit's translations
+  of them, so a call there is SIGSEGV as on a device, and whatever is mapped
+  at the address next is run as what it is: host code as a host function, a
+  library the loader maps there (`add_code` drops the range's translations
+  too: a load into address space the guest reserved) as that library. A
+  moved mapping keeps its protection: executable at its new address if it was
+  at the old one, as are the pages an executable mapping grows by in place
+  and a duplicate made with an old size of 0. `host_entry` stubs name an
+  address, not its contents, and stay valid across these guest mapping calls
+  (ART keeps a registered native method's while a packer remaps the method's
+  text). They do not survive the loader withdrawing a library's code
+  (`remove_code`: a rolled-back load, an unloaded library), which retires the
+  stubs of its range.
+  Only the affected pages' translations go; other code keeps its cache.
+  dynarmic records each translated block's address range, and the ranges
+  waiting to be invalidated, in boost::icl interval containers. Their
+  `equal_range` and `add` take `std::map::lower_bound`/`upper_bound` of a
+  range that several elements overlap, expecting the first and the one past
+  the last of them; libc++ 23 (llvm-mingw) returns the first equivalent node
+  its search meets. An invalidated range then dropped one of its blocks, and
+  a block overlapping two recorded segments (a loop head inside an earlier
+  block) was recorded in part, so guest code kept running after it was
+  rewritten and flushed. The DLL, dynarmic included, is built with
+  `_LIBCPP_ENABLE_LEGACY_TREE_LOWER_UPPER_BOUND` (`compat/arm64/dll/
+  CMakeLists.txt`), which restores the search the containers rely on;
+  `arm64_smoke_test` starts by checking them against a brute-force model
+  (three overlapping blocks, then random ones), so a toolchain without the
+  macro fails there. With it, every translation that overlaps an invalidated
+  range is dropped (`arm64_smoke_test` 10f4 and 10f5, `arm64_abi_test`'s
+  `test_partly_unmapped_code`).
   The guest's `mprotect`/`mmap`/`munmap`/`mremap` change the host mapping
   and this record as one step (one lock), so racing calls on the same pages
   cannot leave a writable page recorded as clean R-X.
-  `arm64_abi_test`'s `test_rewritten_code` and
-  `test_rewritten_code_other_thread`; `GESHER_ARM64_ABI_CRASH=ic-iallu` runs
-  the SIGILL case.
+  `arm64_abi_test`'s `test_rewritten_code`,
+  `test_rewritten_code_other_thread` and `test_code_patched_under_callers`
+  (a function rewritten version after version under three calling threads);
+  `arm64_smoke_test`'s section 10 (address reuse by the loader, by host code
+  and by the guest, with the host's mapping calls stood in by whole Windows
+  allocations); `GESHER_ARM64_ABI_CRASH=ic-iallu` runs the SIGILL case and
+  `unmapped-code`, `unmapped-svc` (the raw syscall) and `exec-removed` the
+  SIGSEGV ones. Not covered: contents the kernel changes under an executable
+  mapping without a mapping call the translator sees: `madvise` with
+  `MADV_DONTNEED`, `MADV_FREE` or `MADV_REMOVE`, `fallocate(PUNCH_HOLE)` or
+  `ftruncate` of a memfd that backs code (the translations stay until an
+  `IC IVAU` or a protection change of those pages); `pkey_mprotect`, which
+  the guest syscall table does not have (ENOSYS, so no protection changes
+  behind the record); and the DSB-without-ISB case above.
 
 - **Thread reuse**: the Env of an exited guest thread (its Jits with their
   translated code, guest stack and TLS block) is pooled, at most 8
@@ -141,7 +295,16 @@ the design are [ADR 0047](decisions/0047-arm64-translation.md).
   creations/reuses, then each thread above a quarter of a core: guest -> host calls, raw syscalls (and the last number), exclusive
   loads/stores, store CAS failures and monitor refusals, hint instructions,
   WFE waits, `Run()` entries, and the hottest guest PCs (object+offset),
-  host functions and host RIPs. `GESHER_ARM64_PROFILE_PC=1` also turns off
+  host functions and host RIPs. A second line per thread gives the
+  translator's own work for it, per second: guest code words read for
+  translation (and the runs they came in, about the blocks translated),
+  access violations the vectored handler saw on the thread and the acquire
+  loads among them it completed, the translator's `VirtualQuery` calls, guest
+  code-region lookups that missed the thread's cache (a shared lock), guest
+  mapping calls that updated the code record, invalidations the thread
+  broadcast and those that reached its Jits (with their pages), and whole
+  code caches Gesher dropped (`JitCode::Clear`; dynarmic emptying a full
+  cache by itself is not counted). `GESHER_ARM64_PROFILE_PC=1` also turns off
   block linking so the sampled PC is the current block's, not the last
   dispatched one (slower).
 
@@ -176,7 +339,14 @@ the empty entry is zero: the table is its own VirtualAlloc, never filled
 each Jit's code cache commits 4 MiB up front instead of 16 MiB; the constant
 pool is no longer memset (fresh committed pages are zero; code space is
 cleared only once reused after the prelude; it keeps its 2 MiB, now
-commit-only until used) - and the exclusive monitor's `SetActiveProcessorCount` (above).
+commit-only until used) - the exclusive monitor's `SetActiveProcessorCount` (above),
+and acquire loads: a fastmem LDAR/LDARH/LDARB/LDLAR is a plain x86 load instead
+of dynarmic's `lock xadd [m], 0` (x86-TSO loads are acquires and ordered stores
+stay `xchg`, so STLR followed by LDAR keeps its RCsc order). The locked form
+took every acquire-loaded cache line exclusive, and faulted as a write on a
+page the guest may only read (V8's read-only heap and R-X code, Dart's VM
+isolate), where the vectored handler completed it; that handler path remains
+for the 128-bit ordered load.
 
 Boost headers (interval containers) are needed to build dynarmic; the workflow
 fetches a pinned Boost. The DLL links the CRT and libunwind statically, so it
@@ -286,8 +456,9 @@ getrusage, sched params), bound only when the shim has no such name.
 - A real arm64-only app now reaches its first frame in e2e (TIC-80,
   ci 40307919084 attempt 2); the remaining shim gaps above belong to the
   shim (compat/bionic) so x86_64 apps get them too.
-- Guest JIT code (RWX pages the guest writes), LSE atomics (dynarmic does not decode them; HWCAP hides
-  them), HFAs by value.
+- Guest JIT code (RWX pages the guest writes), and the signatures listed as not handled under "Procedure call
+  standard" above (float HFAs, mixed and large aggregates, more than eight
+  floating-point arguments outside the printf table).
 
 ### Dead ends ruled out
 

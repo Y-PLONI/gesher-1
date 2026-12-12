@@ -23,22 +23,36 @@ env:
   LLVM_MINGW_NAME: llvm-mingw-20261006-ucrt-ubuntu-22.04-x86_64
 
 jobs:
-  # Source verification and the required build share a runner. A success
-  # requires both steps and avoids two separate hosted runner queues.
-  arm64-required:
-    name: arm64-required
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      selected: ${{ steps.selection.outputs.selected }}
+      shards: ${{ steps.selection.outputs.shards }}
+      preflight_groups: ${{ steps.selection.outputs.preflight_groups }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          sparse-checkout: |
+            .github/workflows
+            tools/ci
+            tests/windows/test-shards.json
+      - name: Select checks for this change
+        id: selection
+        run: |
+          python3 -m pip install PyYAML==6.0.3
+          python3 tools/ci/select_pr_jobs.py plan --workflow arm64-windows
+  source-identity:
+    uses: ./.github/workflows/source-identity.yml
+  build:
+    needs: [plan, source-identity]
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'build') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-
-      - name: Verify exact source
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          echo "SOURCE_IDENTITY source=$GITHUB_SHA"
 
       - name: Cache toolchain
         id: toolchain
@@ -101,3 +115,42 @@ jobs:
             out-arm64/*.exe
             out-arm64/*.a
           if-no-files-found: warn
+
+  arm64-required:
+    name: arm64-required
+    if: always()
+    needs: [plan, source-identity, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: |
+            .github/workflows
+            tools/ci
+            tests/windows/test-shards.json
+      - name: Require successful selected jobs and intentional skips
+        env:
+          SELECTED: ${{ needs.plan.outputs.selected }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+          PREFLIGHT_GROUPS: ${{ needs.plan.outputs.preflight_groups }}
+          GH_TOKEN: ${{ github.token }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 -m pip install PyYAML==6.0.3
+          python3 tools/ci/select_pr_jobs.py verify --workflow arm64-windows
+      # Keep the full-run verdict in the workflow definition used by the release publisher.
+      - name: Require every job on push or manual runs
+        if: github.event_name != 'pull_request'
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          results = json.loads(os.environ['JOB_RESULTS'])
+          failed = {name: job['result'] for name, job in results.items() if job['result'] != 'success'}
+          if not results or failed:
+              raise SystemExit(f"Required jobs did not succeed: {failed}")
+          PY

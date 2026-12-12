@@ -368,8 +368,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Actual package lifecycle event regression failed.' }
     Passed 'package lifecycle notifications and metadata refresh in actual app processes'
     Guest 'SigningTest' @($fixtures)
+    Guest 'PackageArchiveInfoTest' @($fixtures) 'PackageArchiveInfoTest all passed:'
     Guest 'InstallerSigningTest' @($fixtures)
     Guest 'PackageInstallerSessionTest' @($fixtures) 'PackageInstallerSessionTest all passed:'
+    Guest 'PackageInstallIntentTest' @($fixtures) 'PackageInstallIntentTest all passed:'
     Guest 'PackageUninstallTest' @((AndroidPath (Join-Path $Dir 'packageevents-target-v1.apk')),
         (AndroidPath (Join-Path $Dir 'packageevents-target-v2.apk')),
         (AndroidPath (Join-Path $SigningFixtures 'v2only.apk'))) 'PackageUninstallTest all passed:' -Uid '1000'
@@ -511,6 +513,13 @@ try {
         'account: attached probe made no authenticator request or owner secret mutation true',
         'account: owner PendingIntent capability and extras preserved true'
     ) 'account: owner PendingIntent capability and extras preserved'
+    $null = Activity 'authenticator-continuation-component-access' $probe '.ProbeActivity' @(
+        '--ez', 'account-continuation', 'true'
+    ) @(
+        'PASS exported authenticator continuation completed across UIDs',
+        'PASS private authenticator continuation denied across UIDs', 'all passed'
+    ) 'all passed'
+    $null = Tool 'stop-continuation-probe' @('am', 'force-stop', $probe)
     $env:GESHER_BINDER_UID = '2000'
     $text = InvokeVm 'explicit-account-grant' @('-cp', (AndroidPath $ServicesDex), 'gesher.services.AccountSecurityTest', 'grant-probe', 'true')
     RequireOutput 'explicit host credential grant' $text @('AccountSecurityTest all passed')

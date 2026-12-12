@@ -266,6 +266,14 @@ jint WindowsHost_sessionLockState(JNIEnv*, jclass) {
   return dev::SessionLockState();
 }
 
+jboolean WindowsHost_deviceAdminAvailable(JNIEnv*, jclass) {
+  return dev::DeviceAdminServer() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean WindowsHost_lockWorkstation(JNIEnv*, jclass) {
+  return dev::LockWorkstation() ? JNI_TRUE : JNI_FALSE;
+}
+
 jint WindowsHost_alarmWait(JNIEnv*, jclass, jlong utcMillis, jboolean wakeup, jint timeoutMs) {
   return dev::AlarmWait(utcMillis, wakeup == JNI_TRUE, timeoutMs);
 }
@@ -482,6 +490,35 @@ jboolean WindowsHost_isLocalDocument(JNIEnv* env, jclass, jstring path) {
   return dev::IsLocalDocument(value) ? JNI_TRUE : JNI_FALSE;
 }
 
+jfloatArray WindowsHost_frameCameraImage(JNIEnv* env, jclass, jstring title, jstring path,
+    jint frame_width, jint frame_height, jint owner_pid, jobject active) {
+  if (!path || !active) {
+    ThrowNullPointerException(env, "Camera framing path and lifetime are required");
+    return nullptr;
+  }
+  jclass cls = env->GetObjectClass(active);
+  if (!cls) return nullptr;
+  jmethodID get = env->GetMethodID(cls, "getAsBoolean", "()Z");
+  env->DeleteLocalRef(cls);
+  if (!get) return nullptr;
+  DocumentActivity activity{env, active, get};
+  auto text = title ? Str(env, title) : std::u16string();
+  if (env->ExceptionCheck()) return nullptr;
+  auto file = Str(env, path);
+  if (env->ExceptionCheck()) return nullptr;
+  auto result = dev::FrameCameraImage(text, file, static_cast<int>(frame_width),
+      static_cast<int>(frame_height), static_cast<uint32_t>(owner_pid),
+      DocumentIsActive, &activity);
+  if (env->ExceptionCheck()) return nullptr;
+  if (!result.available) return nullptr;
+  if (!result.confirmed) return env->NewFloatArray(0);
+  jfloatArray out = env->NewFloatArray(3);
+  if (!out) return nullptr;
+  jfloat values[3] = {result.scale, result.offset_x, result.offset_y};
+  env->SetFloatArrayRegion(out, 0, 3, values);
+  return out;
+}
+
 // Defined JNIEXPORT ... JNICALL (clipboard_bridge.cc, notifications.cc): System V
 // under GESHER already, so they are declared JNICALL here too and registered as they
 // are (GESHER_JNI_SYSV). Declared without JNICALL, GESHER_JNI's thunk called them
@@ -528,6 +565,8 @@ const JNINativeMethod gWindowsHostMethods[] = {
     {"nativeClipboardSequence", "()I", GESHER_JNI(WindowsHost_clipboardSequence)},
     {"nativeForegroundProcess", "()[J", GESHER_JNI(WindowsHost_foregroundProcess)},
     {"nativeSessionLockState", "()I", GESHER_JNI(WindowsHost_sessionLockState)},
+    {"nativeLockWorkstation", "()Z", GESHER_JNI(WindowsHost_lockWorkstation)},
+    {"nativeDeviceAdminAvailable", "()Z", GESHER_JNI(WindowsHost_deviceAdminAvailable)},
     {"nativeAlarmWait", "(JZI)I", GESHER_JNI(WindowsHost_alarmWait)},
     {"nativeAlarmKick", "()V", GESHER_JNI(WindowsHost_alarmKick)},
     {"nativeAppsUseLightTheme", "()I", GESHER_JNI(WindowsHost_appsUseLightTheme)},
@@ -567,6 +606,8 @@ const JNINativeMethod gWindowsHostMethods[] = {
     {"nativePickDocuments", "(I" DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING DEVSVC_STRING
         DEVSVC_STRING "ZZILjava/util/function/BooleanSupplier;)[Ljava/lang/String;", GESHER_JNI(WindowsHost_pickDocuments)},
     {"nativeIsLocalDocument", "(" DEVSVC_STRING ")Z", GESHER_JNI(WindowsHost_isLocalDocument)},
+    {"nativeFrameCameraImage", "(" DEVSVC_STRING DEVSVC_STRING
+        "IIILjava/util/function/BooleanSupplier;)[F", GESHER_JNI(WindowsHost_frameCameraImage)},
     {"nativeIanaZone", "(" DEVSVC_STRING ")" DEVSVC_STRING, GESHER_JNI(WindowsHost_ianaZone)},
     {"nativeRegisterActivator", "(Z)I", GESHER_JNI(WindowsHost_registerActivator)},
     {"nativeRevokeActivator", "()V", GESHER_JNI(WindowsHost_revokeActivator)},
@@ -582,6 +623,8 @@ const JNINativeMethod gRevocableFileDescriptorMethods[] = {
 }  // namespace
 
 int register_gesher_WindowsHost(JNIEnv* env) {
+  // Freeze the actual launch role before untrusted application code can run.
+  (void)gesher::devsvc::DeviceAdminServer();
   if (RegisterGesherNatives(env, "com/gesher/server/RevocableFileDescriptors", gRevocableFileDescriptorMethods,
                             NELEM(gRevocableFileDescriptorMethods)) < 0) return -1;
   RegisterGesherNatives(env, "sun/nio/ch/FileDispatcherImpl", gFileDispatcherMethods,

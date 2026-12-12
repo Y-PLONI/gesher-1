@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdio.h>
 
+#include <atomic>
 #include <cstring>
 
 #include <string>
@@ -166,6 +167,9 @@ void PtraceForkChild();
 int64_t RawSyscallX64(int64_t nr, const int64_t args[6]);
 // Last: exec/spawn/wait and unsupported fork/vfork entry points.
 void RegisterProcess(SymbolTable& table);  // process_bionic.cc
+// RLIMIT_NOFILE and RLIMIT_FSIZE over the table's descriptor and write
+// entries (resource_limits_bionic.cc); RegisterProcess calls it last.
+void WrapResourceLimits(SymbolTable& table);
 
 // kill() of another pid: the shim's own children (also those that exited
 // before exec), else gesher-base's mailbox (process_bionic.cc).
@@ -185,7 +189,12 @@ bool InterruptibleSleep(uint32_t ms, uint32_t* left_ms, int* error);
 // A blocking call's wait (wait4): up to `ms`, running the handlers of signals
 // that arrive. 0, or EINTR when a handler without SA_RESTART ran (one with
 // SA_RESTART returns 0: the call restarts), or a delivery error.
-int InterruptibleWaitPoint(uint32_t ms);
+// A wait also ends when its owner publishes a changed generation. A zero
+// timeout waits indefinitely. Wake publishers must hold no signal-state lock.
+int InterruptibleWaitPoint(uint32_t ms, const std::atomic<uint64_t>& generation,
+                           uint64_t observed);
+void NotifyInterruptibleWaiters();
+void ChildWaitStateChanged();
 
 // As above, observing an interruption before delivering its handlers. The
 // observer is an internal host callback, never loaded application code; it
@@ -213,6 +222,10 @@ void DeliverPendingSignals();
 void DetachSignalInterrupt();
 constexpr int kNoHandler = 0, kHandlersRestart = 1, kHandlersWithoutRestart = 2;
 int DeliverAfterInterrupt();
+// fcntl F_SETLKW/F_OFD_SETLKW (extra_sys_bionic.cc, roadmap N36): waits for
+// the lock; a signal directed at the thread runs its handler and the wait
+// restarts if every handler that ran has SA_RESTART, else fails with EINTR.
+int BlockingRecordLock(int fd, int command, void* lock);
 bool InterruptibleAddressWait(volatile void* address, const void* compare, size_t size,
                               unsigned long ms);
 
@@ -220,7 +233,10 @@ bool InterruptibleAddressWait(volatile void* address, const void* compare, size_
 // in gesher-base's fork set (gesher/fork.h); in the child, while they are
 // still held, each part drops what belonged to the parent's other threads.
 // pthread_bionic.cc: the thread registry and pthread_atfork handlers.
-int RegisterAtfork(void* prepare, void* parent, void* child);
+int RegisterAtfork(void* prepare, void* parent, void* child, void* dso);
+// Drops the handlers registered with `dso` (__cxa_finalize(dso), as bionic's
+// __unregister_atfork), after any fork running handlers has finished.
+void UnregisterAtfork(void* dso);
 void RunAtforkPrepare();
 void RunAtforkParent();
 void RunAtforkChild();

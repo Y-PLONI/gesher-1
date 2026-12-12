@@ -12,7 +12,6 @@
 //  - getauxval(AT_HWCAP): arm64 capability bits, only those the translator
 //    implements (no LSE atomics, so outline-atomics code takes LL/SC paths);
 //  - mallinfo: AAPCS64 passes its struct return's address in x8;
-//  - nexttoward(f): their long double is a whole q register;
 //  - setjmp/longjmp: they save and restore registers, so they must be guest
 //    code (AArch64, emitted here), not the host's;
 //  - the floating-point environment (FPCR/FPSR, fenv_t, FE_* values);
@@ -161,8 +160,9 @@ int64_t GuestClone(const uint64_t a[6]) {
     WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(a[2]), &value, sizeof(value), nullptr);
   }
   if (pid == 0 && (flags & kCloneChildSettid) != 0) {
-    // The child's thread id, as its gettid() returns it.
-    const int32_t value = static_cast<int32_t>(GetCurrentThreadId());
+    // The child's thread id, as its gettid() returns it (tid == pid for the
+    // thread group leader).
+    const int32_t value = static_cast<int32_t>(GetCurrentProcessId());
     WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(a[4]), &value, sizeof(value), nullptr);
   }
   if (pid == 0 && (flags & kCloneChildCleartid) != 0) t_clear_child_tid = a[4];
@@ -471,9 +471,7 @@ int64_t GESHER_SYSV GuestFcntl(int fd, int cmd, int64_t arg) {
 
 // --- getauxval -----------------------------------------------------------------
 void* g_getauxval = nullptr;
-// HWCAP_FP | ASIMD | AES | PMULL | SHA1 | SHA2 | CRC32: what dynarmic's A64
-// frontend implements. Not HWCAP_ATOMICS (LSE is not implemented).
-constexpr uint64_t kHwcap = 0xFB;
+constexpr uint64_t kHwcap = kGuestHwcap;  // translator.h
 const char kPlatform[] = "aarch64";
 
 uint64_t GESHER_SYSV GuestGetauxval(uint64_t type) {
@@ -481,6 +479,14 @@ uint64_t GESHER_SYSV GuestGetauxval(uint64_t type) {
     case 16: return kHwcap;                                // AT_HWCAP
     case 26: return 0;                                     // AT_HWCAP2
     case 15: return reinterpret_cast<uint64_t>(kPlatform);  // AT_PLATFORM
+    case 33: {                                             // AT_SYSINFO_EHDR
+      // The vDSO is the translator's (arm64_runtime.cc), not the host's: x86_64
+      // code in the process keeps the shim's answer.
+      void* const vdso = Host("__gesher_arm64_vdso");
+      if (vdso != nullptr) return reinterpret_cast<uint64_t>(vdso);
+      SetErrno(2);  // ENOENT
+      return 0;
+    }
     default:
       return g_getauxval != nullptr
                  ? reinterpret_cast<uint64_t(GESHER_SYSV*)(uint64_t)>(g_getauxval)(type)
@@ -490,7 +496,8 @@ uint64_t GESHER_SYSV GuestGetauxval(uint64_t type) {
 
 // --- syscall(2) ------------------------------------------------------------------
 // arm64 (generic) syscall number -> the shim function that does the same,
-// with how its result is returned. 'i': int (-1/errno), 'l': long/pointer.
+// with how its result is returned. 'i': int (-1/errno), 'l': long/pointer,
+// 'e': an int that is zero on success or the error number itself.
 struct SyscallMap {
   uint32_t nr;
   const char* fn;
@@ -501,19 +508,24 @@ const SyscallMap kSyscalls[] = {
     {8, "getxattr", 'l'}, {9, "lgetxattr", 'l'}, {10, "__fgetxattr", 'l'},
     {11, "listxattr", 'l'}, {12, "llistxattr", 'l'}, {13, "__flistxattr", 'l'},
     {14, "removexattr", 'i'}, {15, "lremovexattr", 'i'}, {16, "fremovexattr", 'i'},
-    {17, "getcwd", 'p'},      {23, "dup", 'i'},          {24, "dup3", 'i'},
+    {17, "getcwd", 'p'},      {19, "eventfd", 'i'},      {20, "epoll_create1", 'i'},
+    {23, "dup", 'i'},         {24, "dup3", 'i'},
     {26, "inotify_init1", 'i'}, {27, "inotify_add_watch", 'i'}, {28, "inotify_rm_watch", 'i'},
     {32, "flock", 'i'},
     {25, "fcntl", 'i'},       {29, "ioctl", 'i'},        {34, "mkdirat", 'i'},
     {35, "unlinkat", 'i'},    {38, "renameat", 'i'},     {43, "statfs", 'i'},
-    {44, "fstatfs", 'i'},     {46, "ftruncate", 'i'},    {61, "getdents64", 'l'},
+    {44, "fstatfs", 'i'},     {46, "ftruncate", 'i'},    {47, "fallocate", 'i'},
     {48, "faccessat", 'i'},   {56, "openat", 'i'},       {57, "close", 'i'},
-    {59, "pipe2", 'i'},       {62, "lseek", 'l'},        {63, "read", 'l'},
+    {59, "pipe2", 'i'},       {61, "getdents64", 'l'},   {62, "lseek", 'l'},
+    {63, "read", 'l'},
     {64, "write", 'l'},       {65, "readv", 'l'},        {66, "writev", 'l'},
-    {67, "pread64", 'l'},     {68, "pwrite64", 'l'},     {78, "readlinkat", 'l'},
+    {67, "pread64", 'l'},     {68, "pwrite64", 'l'},
+    // On LP64 the full offset is in a[3]; the shim ignores the fifth word.
+    {69, "preadv64", 'l'},    {70, "pwritev64", 'l'},    {78, "readlinkat", 'l'},
     {82, "fsync", 'i'},       {83, "fdatasync", 'i'},    {94, "_exit", 'i'},
     {85, "timerfd_create", 'i'}, {86, "timerfd_settime", 'i'}, {87, "timerfd_gettime", 'i'},
-    {101, "nanosleep", 'i'},  {113, "clock_gettime", 'i'}, {114, "clock_getres", 'i'},
+    {101, "nanosleep", 'i'},  {102, "getitimer", 'i'},   {103, "setitimer", 'i'},
+    {113, "clock_gettime", 'i'}, {114, "clock_getres", 'i'},
     {117, "__gesher_ptrace_syscall", 'l'}, {260, "wait4", 'i'},
     {124, "sched_yield", 'i'}, {123, "sched_getaffinity", 'i'}, {129, "kill", 'i'},
     {130, "tkill", 'i'},      {131, "tgkill", 'i'},     {132, "sigaltstack", 'i'},
@@ -523,7 +535,11 @@ const SyscallMap kSyscalls[] = {
     {172, "getpid", 'i'},     {173, "getppid", 'i'},     {174, "getuid", 'i'},
     {175, "geteuid", 'i'},    {176, "getgid", 'i'},      {177, "getegid", 'i'},
     {179, "sysinfo", 'i'},    {198, "socket", 'i'},      {203, "connect", 'i'},
-    {215, "munmap", 'i'},     {222, "mmap", 'l'},        {226, "mprotect", 'i'},
+    // execve: a raw SVC in a forked child (Appdome's loader runs a program with
+    // its output on a pipe, #683). Returns only on failure.
+    {221, "execve", 'i'},
+    {215, "munmap", 'i'},     {222, "mmap", 'l'},        {223, "posix_fadvise64", 'e'},
+    {226, "mprotect", 'i'},
     {228, "mlock", 'i'},      {229, "munlock", 'i'},     {230, "mlockall", 'i'},
     {231, "munlockall", 'i'},  {233, "madvise", 'i'},     {278, "getrandom", 'l'},
     {279, "memfd_create", 'i'}, {284, "mlock2", 'i'},
@@ -583,14 +599,177 @@ std::mutex g_guest_mapping_mutex;
 // constructor that maps under the ELF loader's lock (which the fork only
 // tries) goes on between rounds. The parent and child handlers run after it
 // is given back.
+//
+// The guest heap gate. The clone copies the address space while the
+// parent's other threads run on: only the state no thread changes during the
+// clone reaches the child consistent. The fork set and the locks above keep
+// threads out of Gesher's own state, and ntdll holds the heap's lock for the
+// clone, but the heap's low-fragmentation front end (which serves nearly
+// every small block) allocates and frees without that lock. A guest thread
+// in malloc or free at the clone could leave the child a heap whose bucket
+// and block records disagree, and the child's first allocations from that
+// bucket would fail it (heap corruption ends a process without a signal).
+// Bionic's own fork keeps every thread out of the allocator for the fork
+// (its allocators' pthread_atfork handlers lock every arena); this gate does
+// the same for the guest's malloc family (below): each call counts itself in
+// while the gate is open, and the fork, at the start of a round after the
+// mapping lock, closes the gate and waits briefly for the calls in progress
+// to leave. Such a call holds no lock the fork holds (the fork set is not
+// held yet; a heap call takes no Gesher lock but the aligned-block table's,
+// which is in the set), so they leave at once unless preempted; a round in
+// which they do not leave in time gives everything back like any round that
+// finds a lock busy. Threads that call the guest malloc while it is closed
+// wait for it to open, as they would for an arena lock.
+constexpr size_t kHeapGateSlots = 64;  // spread over cache lines: no shared write per call
+struct alignas(64) HeapGateSlot {
+  std::atomic<int32_t> inside{0};
+};
+HeapGateSlot g_heap_gate_slots[kHeapGateSlots];
+std::atomic<int32_t> g_heap_gate_closed{0};
+std::atomic<uint32_t> g_heap_gate_next{0};
+thread_local int32_t t_heap_gate_depth = 0;
+thread_local int32_t t_heap_gate_slot = -1;
+// How long a round waits for the heap calls in progress to leave.
+constexpr ULONGLONG kHeapGateDrainMs = 50;
+
+class GuestHeapCall {
+ public:
+  GuestHeapCall() {
+    // Nested (a guest handler that interrupted this thread's heap call): the
+    // outer call already counts this thread.
+    if (t_heap_gate_depth++ > 0) return;
+    if (t_heap_gate_slot < 0) {
+      t_heap_gate_slot =
+          static_cast<int32_t>(g_heap_gate_next.fetch_add(1, std::memory_order_relaxed) % kHeapGateSlots);
+    }
+    std::atomic<int32_t>& inside = g_heap_gate_slots[t_heap_gate_slot].inside;
+    for (unsigned waits = 0;;) {
+      // Counted in, then the gate checked; the fork closes it, then reads the
+      // counts (both sequentially consistent): one of the two sees the other.
+      inside.fetch_add(1, std::memory_order_seq_cst);
+      if (g_heap_gate_closed.load(std::memory_order_seq_cst) == 0) return;
+      inside.fetch_sub(1, std::memory_order_seq_cst);
+      while (g_heap_gate_closed.load(std::memory_order_acquire) != 0) {
+        if (waits++ < 64) SwitchToThread();
+        else Sleep(1);
+      }
+    }
+  }
+  ~GuestHeapCall() {
+    if (--t_heap_gate_depth > 0) return;
+    // Release: the fork that sees this thread out sees its heap writes done.
+    g_heap_gate_slots[t_heap_gate_slot].inside.fetch_sub(1, std::memory_order_release);
+  }
+  GuestHeapCall(const GuestHeapCall&) = delete;
+  GuestHeapCall& operator=(const GuestHeapCall&) = delete;
+};
+
+// The calling thread's own count: 1 while it is inside a heap call. A fork
+// from a guest handler that interrupted one of this thread's heap calls (a
+// crash reporter's SIGSEGV handler forking for a fault inside free, which
+// fault_signals delivers on this thread) must not wait for itself: it would
+// fail every round until the fork set's deadline. Such a fork leaves the
+// child that heap call's state, as a fork from a signal handler does on Linux.
+int32_t OwnHeapGateCount(size_t slot) {
+  return t_heap_gate_depth > 0 && t_heap_gate_slot == static_cast<int32_t>(slot) ? 1 : 0;
+}
+
+bool HeapGateEmpty() {
+  for (size_t i = 0; i < kHeapGateSlots; ++i) {
+    if (g_heap_gate_slots[i].inside.load(std::memory_order_seq_cst) != OwnHeapGateCount(i)) return false;
+  }
+  return true;
+}
+
+// Closes the gate and waits (bounded) for the heap calls in progress; false,
+// with the gate open again, when one is still inside at the bound.
+bool CloseHeapGate() {
+  g_heap_gate_closed.store(1, std::memory_order_seq_cst);
+  const ULONGLONG start = GetTickCount64();
+  for (unsigned i = 0; !HeapGateEmpty(); ++i) {
+    if (GetTickCount64() - start >= kHeapGateDrainMs) {
+      g_heap_gate_closed.store(0, std::memory_order_seq_cst);
+      return false;
+    }
+    if (i < 64) SwitchToThread();
+    else Sleep(1);
+  }
+  return true;
+}
+
+void OpenHeapGate() { g_heap_gate_closed.store(0, std::memory_order_seq_cst); }
+
+// In the child: none of the parent's other threads exists, so none is inside
+// or waiting; the forking thread keeps only its own count (a heap call a
+// handler interrupted, left when the handler returns).
+void ResetHeapGateInChild() {
+  for (size_t i = 0; i < kHeapGateSlots; ++i) {
+    g_heap_gate_slots[i].inside.store(OwnHeapGateCount(i), std::memory_order_relaxed);
+  }
+  g_heap_gate_closed.store(0, std::memory_order_seq_cst);
+}
+
 int GESHER_SYSV GuestMappingForFork(int op) {
-  if (op == 0) return g_guest_mapping_mutex.try_lock() ? 1 : 0;
+  if (op == 0) {
+    if (!g_guest_mapping_mutex.try_lock()) return 0;
+    if (!CloseHeapGate()) {
+      g_guest_mapping_mutex.unlock();
+      return 0;
+    }
+    return 1;
+  }
   if (op == 1) {
+    OpenHeapGate();
     g_guest_mapping_mutex.unlock();
   } else {
+    ResetHeapGateInChild();
     new (&g_guest_mapping_mutex) std::mutex();  // the parent's waiters are not the child's
   }
   return 1;
+}
+
+// The guest's malloc family: the shim's functions inside the heap gate.
+void* g_malloc = nullptr;
+void* g_free = nullptr;
+void* g_calloc = nullptr;
+void* g_realloc = nullptr;
+void* g_reallocarray = nullptr;
+void* g_posix_memalign = nullptr;
+void* g_memalign = nullptr;
+void* g_aligned_alloc = nullptr;
+
+void* GESHER_SYSV GuestMalloc(size_t n) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(size_t)>(g_malloc)(n);
+}
+void GESHER_SYSV GuestFree(void* p) {
+  if (p == nullptr) return;  // touches no heap
+  GuestHeapCall call;
+  reinterpret_cast<void(GESHER_SYSV*)(void*)>(g_free)(p);
+}
+void* GESHER_SYSV GuestCalloc(size_t n, size_t m) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(size_t, size_t)>(g_calloc)(n, m);
+}
+void* GESHER_SYSV GuestRealloc(void* p, size_t n) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(void*, size_t)>(g_realloc)(p, n);
+}
+void* GESHER_SYSV GuestReallocarray(void* p, size_t count, size_t size) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(void*, size_t, size_t)>(g_reallocarray)(p, count, size);
+}
+int GESHER_SYSV GuestPosixMemalign(void** out, size_t align, size_t size) {
+  GuestHeapCall call;
+  return reinterpret_cast<int(GESHER_SYSV*)(void**, size_t, size_t)>(g_posix_memalign)(out, align, size);
+}
+void* GESHER_SYSV GuestMemalign(size_t align, size_t size) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(size_t, size_t)>(g_memalign)(align, size);
+}
+void* GESHER_SYSV GuestAlignedAlloc(size_t align, size_t size) {
+  GuestHeapCall call;
+  return reinterpret_cast<void*(GESHER_SYSV*)(size_t, size_t)>(g_aligned_alloc)(align, size);
 }
 
 using GuestMappingLock = std::lock_guard<std::mutex>;
@@ -610,6 +789,10 @@ int GESHER_SYSV GuestMprotect(void* addr, size_t len, int prot) {
   if (r == 0) GuestProtectionChanged(addr, len, (prot & kProtExec) != 0,
                                      (prot & kProtWrite) != 0, false);
   if (r == 0 && (prot & kProtExec) != 0) AddGuestCode(addr, len);
+  // Without PROT_EXEC the pages are data: a call there is SIGSEGV on a
+  // device, not a run of what was translated while they were executable.
+  // (The translator's own pages stay guest code: GuestCodeUnmapped.)
+  if (r == 0 && (prot & kProtExec) == 0) GuestCodeUnmapped(addr, len);
   return r;
 }
 
@@ -621,15 +804,19 @@ void* GESHER_SYSV GuestMmap(void* addr, size_t len, int prot, int flags, int fd,
   // New contents: an executable mapping may reuse an address (MAP_FIXED, or
   // one an unmapped library or JIT buffer had) whose old code was translated.
   GuestProtectionChanged(p, len, (prot & kProtExec) != 0, (prot & kProtWrite) != 0, true);
+  // A mapping that is not executable replaces whatever code was there (a
+  // MAP_FIXED over a JIT buffer or a library's text): data until an mprotect.
   if ((prot & kProtExec) != 0) AddGuestCode(p, len);
+  else GuestCodeUnmapped(p, len);
   return p;
 }
 
-// The pages' last guest protection no longer describes their contents.
+// The pages are gone: no longer guest code, and no translation of them stays
+// for whatever is mapped at their addresses next.
 int GESHER_SYSV GuestMunmap(void* addr, size_t len) {
   GuestMappingLock lock(g_guest_mapping_mutex);
   int r = reinterpret_cast<int(GESHER_SYSV*)(void*, size_t)>(g_munmap)(addr, len);
-  if (r == 0) ForgetGuestProtection(addr, len);
+  if (r == 0) GuestCodeUnmapped(addr, len);
   return r;
 }
 
@@ -639,6 +826,7 @@ int GESHER_SYSV GuestMunmap(void* addr, size_t len) {
 // guest may move a buffer of new code over pages that ran older code and then
 // make it R-X. Shrinking in place unmaps the tail.
 constexpr int kMremapFixed = 2;
+constexpr int kMremapDontUnmap = 4;
 void* g_mremap = nullptr;
 
 void* GESHER_SYSV GuestMremap(void* addr, size_t old_size, size_t new_size, int flags,
@@ -649,11 +837,20 @@ void* GESHER_SYSV GuestMremap(void* addr, size_t old_size, size_t new_size, int 
   if (p == reinterpret_cast<void*>(-1)) return p;
   if (p == addr) {
     if (new_size < old_size) {
-      ForgetGuestProtection(static_cast<uint8_t*>(addr) + new_size, old_size - new_size);
+      GuestCodeUnmapped(static_cast<uint8_t*>(addr) + new_size, old_size - new_size);
+    } else if (new_size > old_size && old_size != 0 &&
+               InGuestCode(reinterpret_cast<uintptr_t>(addr))) {
+      // An executable mapping grown in place: its new pages have its
+      // protection, and whatever was translated at their addresses is gone.
+      void* tail = static_cast<uint8_t*>(addr) + old_size;
+      GuestProtectionChanged(tail, new_size - old_size, true, true, true);
+      AddGuestCode(tail, new_size - old_size);
     }
     return p;
   }
-  GuestMappingMoved(addr, old_size, p, new_size);
+  // An old size of 0 duplicates a shared mapping: the source stays.
+  GuestMappingMoved(addr, old_size, p, new_size,
+                    old_size != 0 && (flags & kMremapDontUnmap) == 0);
   return p;
 }
 
@@ -706,6 +903,12 @@ int64_t DoSyscall(uint64_t nr, const int64_t a[6]) {
       return reinterpret_cast<int64_t(GESHER_SYSV*)(int64_t, int64_t, int64_t, int64_t, int64_t,
                                                      int64_t, int64_t)>(g_host_syscall)(
           nr == 98 ? 202 : 186, a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 99:   // set_robust_list -> SYS_set_robust_list = 273
+    case 100:  // get_robust_list -> SYS_get_robust_list = 274
+      if (g_host_syscall == nullptr) break;
+      return reinterpret_cast<int64_t(GESHER_SYSV*)(int64_t, int64_t, int64_t, int64_t, int64_t,
+                                                     int64_t, int64_t)>(g_host_syscall)(
+          nr == 99 ? 273 : 274, a[0], a[1], a[2], a[3], a[4], a[5]);
     case 80:  // fstat
       return GuestFstat(static_cast<int>(a[0]), reinterpret_cast<A64Stat*>(a[1]));
     case 79:  // newfstatat
@@ -771,6 +974,12 @@ int64_t DoSyscall(uint64_t nr, const int64_t a[6]) {
       if (it == g_syscalls.end() || it->second.first == nullptr) break;
       int64_t r = reinterpret_cast<HostFn6>(it->second.first)(a[0], a[1], a[2], a[3], a[4], a[5]);
       if (it->second.second == 'i') return static_cast<int32_t>(r);
+      if (it->second.second == 'e') {
+        const int error = static_cast<int32_t>(r);
+        if (error == 0) return 0;
+        SetErrno(error);
+        return -1;
+      }
       if (it->second.second == 'p') return r == 0 ? -1 : static_cast<int64_t>(std::strlen(reinterpret_cast<const char*>(r)) + 1);
       return r;
     }
@@ -972,6 +1181,46 @@ const VaFn kVaFunctions[] = {
     {"vwprintf", 1},         {"vfwprintf", 2},        {"gzvprintf", 2},
 };
 
+// printf-like functions and the va_list forms the shim exports for them. The
+// guest's variable arguments are read where AAPCS64 put them (X registers, V
+// registers, stack), not from a System V layout the registers and stack were
+// copied into: there the ninth floating-point argument would be read from the
+// slot of the seventh integer one, a long double would have lost its high
+// half, and only the first stack words would be there at all.
+struct VariadicFn {
+  const char* name;
+  const char* va_name;
+  int fixed;  // named arguments, all integers or pointers
+};
+constexpr VariadicFn kVariadicFunctions[] = {
+    {"printf", "vprintf", 1},
+    {"fprintf", "vfprintf", 2},
+    {"sprintf", "vsprintf", 2},
+    {"snprintf", "vsnprintf", 3},
+    {"dprintf", "vdprintf", 2},
+    {"asprintf", "vasprintf", 2},
+    {"__sprintf_chk", "__vsprintf_chk", 4},
+    {"__snprintf_chk", "__vsnprintf_chk", 5},
+    {"wprintf", "vwprintf", 1},
+    {"fwprintf", "vfwprintf", 2},
+    {"swprintf", "vswprintf", 3},
+    {"syslog", "vsyslog", 2},
+    {"__android_log_print", "__android_log_vprint", 3},
+    {"__android_log_buf_print", "__android_log_buf_vprint", 4},
+    {"__android_log_assert", "__android_log_vassert", 3},
+    {"gzprintf", "gzvprintf", 2},
+};
+// The va_list is the argument after the named ones and must be in one of the
+// six System V integer registers: a row that could not be registered is a
+// build error here, not a function silently left on the generic call.
+constexpr bool VariadicRowsFit() {
+  for (const VariadicFn& v : kVariadicFunctions) {
+    if (v.fixed < 0 || v.fixed >= 6) return false;
+  }
+  return true;
+}
+static_assert(VariadicRowsFit(), "a printf-like function has too many named arguments");
+
 void Override(const char* name, void* host_wrapper) {
   if (host_wrapper != nullptr) g_overrides[name] = BindHost(host_wrapper, -1);
 }
@@ -994,17 +1243,26 @@ int64_t GuestRawSyscall(uint64_t nr, const uint64_t args[6]) {
   if (nr == 220) return GuestClone(args);  // clone: raw result already
   int64_t a[6];
   for (int i = 0; i < 6; ++i) a[i] = static_cast<int64_t>(args[i]);
-  int64_t r = DoSyscall(nr, a);
-  if (r == -1) {
-    int* e = HostErrno();
-    return -(e != nullptr && *e != 0 ? *e : kEFAULT);
+  // Only the named syscall() wrapper publishes an errno value to guest libc.
+  int* e = HostErrno();
+  int saved_errno = 0;
+  if (e != nullptr) {
+    saved_errno = *e;
+    *e = 0;
   }
-  return r;
+  const int64_t result = DoSyscall(nr, a);
+  const int error = (e != nullptr && *e != 0) ? *e : kEFAULT;
+  if (e != nullptr) *e = saved_errno;
+  return result == -1 ? -error : result;
 }
 
 bool InitGuestLibc() {
   for (const VaFn& v : kVaFunctions) AddVaListFunction(Host(v.name), v.index);
 
+  // A function the shim has no va_list form for keeps the generic call.
+  for (const VariadicFn& v : kVariadicFunctions) {
+    AddVariadicFunction(Host(v.name), Host(v.va_name), v.fixed);
+  }
   AddPointerVariadicFunction(Host("sscanf"), Host("vsscanf"), 2);
   AddPointerVariadicFunction(Host("fscanf"), Host("vfscanf"), 2);
   AddPointerVariadicFunction(Host("scanf"), Host("vscanf"), 1);
@@ -1041,6 +1299,12 @@ bool InitGuestLibc() {
   g_nftw = Host("nftw");
   if (g_ftw) for (const char* name : {"ftw", "ftw64"}) Override(name, reinterpret_cast<void*>(&GuestFtw));
   if (g_nftw) for (const char* name : {"nftw", "nftw64"}) Override(name, reinterpret_cast<void*>(&GuestNftw));
+
+  // AAPCS64's >16-byte callback aggregate is indirect; generic scalar
+  // translation cannot feed System V's by-value stack argument.
+  if (void* codec_callback = Host("__gesher_AMediaCodec_setAsyncNotifyCallback")) {
+    Override("AMediaCodec_setAsyncNotifyCallback", codec_callback);
+  }
 
   g_epoll_ctl = Host("epoll_ctl");
   g_epoll_wait = Host("epoll_wait");
@@ -1091,6 +1355,26 @@ bool InitGuestLibc() {
   g_signal_exit_code = reinterpret_cast<unsigned(GESHER_SYSV*)(int)>(Host("__gesher_signal_exit_code"));
   for (const char* n : {"fork", "vfork"}) Override(n, reinterpret_cast<void*>(&GuestFork));
   Override("_Fork", reinterpret_cast<void*>(&GuestUnderscoreFork));
+  // The malloc family inside the heap gate a fork closes (GuestMappingForFork).
+  struct HeapFunction {
+    const char* name;
+    void** host;
+    void* wrapper;
+  };
+  const HeapFunction heap_functions[] = {
+      {"malloc", &g_malloc, reinterpret_cast<void*>(&GuestMalloc)},
+      {"free", &g_free, reinterpret_cast<void*>(&GuestFree)},
+      {"calloc", &g_calloc, reinterpret_cast<void*>(&GuestCalloc)},
+      {"realloc", &g_realloc, reinterpret_cast<void*>(&GuestRealloc)},
+      {"reallocarray", &g_reallocarray, reinterpret_cast<void*>(&GuestReallocarray)},
+      {"posix_memalign", &g_posix_memalign, reinterpret_cast<void*>(&GuestPosixMemalign)},
+      {"memalign", &g_memalign, reinterpret_cast<void*>(&GuestMemalign)},
+      {"aligned_alloc", &g_aligned_alloc, reinterpret_cast<void*>(&GuestAlignedAlloc)},
+  };
+  for (const HeapFunction& f : heap_functions) {
+    *f.host = Host(f.name);
+    if (*f.host != nullptr) Override(f.name, f.wrapper);
+  }
   g_sigaction = Host("sigaction");
 
   g_spawn_addopen = Host("posix_spawn_file_actions_addopen");
@@ -1176,36 +1460,8 @@ bool InitGuestLibc() {
     g_overrides["mallinfo"] = code;
   }
 
-  // nexttoward(f)'s long double is a binary128 in q1, of which the bridge
-  // carries only the low 64 bits: a guest stub stores q1 and passes its
-  // address (x0) to the shim's pointer form; x stays in v0.
-  for (const char* name : {"nexttoward", "nexttowardf"}) {
-    void* fn = Host((std::string("__gesher_arm64_") + name).c_str());
-    if (fn == nullptr) continue;
-    void* entry = BindHost(fn, -1);
-    if (entry == nullptr) {
-      std::fprintf(stderr, "gesher arm64: cannot bind the %s host entry\n", name);
-      return false;
-    }
-    const uint64_t host = reinterpret_cast<uint64_t>(entry);
-    const uint32_t stub[] = {
-        0xA9BE7BFDu,  // stp x29, x30, [sp, #-32]!
-        0x3D8007E1u,  // str q1, [sp, #16]
-        0x910043E0u,  // add x0, sp, #16
-        0x580000B0u,  // ldr x16, the address below
-        0xD63F0200u,  // blr x16
-        0xA8C27BFDu,  // ldp x29, x30, [sp], #32
-        0xD65F03C0u,  // ret
-        0xD503201Fu,  // nop (aligns the address)
-        static_cast<uint32_t>(host), static_cast<uint32_t>(host >> 32),
-    };
-    void* code = EmitGuestCode(stub, sizeof(stub) / 4);
-    if (code == nullptr) {
-      std::fprintf(stderr, "gesher arm64: cannot emit guest code for %s\n", name);
-      return false;
-    }
-    g_overrides[name] = code;
-  }
+  // nexttoward(f) and lroundl take their binary128 long double in a whole V
+  // register, which the bridge carries (thunks.S): no entry of their own.
   return true;
 }
 

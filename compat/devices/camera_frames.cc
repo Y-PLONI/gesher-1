@@ -32,6 +32,7 @@
 #include "core_jni_helpers.h"
 #include "camera_frames.h"
 #include "camera_trace.h"
+#include "../media/ndk/image_reader.h"
 #include "../media/surface/reader_surface.h"
 #include <gesher/rgba_buffers.h>
 #include "../media/video/video_decoder.h"
@@ -450,7 +451,7 @@ jobject Image_getHardwareBuffer(JNIEnv* env, jobject thiz) {
   // An existing GPU form (an EGLImage the app kept from an earlier frame in this
   // buffer) takes this frame's pixels now, when the app asks for the image.
   gesher::bionic::ahb::FlushRgbaToGpu(image->rgba);
-  return gesher::media::ReaderHardwareBuffer(env, image->rgba, image->width, image->height);
+  return gesher::media::ReaderHardwareBuffer(env, image->rgba);
 }
 
 // --- frames into a reader ----------------------------------------------------------------
@@ -695,11 +696,18 @@ jint CameraFrames_deliver(JNIEnv* env, jclass, jobject surface, jbyteArray nv12,
                           jlong ts, jbyteArray jpeg) {
   gesher::devices::camera::TraceSample trace(gDeliveryTrace);
   if (surface == nullptr || nv12 == nullptr) return -1;
-  jsize size = env->GetArrayLength(nv12);
-  if (size < w * h * 3 / 2) return -1;
+  const jsize size = env->GetArrayLength(nv12);
+  const int64_t luma = static_cast<int64_t>(w) * h;
+  // Rejected before the array is pinned, with the same -1 as absent input.
+  if (w <= 0 || h <= 0 || w % 2 != 0 || h % 2 != 0 || size < luma + luma / 2) return -1;
   trace.Step(0);
   jbyte* frame = env->GetByteArrayElements(nv12, nullptr);
+  if (frame == nullptr) return NO_MEMORY;
   jbyte* jpegBytes = jpeg != nullptr ? env->GetByteArrayElements(jpeg, nullptr) : nullptr;
+  if (jpeg != nullptr && jpegBytes == nullptr) {
+    env->ReleaseByteArrayElements(nv12, frame, JNI_ABORT);
+    return NO_MEMORY;
+  }
   trace.Step(1);
   jint result = NO_INIT;
   auto r = ReaderForSurface(env, surface);
@@ -713,22 +721,28 @@ jint CameraFrames_deliver(JNIEnv* env, jclass, jobject surface, jbyteArray nv12,
     ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
     trace.Step(2);
     if (window != nullptr) {
-      // A window: drawn at the window's size, RGBA.
-      int ww = ANativeWindow_getWidth(window), wh = ANativeWindow_getHeight(window);
-      if (ww <= 0 || wh <= 0) {
-        ww = w;
-        wh = h;
-      }
-      result = ANativeWindow_setBuffersGeometry(window, ww, wh, kHalRgba8888);
-      ANativeWindow_Buffer buffer;
-      if (result == OK) result = ANativeWindow_lock(window, &buffer, nullptr);
-      trace.Step(3);
-      if (result == OK) {
-        Nv12ToRgba(reinterpret_cast<uint8_t*>(frame), w, h, static_cast<uint8_t*>(buffer.bits),
-                   buffer.stride, std::min(buffer.width, ww), std::min(buffer.height, wh));
-        trace.Step(4);
-        result = ANativeWindow_unlockAndPost(window);
-        trace.Step(5);
+      const auto yuv = gesher::media::QueueNdkReaderCameraFrame(
+          window, reinterpret_cast<uint8_t*>(frame), size, w, h, ts);
+      if (yuv.has_value()) {
+        result = *yuv;
+      } else {
+        // A window: drawn at the window's size, RGBA.
+        int ww = ANativeWindow_getWidth(window), wh = ANativeWindow_getHeight(window);
+        if (ww <= 0 || wh <= 0) {
+          ww = w;
+          wh = h;
+        }
+        result = ANativeWindow_setBuffersGeometry(window, ww, wh, kHalRgba8888);
+        ANativeWindow_Buffer buffer;
+        if (result == OK) result = ANativeWindow_lock(window, &buffer, nullptr);
+        trace.Step(3);
+        if (result == OK) {
+          Nv12ToRgba(reinterpret_cast<uint8_t*>(frame), w, h, static_cast<uint8_t*>(buffer.bits),
+                     buffer.stride, std::min(buffer.width, ww), std::min(buffer.height, wh));
+          trace.Step(4);
+          result = ANativeWindow_unlockAndPost(window);
+          trace.Step(5);
+        }
       }
       ANativeWindow_release(window);
     }
@@ -1006,17 +1020,17 @@ void LegacyCamera_release(JNIEnv* env, jobject thiz) {
   LegacyVoid(env, "release", "(" LEGACY_CAMERA ")V", thiz);
 }
 
-// unlock, lock, reconnect, stopSmoothZoom, stopFaceDetection, setDisplayOrientation,
-// enableFocusMoveCallback, setPreviewCallbackSurface: nothing to do for an open camera
-// (one process, no focus-move callbacks, frames are not rotated).
-void LegacyCamera_check(JNIEnv* env, jobject thiz) {
-  LegacyVoid(env, "check", "(" LEGACY_CAMERA ")V", thiz);
+// lock, unlock, reconnect: nothing to do while open; they fail once disconnected.
+void LegacyCamera_lock(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "lock", "(" LEGACY_CAMERA ")V", thiz);
 }
 
-void LegacyCamera_checkInt(JNIEnv* env, jobject thiz, jint) { LegacyCamera_check(env, thiz); }
+void LegacyCamera_unlock(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "unlock", "(" LEGACY_CAMERA ")V", thiz);
+}
 
-void LegacyCamera_checkObject(JNIEnv* env, jobject thiz, jobject) {
-  LegacyCamera_check(env, thiz);
+void LegacyCamera_reconnect(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "reconnect", "(" LEGACY_CAMERA ")V", thiz);
 }
 
 void LegacyCamera_setPreviewSurface(JNIEnv* env, jobject thiz, jobject surface) {
@@ -1070,9 +1084,29 @@ void LegacyCamera_startFaceDetection(JNIEnv* env, jobject thiz, jint type) {
   LegacyVoid(env, "startFaceDetection", "(" LEGACY_CAMERA "I)V", thiz, type);
 }
 
-jboolean LegacyCamera_enableShutterSound(JNIEnv* env, jobject thiz, jboolean) {
-  LegacyCamera_check(env, thiz);
-  return JNI_TRUE;
+jboolean LegacyCamera_enableShutterSound(JNIEnv* env, jobject thiz, jboolean enabled) {
+  jmethodID m = LegacyMethod(env, "enableShutterSound", "(" LEGACY_CAMERA "Z)Z");
+  return m != nullptr ? env->CallStaticBooleanMethod(LegacyClass(env), m, thiz, enabled) : JNI_FALSE;
+}
+
+void LegacyCamera_setDisplayOrientation(JNIEnv* env, jobject thiz, jint degrees) {
+  LegacyVoid(env, "setDisplayOrientation", "(" LEGACY_CAMERA "I)V", thiz, degrees);
+}
+
+void LegacyCamera_stopSmoothZoom(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "stopSmoothZoom", "(" LEGACY_CAMERA ")V", thiz);
+}
+
+void LegacyCamera_stopFaceDetection(JNIEnv* env, jobject thiz) {
+  LegacyVoid(env, "stopFaceDetection", "(" LEGACY_CAMERA ")V", thiz);
+}
+
+void LegacyCamera_enableFocusMoveCallback(JNIEnv* env, jobject thiz, jint enable) {
+  LegacyVoid(env, "enableFocusMoveCallback", "(" LEGACY_CAMERA "I)V", thiz, enable);
+}
+
+void LegacyCamera_setPreviewCallbackSurface(JNIEnv* env, jobject thiz, jobject surface) {
+  LegacyVoid(env, "setPreviewCallbackSurface", "(" LEGACY_CAMERA "Landroid/view/Surface;)V", thiz, surface);
 }
 
 void LegacyCamera_setParameters(JNIEnv* env, jobject thiz, jstring params) {
@@ -1105,9 +1139,9 @@ const JNINativeMethod gLegacyCameraMethods[] = {
      "(Ljava/lang/Object;ILandroid/content/res/CameraCompatibilityInfo;ZLandroid/os/Parcel;I)I",
      GESHER_JNI(LegacyCamera_setup)},
     {"native_release", "()V", GESHER_JNI(LegacyCamera_release)},
-    {"unlock", "()V", GESHER_JNI(LegacyCamera_check)},
-    {"lock", "()V", GESHER_JNI(LegacyCamera_check)},
-    {"reconnect", "()V", GESHER_JNI(LegacyCamera_check)},
+    {"unlock", "()V", GESHER_JNI(LegacyCamera_unlock)},
+    {"lock", "()V", GESHER_JNI(LegacyCamera_lock)},
+    {"reconnect", "()V", GESHER_JNI(LegacyCamera_reconnect)},
     {"setPreviewSurface", "(Landroid/view/Surface;)V", GESHER_JNI(LegacyCamera_setPreviewSurface)},
     {"setPreviewTexture", "(Landroid/graphics/SurfaceTexture;)V",
      GESHER_JNI(LegacyCamera_setPreviewTexture)},
@@ -1117,17 +1151,17 @@ const JNINativeMethod gLegacyCameraMethods[] = {
     {"setHasPreviewCallback", "(ZZ)V", GESHER_JNI(LegacyCamera_setHasPreviewCallback)},
     {"_addCallbackBuffer", "([BI)V", GESHER_JNI(LegacyCamera_addCallbackBuffer)},
     {"setPreviewCallbackSurface", "(Landroid/view/Surface;)V",
-     GESHER_JNI(LegacyCamera_checkObject)},
+     GESHER_JNI(LegacyCamera_setPreviewCallbackSurface)},
     {"native_autoFocus", "()V", GESHER_JNI(LegacyCamera_autoFocus)},
     {"native_cancelAutoFocus", "()V", GESHER_JNI(LegacyCamera_cancelAutoFocus)},
-    {"enableFocusMoveCallback", "(I)V", GESHER_JNI(LegacyCamera_checkInt)},
+    {"enableFocusMoveCallback", "(I)V", GESHER_JNI(LegacyCamera_enableFocusMoveCallback)},
     {"native_takePicture", "(I)V", GESHER_JNI(LegacyCamera_takePicture)},
     {"startSmoothZoom", "(I)V", GESHER_JNI(LegacyCamera_startSmoothZoom)},
-    {"stopSmoothZoom", "()V", GESHER_JNI(LegacyCamera_check)},
-    {"setDisplayOrientation", "(I)V", GESHER_JNI(LegacyCamera_checkInt)},
+    {"stopSmoothZoom", "()V", GESHER_JNI(LegacyCamera_stopSmoothZoom)},
+    {"setDisplayOrientation", "(I)V", GESHER_JNI(LegacyCamera_setDisplayOrientation)},
     {"_enableShutterSound", "(Z)Z", GESHER_JNI(LegacyCamera_enableShutterSound)},
     {"_startFaceDetection", "(I)V", GESHER_JNI(LegacyCamera_startFaceDetection)},
-    {"_stopFaceDetection", "()V", GESHER_JNI(LegacyCamera_check)},
+    {"_stopFaceDetection", "()V", GESHER_JNI(LegacyCamera_stopFaceDetection)},
     {"native_setParameters", "(Ljava/lang/String;)V", GESHER_JNI(LegacyCamera_setParameters)},
     {"native_getParameters", "()Ljava/lang/String;", GESHER_JNI(LegacyCamera_getParameters)},
     {"setAudioRestriction", "(I)V", GESHER_JNI(LegacyCamera_setAudioRestriction)},

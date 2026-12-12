@@ -7,10 +7,14 @@
 #include <cstring>
 #include <fcntl.h>
 #include <initializer_list>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -93,6 +97,122 @@ static void Admission() {
   close(ends[0]);
 }
 
+static void Readiness() {
+  Phase("poll-and-epoll-pipe-readiness");
+  int ends[2];
+  const bool created = pipe2(ends, O_CLOEXEC | O_NONBLOCK) == 0;
+  Check("pipe readiness fixture", created);
+  if (!created) return;
+  int writer_alias = dup(ends[1]);
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  Check("writer alias and epoll open", writer_alias >= 0 && ep >= 0);
+  if (writer_alias < 0 || ep < 0) {
+    if (writer_alias >= 0) close(writer_alias);
+    if (ep >= 0) close(ep);
+    close(ends[0]);
+    close(ends[1]);
+    return;
+  }
+
+  pollfd directions[] = {{ends[0], POLLOUT, 0}, {ends[1], POLLIN | POLLOUT, 0}};
+  Check("only the writable endpoint reports POLLOUT", poll(directions, 2, 0) == 1 &&
+        directions[0].revents == 0 && directions[1].revents == POLLOUT);
+  epoll_event interest{};
+  interest.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+  interest.data.u64 = 73;
+  Check("register pipe read endpoint", epoll_ctl(ep, EPOLL_CTL_ADD, ends[0], &interest) == 0);
+  epoll_event ready{};
+  Check("empty pipe with a live writer has no ready reads", epoll_wait(ep, &ready, 1, 0) == 0);
+  Check("alias writes an actual byte", write(writer_alias, "r", 1) == 1);
+  Check("epoll reports only the read direction", epoll_wait(ep, &ready, 1, 0) == 1 &&
+        ready.events == EPOLLIN && ready.data.u64 == 73);
+  Check("close the original writer", close(ends[1]) == 0);
+  Check("the writer alias prevents premature hangup", epoll_wait(ep, &ready, 1, 0) == 1 &&
+        ready.events == EPOLLIN && ready.data.u64 == 73);
+  Check("close the last writer", close(writer_alias) == 0);
+
+  pollfd reader{ends[0], POLLIN | POLLRDHUP, 0};
+  Check("poll preserves both queued data and hangup", poll(&reader, 1, 0) == 1 &&
+        reader.revents == (POLLIN | POLLHUP));
+  Check("epoll reports data and HUP after the last writer closes", epoll_wait(ep, &ready, 1, 0) == 1 &&
+        ready.events == (EPOLLIN | EPOLLHUP) && ready.data.u64 == 73);
+  char byte = 0;
+  Check("buffered byte survives writer closure", read(ends[0], &byte, 1) == 1 && byte == 'r');
+  Check("poll keeps HUP after the last byte drains", poll(&reader, 1, 0) == 1 &&
+        reader.revents == POLLHUP);
+  Check("epoll keeps HUP after the last byte drains", epoll_wait(ep, &ready, 1, 0) == 1 &&
+        ready.events == EPOLLHUP && ready.data.u64 == 73);
+  interest.events = EPOLLRDHUP;
+  Check("re-arm with only the socket half-close bit", epoll_ctl(ep, EPOLL_CTL_MOD, ends[0], &interest) == 0);
+  Check("pipe HUP is delivered even without read interest", epoll_wait(ep, &ready, 1, 0) == 1 &&
+        ready.events == EPOLLHUP && ready.data.u64 == 73);
+  Check("the drained pipe returns EOF", read(ends[0], &byte, 1) == 0);
+  close(ep);
+  close(ends[0]);
+}
+
+// A pipe's last writer closing is HUP without RDHUP (above). A connected
+// socket whose peer closes still reports the half-close bit, whichever way
+// the descriptor was made and whatever else was asked for.
+static void ExpectPeerClose(const char* name, int fd, uint32_t interest_events) {
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  epoll_event interest{};
+  interest.events = interest_events;
+  interest.data.u64 = 91;
+  epoll_event ready{};
+  const bool reported = ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, fd, &interest) == 0 &&
+      epoll_wait(ep, &ready, 1, 5000) == 1 && ready.data.u64 == 91 &&
+      (ready.events & EPOLLRDHUP) != 0;
+  Check(name, reported);
+  if (ep >= 0) close(ep);
+}
+
+static void SocketHalfClose() {
+  Phase("socket-peer-close-keeps-rdhup");
+  int pair[2] = {-1, -1};
+  Check("unix stream pair", socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  int alias = dup(pair[0]);
+  Check("unix stream alias", alias >= 0);
+  Check("close the unix peer", close(pair[1]) == 0);
+  ExpectPeerClose("unix stream pair reports RDHUP after its peer closes", pair[0],
+                  EPOLLIN | EPOLLRDHUP);
+  ExpectPeerClose("unix stream pair reports RDHUP without read interest", pair[0], EPOLLRDHUP);
+  ExpectPeerClose("a duplicate of the unix socket reports RDHUP", alias, EPOLLIN | EPOLLRDHUP);
+  close(alias);
+  close(pair[0]);
+
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t length = sizeof(address);
+  const bool listening = listener >= 0 &&
+      bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
+      listen(listener, 2) == 0 &&
+      getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0;
+  Check("loopback TCP listener", listening);
+  for (int closing = 0; listening && closing != 2; ++closing) {
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    const bool connected = client >= 0 &&
+        connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+    int accepted = connected ? accept(listener, nullptr, nullptr) : -1;
+    Check("loopback TCP connection", connected && accepted >= 0);
+    if (connected && accepted >= 0) {
+      // Each side in turn: the connecting and the accepted descriptor.
+      const int kept = closing == 0 ? accepted : client;
+      Check("close the TCP peer", close(closing == 0 ? client : accepted) == 0);
+      ExpectPeerClose(closing == 0 ? "accepted TCP socket reports RDHUP after its peer closes"
+                                   : "connected TCP socket reports RDHUP after its peer closes",
+                      kept, EPOLLIN | EPOLLRDHUP);
+      close(kept);
+    } else {
+      if (client >= 0) close(client);
+      if (accepted >= 0) close(accepted);
+    }
+  }
+  if (listener >= 0) close(listener);
+}
+
 static void Reopen() {
   Phase("procfs-independent-open-and-access-direction");
   for (int source = 0; source != 2; ++source) {
@@ -140,6 +260,53 @@ static void Reopen() {
       close(alias); close(ends[0]); close(ends[1]);
     }
   }
+}
+
+static void* CapacityReader(void* opaque) {
+  char byte = 0;
+  return read(*static_cast<int*>(opaque), &byte, 1) == 1 ? opaque : nullptr;
+}
+static int queried_capacity;
+static void* CapacityQuery(void* opaque) {
+  queried_capacity = fcntl(*static_cast<int*>(opaque), F_GETPIPE_SZ);
+  return nullptr;
+}
+
+// F_GETPIPE_SZ never fails or waits because another thread is blocked in a
+// transfer on the same description, also when the blocked end was never
+// queried before (Linux answers at once), and a socket is not a pipe.
+static void CapacityWhileBlocked() {
+  Phase("capacity-query-during-blocked-read");
+  for (bool known : {true, false}) {
+    int ends[2] = {-1, -1};
+    Check("blocking capacity pipe", pipe(ends) == 0);
+    const int writer_capacity = fcntl(ends[1], F_GETPIPE_SZ);
+    const int before = known ? fcntl(ends[0], F_GETPIPE_SZ) : writer_capacity;
+    Check("idle pipe reports its capacity", writer_capacity > 0 && before == writer_capacity);
+    pthread_t reader, query;
+    Check("capacity reader starts", pthread_create(&reader, nullptr, CapacityReader, &ends[0]) == 0);
+    AwaitActive(ends[0]);
+    queried_capacity = -2;
+    Check("capacity query starts", pthread_create(&query, nullptr, CapacityQuery, &ends[0]) == 0);
+    // The query returns while the reader is still blocked: nothing has been
+    // written yet (for !known, the read end was never queried before).
+    pthread_join(query, nullptr);
+    Check(known ? "a blocked reader does not delay a later capacity query"
+                : "a first capacity query of a blocked read end answers at once",
+          queried_capacity == before);
+    Check("release the capacity reader", write(ends[1], "c", 1) == 1);
+    void* read_result = nullptr;
+    pthread_join(reader, &read_result);
+    Check("the blocked reader received its byte", read_result == &ends[0]);
+    close(ends[0]);
+    close(ends[1]);
+  }
+  int pair[2] = {-1, -1};
+  Check("capacity socket pair", socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  errno = 0;
+  Check("F_GETPIPE_SZ on a socket is EBADF", fcntl(pair[0], F_GETPIPE_SZ) == -1 && errno == EBADF);
+  close(pair[0]);
+  close(pair[1]);
 }
 
 static void Cancellation() {
@@ -384,8 +551,11 @@ int main() {
   ExternalInterruption();
 #endif
   Admission();
+  Readiness();
+  SocketHalfClose();
   BlockingCompletion();
   Cancellation();
+  CapacityWhileBlocked();
   DisabledCancellation();
   Reopen();
   std::printf("pipe kernel contracts: %d checks, %d failures\n", checks, failures);

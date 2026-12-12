@@ -60,6 +60,9 @@ bool IsPointer(int32_t type) {
     case WindowEvent::kTouchUp:
     case WindowEvent::kTouchCancel:
     case WindowEvent::kMouseLeave:
+    case WindowEvent::kPinchBegin:
+    case WindowEvent::kPinchUpdate:
+    case WindowEvent::kPinchEnd:
       return true;
     default:
       return false;
@@ -84,6 +87,27 @@ WindowEvent Translated(const WindowEvent& event, HWND from, HWND to) {
 
 bool Window::RouteEvent(const WindowEvent& event) {
   const bool pointer = IsPointer(event.type);
+  if (event.type == WindowEvent::kFocus && event.button == 0) {
+    // Focus loss cancels a touchpad pinch without a kPinchEnd (the window's
+    // translator turns it into ACTION_CANCEL): the gesture it routed ends
+    // here, and the window it went to cancels it too, or that window and the
+    // route would wait for the pinch forever (its wheels dropped).
+    std::lock_guard<std::mutex> lock(RegistryMutex());
+    if (gesture_pinch_) {
+      gesture_pinch_ = false;
+      if (gesture_routed_ && gesture_target_ != nullptr) {
+        WindowEvent cancel = event;
+        cancel.type = WindowEvent::kMouseCancel;
+        cancel.button = 0;
+        gesture_target_->QueueOwn(cancel);
+      }
+      if (gesture_touches_ == 0 && buttons_ == 0) {
+        gesture_active_ = false;
+        gesture_target_ = nullptr;
+      }
+    }
+    return false;  // the focus change itself is the window's own
+  }
   if (!pointer && !IsKey(event.type)) return false;  // focus, size, close: the window's own
   std::lock_guard<std::mutex> lock(RegistryMutex());
   if (!pointer) {
@@ -95,9 +119,10 @@ bool Window::RouteEvent(const WindowEvent& event) {
   // where it started, as InputDispatcher keeps a touch with its window.
   const bool mouse_start = event.type == WindowEvent::kMouseDown && !gesture_active_;
   const bool touch_start = event.type == WindowEvent::kTouchDown && gesture_touches_ == 0;
+  const bool pinch_start = event.type == WindowEvent::kPinchBegin && !gesture_active_;
   bool routed;
   Window* target;
-  if (mouse_start || touch_start) {
+  if (mouse_start || touch_start || pinch_start) {
     gesture_active_ = true;
     gesture_target_ = route_pointer_ != this ? route_pointer_ : nullptr;
     gesture_routed_ = gesture_target_ != nullptr;
@@ -124,10 +149,13 @@ bool Window::RouteEvent(const WindowEvent& event) {
       gesture_touches_ > 0) {
     gesture_touches_--;
   }
-  if (gesture_active_ && gesture_touches_ == 0 && buttons_ == 0 &&
+  if (event.type == WindowEvent::kPinchBegin) gesture_pinch_ = true;
+  if (event.type == WindowEvent::kPinchEnd) gesture_pinch_ = false;
+  if (gesture_active_ && gesture_touches_ == 0 && buttons_ == 0 && !gesture_pinch_ &&
       (event.type == WindowEvent::kMouseUp || event.type == WindowEvent::kMouseCancel ||
        event.type == WindowEvent::kTouchUp ||
-       event.type == WindowEvent::kTouchCancel)) {
+       event.type == WindowEvent::kTouchCancel ||
+       event.type == WindowEvent::kPinchEnd)) {
     gesture_active_ = false;
     gesture_target_ = nullptr;
   }
@@ -412,6 +440,14 @@ bool Window::HandlePopupMessage(unsigned msg, uintptr_t wparam, intptr_t lparam,
     case kMsgApplyStyle:
       ApplyExStyle();
       *result = 0;
+      return true;
+    case WM_MOUSEACTIVATE:
+      // A window that is not focusable (FLAG_NOT_FOCUSABLE: an AutoCompleteTextView's
+      // drop-down list) takes the click without becoming the active window. Activated,
+      // it would take the focus from the window being typed in, whose drop-down then
+      // dismisses (onWindowFocusChanged(false)) before the click reaches its item.
+      if (!no_activate_) return false;
+      *result = MA_NOACTIVATE;
       return true;
     case kMsgActivate: {
       HWND hwnd = static_cast<HWND>(hwnd_);

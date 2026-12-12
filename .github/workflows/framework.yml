@@ -101,14 +101,14 @@ jobs:
           key="$key-run-$GITHUB_RUN_ID-attempt-$GITHUB_RUN_ATTEMPT"
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
-      - name: Select fresh current-run host tools build
+      - name: Publish host tools under the current run identity
         id: reuse
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.key.outputs.key }}
         run: |
           echo "build=true" >> "$GITHUB_OUTPUT"
-          echo 'Build fresh host tools for this exact run and attempt'
+          echo 'Validate or build host tools, then publish for this exact run and attempt'
 
       - name: Cache AOSP sources
         if: steps.reuse.outputs.build == 'true'
@@ -146,9 +146,29 @@ jobs:
             fi
           done
 
+      - name: Host generator reuse contracts
+        run: python3 -m unittest discover -s tools/ci -p test_host_tools_cache.py
+
+      - name: Exact host generator cache key
+        if: runner.environment != 'self-hosted'
+        id: host-generator-key
+        run: python3 tools/ci/host_tools_cache.py key
+
+      - name: Restore main host generators
+        if: runner.environment != 'self-hosted'
+        uses: actions/cache/restore@v4
+        with:
+          path: out/host-tools-cache
+          key: ${{ steps.host-generator-key.outputs.key }}
+
+      - name: Verify reusable main host generators
+        if: runner.environment != 'self-hosted'
+        id: host-generators
+        run: python3 tools/ci/host_tools_cache.py restore --key "${{ steps.host-generator-key.outputs.key }}"
+
       # Restored and saved separately, so a failed build keeps its objects.
       - name: Restore compiler output
-        if: steps.reuse.outputs.build == 'true' && runner.environment != 'self-hosted'
+        if: steps.reuse.outputs.build == 'true' && steps.host-generators.outputs.hit != 'true' && runner.environment != 'self-hosted'
         uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
         with:
           phase: restore
@@ -157,7 +177,7 @@ jobs:
           restore-keys: ccache-host-tools-
 
       - name: Build
-        if: steps.reuse.outputs.build == 'true'
+        if: steps.reuse.outputs.build == 'true' && steps.host-generators.outputs.hit != 'true'
         run: |
           ccache --set-config=max_size="${CCACHE_LIMIT:-1G}"
           # clang and libc++, as Soong builds them: AOSP host sources use
@@ -181,7 +201,7 @@ jobs:
           ls -la dist-host dist-host/protobuf
 
       - name: Save compiler output
-        if: always() && steps.reuse.outputs.build == 'true' && runner.environment != 'self-hosted'
+        if: always() && steps.reuse.outputs.build == 'true' && steps.host-generators.outputs.hit != 'true' && runner.environment != 'self-hosted'
         uses: gesher-runtime/gesher/.github/actions/local-build-cache@e5eb64d95271bc83c4eb40c9a069a2a45acac11c
         with:
           phase: save
@@ -193,6 +213,17 @@ jobs:
         run: |
           ls -la dist-host dist-host/protobuf
           dist-host/protobuf/protoc --version
+
+      - name: Seal reusable main host generators
+        if: github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && steps.host-generators.outputs.hit != 'true'
+        run: python3 tools/ci/host_tools_cache.py seal --key "${{ steps.host-generator-key.outputs.key }}"
+
+      - name: Save reusable main host generators
+        if: github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && steps.host-generators.outputs.hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out/host-tools-cache
+          key: ${{ steps.host-generator-key.outputs.key }}
 
       - name: Publish the build for other branches
         if: steps.reuse.outputs.build == 'true'
@@ -451,12 +482,19 @@ jobs:
             --app-classes out/app/gesher-app-classes.jar
           python3 tools/test_apk_signing.py --apksig-jar "$APKSIG_JAR"
           tests/dex-services/build.sh out/app --framework-classes out/framework/classes --core-classes out/coremod --app-classes out/app/gesher-app-classes.jar
+          python3 tools/test_webview_download_navigation.py --java-home "$JAVA_HOME" --json-classes out/coremod
+          python3 tools/test_webview_auth_bridge.py --java-home "$JAVA_HOME" --json-classes out/coremod
           python3 tools/test_role_manager_contracts.py --framework-classes out/framework/classes --app-classes out/app/gesher-app-classes.jar
           tests/dex-graphics/build.sh out/app --framework-classes out/framework/classes --core-classes out/coremod --app-classes out/app/gesher-app-classes.jar
           tests/web3-query/build.sh out/app --framework-classes out/framework/classes --core-classes out/coremod
           chmod +x work/build-tools-36.1/zipalign  # a cache saved before zipalign was made executable
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/exitstatusapp" tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/crashnotice" tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
+          # Signed fixtures the package job runs on the installed runtime (run-windows.ps1).
+          for fixture in activity-launch-reset-signed activity-restore-signed service-rebind-signed storage-migration-signed keystore; do
+            BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/tests/apps/$fixture" SIGN_TEST_APK=1 tests/apps/lifecycle/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
+          done
+          python3 tools/test_device_admin_runtime.py --fixtures-only --aapt2 "$PWD/work/build-tools-36.1/aapt2" --android-jar "$PWD/out/framework-res/framework-res.apk" --java-home "$JAVA_HOME" --output out/app/deviceadmin
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/sharedlibraryapp/build.sh out/app --framework-res out/framework-res/framework-res.apk --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/lifecycle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
@@ -484,6 +522,10 @@ jobs:
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/devsvc/build.sh out/app \
+            --framework-res out/framework-res/framework-res.apk \
+            --framework-classes out/framework/classes --core-classes out/coremod
+          # The print track's app (docs/print.md): PrintManager from an app process.
+          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/printapp/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
           # Offline microG cross-UID account, provider, notification and permission probes.
@@ -526,6 +568,12 @@ jobs:
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod \
             --app-classes out/app/gesher-app-classes.jar
+          # Gesher Widgets (docs/app-widgets.md): the device's App Widget host, and the widget fixtures.
+          for a in app/gesher-widgets tests/apps/widgetapp tests/apps/widgethost; do
+            BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/$a" tests/apps/lifecycle/build.sh out/app \
+              --framework-res out/framework-res/framework-res.apk \
+              --framework-classes out/framework/classes --core-classes out/coremod
+          done
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" tests/apps/popupapp/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
@@ -773,6 +821,7 @@ jobs:
           python3 tools/test_bluetooth_requests.py "${args[@]}"
           python3 tools/test_null_bindings.py "${args[@]}"
           python3 tools/test_service_rebinding.py "${args[@]}"
+          python3 tools/test_android_keystore.py "${args[@]}"
           "$JAVA_HOME/bin/javac" -cp work/sdk-36/android.jar \
             -d "$RUNNER_TEMP/media-receiver-sdk" \
             tests/dex-services/gesher/services/MediaTestBootstrap.java \
@@ -886,6 +935,8 @@ jobs:
           python3 tools/test_network_stats_bucket.py --sdk-jar work/sdk-36/android.jar --java-home "$JAVA_HOME"
           python3 tools/test_nsd_peer_scope.py
           python3 tools/test_nsd_value_contracts.py "${args[@]}" --sdk-jar work/sdk-36/android.jar
+          python3 tools/test_display_timing_contracts.py
+          python3 tools/test_nsd_browse_contracts.py "${args[@]}"
           python3 tools/test_network_request_clear.py "${args[@]}"
           python3 tools/test_shortcut_updates.py "${args[@]}"
           python3 tools/test_location_registrations.py "${args[@]}" --apksig-jar "$RUNNER_TEMP/gesher-apksig.jar"
@@ -979,9 +1030,11 @@ jobs:
           cp out/app/gesher-camera.apk dist-framework/
           cp out/app/gesher-tts.apk dist-framework/
           cp out/app/gesher-stt.apk dist-framework/
+          cp out/app/gesher-widgets.apk out/app/widgetapp.apk out/app/widgethost.apk dist-framework/
           cp out/app/rtlapp.apk dist-framework/
           cp out/app/imeapp.apk dist-framework/
           cp out/app/lifeapp.apk dist-framework/
+          cp out/app/printapp.apk dist-framework/
           cp out/app/localeapp.apk dist-framework/
           cp out/app/locale2app.apk out/app/locale2other.apk dist-framework/
           cp out/app/surfaceapp.apk dist-framework/
@@ -1000,6 +1053,8 @@ jobs:
           cp out/app/icon-base.apk out/app/icon-density.apk out/app/icon-bundle.apks out/app/icon-bundle.xapk dist-framework/
           cp out/app/exitstatusapp.apk dist-framework/
           cp out/app/crashnotice.apk dist-framework/
+          cp out/app/activity-launch-reset-signed.apk out/app/activity-restore-signed.apk out/app/service-rebind-signed.apk out/app/storage-migration-signed.apk out/app/keystore.apk dist-framework/
+          cp out/app/deviceadmin/deviceadmin-*.apk dist-framework/
           cp out/app/sharedlibraryapp.apk out/app/sharedlibrarydlc.apk out/app/sharedlibraryafter.apk out/app/sharedlibraryafterdlc.apk out/app/sharedlibrarybad.apk out/app/shared-base-v1.jar out/app/shared-base-v2.jar out/app/shared-entry.jar dist-framework/
           cp out/app/graphics-tests.dex out/app/web3-query-tests.dex dist-framework/
           ls -la dist-framework

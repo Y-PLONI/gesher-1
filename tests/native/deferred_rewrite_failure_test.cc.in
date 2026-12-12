@@ -17,7 +17,7 @@ struct LazyObject {
   uintptr_t lo = 0x10000, hi = 0x11000, bias = 0;
   std::vector<Region> fdes;
   uint64_t eh_frame_hdr = 0;
-  bool eh_frame_hdr_read = false, unpacking = false;
+  bool eh_frame_hdr_read = false, unpacking = false, encrypted = false;
   std::map<uintptr_t, int> done;
   std::map<uintptr_t, uint8_t> patched;
 };

@@ -4,6 +4,7 @@
 // This host fixture does not register Windows threads or call guest handlers.
 // Translator code classification and handler invocation are explicit boundaries;
 // accepting native SA_SIGINFO here does not qualify its Windows ucontext frame.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -11,13 +12,45 @@
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include "gesher/pending_signals.h"
 #define BIONIC_SYSV __attribute__((sysv_abi))
 
 @DECLARATIONS@
+
+#define CALLBACK
+using PTP_TIMER = void*;
+using PTP_CALLBACK_INSTANCE = void*;
+using PVOID = void*;
+using DWORD = uint32_t;
+struct FILETIME { DWORD low, high; };
+[[maybe_unused]] static constexpr int WAIT_TIMEOUT = 258;
+[[maybe_unused]] static int WaitForSingleObject(void*, int) { return WAIT_TIMEOUT; }
+using TimerCallback = void (*)(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER);
+static TimerCallback timer_callback;
+static bool timer_creation_fails;
+static int64_t timer_due_ticks;
+static int64_t timer_now;
+static bool forked_child;
+static int alarm_worker_wakes;
+[[maybe_unused]] static PTP_TIMER CreateThreadpoolTimer(TimerCallback callback, PVOID, PVOID) {
+  if (timer_creation_fails) return nullptr;
+  timer_callback = callback;
+  return &timer_callback;
+}
+[[maybe_unused]] static void SetThreadpoolTimer(PTP_TIMER, const FILETIME* time, DWORD, DWORD) {
+  timer_due_ticks = time == nullptr ? 0 :
+      static_cast<int64_t>(static_cast<uint64_t>(time->high) << 32 | time->low);
+}
+namespace gesher {
+[[maybe_unused]] static int64_t MonotonicNanos() { return timer_now; }
+[[maybe_unused]] static bool InForkedChild() { return forked_child; }
+}
+[[maybe_unused]] static void WakeAlarmWorker() { ++alarm_worker_wakes; }
 
 // Only the members used by the extracted production routines are needed here.
 // The actual pending container owns its records; accounting is a host boundary.
@@ -30,9 +63,16 @@ struct ThreadState {
   std::atomic<bool> any_pending{false};
   BionicStack alt_stack{nullptr, 2 /* SS_DISABLE */, 0};
   uint64_t waiting_for = 0;
+  void* lifetime = nullptr;
+  bool internal = false;
 };
 struct State {
   std::mutex mutex;
+  PTP_TIMER real_timer = nullptr;
+  int64_t real_deadline = 0;
+  int64_t real_interval = 0;
+  bool real_armed = false;
+  std::unordered_map<uint32_t, ThreadState*> threads;
   std::condition_variable sent;
   BionicSigaction actions[kNsig] = {};
   gesher::signals::Pending<BionicSiginfo> process_pending;
@@ -56,6 +96,8 @@ bool IsGuestCode(const void* address) {
 thread_local ThreadState* t_state = &state;
 static bool guest_context_available = false;
 bool GuestContextAvailable() { return guest_context_available; }
+
+@INTERVAL_TIMER@
 
 @ACTION_HELPERS@
 
@@ -100,9 +142,8 @@ int DeliverAll(ThreadState* self) {
 
 @ENTRY_POINTS@
 
-// sigwait/sigsuspend/pause and the production wait they use. Every case queues
-// an already-deliverable record first or uses a zero timeout, so a correct wait
-// returns without blocking; a watchdog fails a wait that blocks instead.
+// sigwait/sigsuspend/pause and the production wait they use. A watchdog bounds
+// the blocking cases.
 @SUSPEND@
 
 static int checks, failures;
@@ -280,8 +321,8 @@ static void PendingDelivery() {
           state.mask == (timer_bit | still_blocked) && input == (low_bit | high_bit));
     check("one delivery point consumes both queues including signal64",
           deliveries == 1 && dispatched.size() == 5);
-    const int signals[] = {10, 10, 64, 64, 64};
-    const uint64_t values[] = {301, 304, 302, 303, 305};
+    const int signals[] = {10, 64, 64, 10, 64};
+    const uint64_t values[] = {301, 302, 303, 304, 305};
     if (dispatched.size() == 5) for (unsigned i = 0; i < 5; ++i) {
       check("production selection preserves priority, thread ownership and RT FIFO",
             dispatched[i].sig == signals[i] && IsRecord(dispatched[i].info, signals[i], values[i]) &&
@@ -296,8 +337,9 @@ static void PendingDelivery() {
 
 static void UnsupportedPreflight() {
   phase = "unsupported action preflight";
+  // SA_ONSTACK with an alternate stack is delivered there (SupportedActions).
   for (bool process : {false, true}) for (bool process_queue : {false, true})
-      for (int kind = 0; kind < 3; ++kind) {
+      for (int kind : {0, 2}) {
     variation = 6 * process + 3 * process_queue + kind;
     const int sig = kind == 2 ? 20 : 64;
     const uint64_t initial = timer_bit | low_bit | Bit(sig);
@@ -310,7 +352,6 @@ static void UnsupportedPreflight() {
       action.handler = kTranslatedHandler;
       action.sa_flags = kSaSiginfo;
     }
-    if (kind == 1) { action.sa_flags = kSaOnstack; state.alt_stack.ss_flags = 0; }
     if (kind == 2) action.handler = kSigDfl;
     action.sa_flags |= static_cast<int32_t>(kSaResethand);
     const auto saved_action = action;
@@ -336,7 +377,7 @@ static void UnsupportedPreflight() {
 
 static void SupportedActions() {
   phase = "supported action boundaries";
-  for (int kind = 0; kind < 5; ++kind) {
+  for (int kind = 0; kind < 6; ++kind) {
     variation = kind;
     Reset(timer_bit | high_bit);
     Queue(false, 64, 501);
@@ -346,6 +387,7 @@ static void SupportedActions() {
     if (kind == 2) action.sa_flags = static_cast<int32_t>(kSaResethand);
     if (kind == 3) action.sa_flags = kSaSiginfo;
     if (kind == 4) action.sa_flags = static_cast<int32_t>(kSaSiginfo | kSaResethand);
+    if (kind == 5) { action.sa_flags = kSaOnstack; state.alt_stack.ss_flags = 0; }  // enabled
     const auto saved_action = action;
     uint64_t input = high_bit;
     errno = ERANGE;
@@ -460,8 +502,8 @@ static void TranslatedReceiver() {
         rc == kENOSYS && state.pending.Mask() == Bit(10) && state.any_pending &&
         S().process_pending.Mask() == 0 && queued_records == 1);
   check("it does not hold back the higher-numbered signals behind it",
-        dispatched.size() == 2 && dispatched[0].sig == 12 && IsRecord(dispatched[0].info, 12, 803) &&
-        dispatched[1].sig == 64 && IsRecord(dispatched[1].info, 64, 804));
+        dispatched.size() == 2 && dispatched[0].sig == 64 && IsRecord(dispatched[0].info, 64, 804) &&
+        dispatched[1].sig == 12 && IsRecord(dispatched[1].info, 12, 803));
   CheckRetained(false, 10, 802);
 }
 
@@ -517,7 +559,7 @@ static void WaitSets() {
   errno = ERANGE;
   int rc = Sigtimedwait(&set, &info, &zero);
   check("a runtime-reserved signal is removed from the wait set",
-        rc == -1 && errno == EAGAIN && set == Bit(33));
+        rc == -1 && errno == kEAGAIN && set == Bit(33));
   CheckRetained(false, 33, 901);
 
   variation = 1;
@@ -551,6 +593,23 @@ static void WaitSets() {
         rc == 0 && sig == 10 && errno == ERANGE && S().process_pending.Mask() == 0 &&
         state.mask == (timer_bit | low_bit) && dispatched.empty());
 
+  phase = "sigwait thread and process priority";
+  const int sigsys = 31;
+  set = low_bit | high_bit | Bit(sigsys);
+  Reset(timer_bit | set);
+  Queue(true, 10, 907);
+  Queue(false, 10, 908);
+  Queue(false, 64, 909);
+  Queue(false, sigsys, 910);
+  const int expected[] = {sigsys, 10, 64, 10};
+  const uint64_t payloads[] = {910, 908, 909, 907};
+  for (int i = 0; i < 4; ++i) {
+    info = {};
+    rc = Sigtimedwait(&set, &info, &zero);
+    check("sigwait takes its own queue before shared process signals, with synchronous priority",
+          rc == expected[i] && IsRecord(info, expected[i], payloads[i]));
+  }
+
   phase = "null signal sets";
   variation = 0;
   Reset(timer_bit | low_bit);
@@ -576,11 +635,197 @@ static void WaitSets() {
   CheckRetained(false, 10, 906);
 }
 
+static void WaitInterrupts() {
+  phase = "synchronous signal wait interruption";
+  const LinuxTimespec timeout{0, 100000000};
+  const LinuxTimespec zero{0, 0};
+  const uint64_t set = high_bit;
+  const uint64_t mask = timer_bit | high_bit;
+  for (bool process : {false, true}) {
+    variation = process;
+    Reset(mask);
+    Queue(process, 10, 1001);
+    BionicSiginfo info{};
+    info.value = sentinel;
+    errno = ERANGE;
+    const int rc = Sigtimedwait(&set, &info, &timeout);
+    check("caught signal interrupts the timed wait and runs on its receiver",
+          rc == -1 && errno == EINTR && dispatched.size() == 1 &&
+          IsRecord(dispatched.front().info, 10, 1001) && dispatched.front().mask == mask);
+    check("interrupted wait preserves the mask, set and result buffer",
+          state.mask == mask && set == high_bit && info.value == sentinel && state.waiting_for == 0);
+    check("the interrupt source is no longer pending",
+          state.pending.Mask() == 0 && !state.any_pending &&
+          S().process_pending.Mask() == 0 && !g_process_pending);
+  }
+
+  variation = 2;
+  Reset(mask);
+  Queue(false, 10, 1002);
+  Queue(true, 64, 1003);
+  BionicSiginfo info{};
+  check("a selected signal takes priority over pending interruption",
+        Sigtimedwait(&set, &info, &timeout) == 64 && IsRecord(info, 64, 1003) && dispatched.empty());
+  check("a zero-duration empty poll does not report interruption",
+        Sigtimedwait(&set, &info, &zero) == -1 && errno == kEAGAIN && dispatched.empty());
+  CheckRetained(false, 10, 1002);
+
+  variation = 3;
+  Reset(mask | low_bit);
+  Queue(false, 10, 1004);
+  check("a masked and unselected signal does not interrupt",
+        Sigtimedwait(&set, &info, &timeout) == -1 && errno == kEAGAIN && dispatched.empty());
+  CheckRetained(false, 10, 1004);
+
+  variation = 4;
+  Reset(mask);
+  Queue(false, 10, 1005);
+  S().actions[10].handler = kSigIgn;
+  check("discarding an ignored pending signal does not interrupt",
+        Sigtimedwait(&set, &info, &timeout) == -1 && errno == kEAGAIN && dispatched.empty());
+  check("the ignored signal was drained", state.pending.Mask() == 0 && !state.any_pending);
+
+  for (bool retry : {false, true}) {
+    variation = retry ? 6 : 5;
+    Reset(mask);
+    Queue(false, 10, 1006);
+    // If a wait did not handle the first record, the wanted signal still
+    // releases it so the same harness can report the exact negative.
+    std::thread producer([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      std::lock_guard<std::mutex> lock(S().mutex);
+      Queue(true, 64, 1007);
+      S().sent.notify_all();
+    });
+    int signal = -1;
+    const int rc = retry ? Sigwait(&set, &signal) : Sigwaitinfo(&set, &info);
+    const int observed_errno = errno;
+    producer.join();
+    check("the unrelated signal was handled once",
+          dispatched.size() == 1 && IsRecord(dispatched.front().info, 10, 1006));
+    if (retry) {
+      check("sigwait retries until its requested signal arrives",
+            rc == 0 && signal == 64 && S().process_pending.Mask() == 0);
+    } else {
+      check("sigwaitinfo returns EINTR and leaves the later selected signal for the next wait",
+            rc == -1 && observed_errno == EINTR &&
+            Sigtimedwait(&set, &info, &zero) == 64 && IsRecord(info, 64, 1007));
+    }
+  }
+
+  // A pending unblocked signal whose action this thread cannot run here stays
+  // pending and does not end the wait, for each refusal and on either queue.
+  // The refusals are a translated SA_SIGINFO handler with no guest code under
+  // way and a default stop (an SA_ONSTACK handler is delivered on its stack).
+  // The last kind is the interval timer's SIGALRM with such a translated
+  // handler: it stays one pending record.
+  for (int kind = 0; kind < 3; ++kind) for (bool process : {false, true}) {
+    variation = 10 + 2 * kind + process;
+    const int refused = kind == 1 ? 20 : kind == 2 ? 14 : 10;
+    const uint64_t value = 1100 + kind;
+    Reset(mask);
+    Queue(process, refused, value);
+    auto& action = S().actions[refused];
+    if (kind == 0 || kind == 2) { action.handler = kTranslatedHandler; action.sa_flags = kSaSiginfo; }
+    if (kind == 1) action.handler = kSigDfl;
+    BionicSiginfo waited{};
+    errno = ERANGE;
+    check("a signal this thread cannot run does not end a timed wait",
+          Sigtimedwait(&set, &waited, &timeout) == -1 && errno == kEAGAIN && dispatched.empty());
+    check("which stays pending on its queue",
+          (process ? S().process_pending.Mask() : state.pending.Mask()) == Bit(refused));
+    std::thread producer([] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      std::lock_guard<std::mutex> lock(S().mutex);
+      Queue(true, 64, 1200);
+      S().sent.notify_all();
+    });
+    int signal = -1;
+    const int rc = Sigwait(&set, &signal);
+    producer.join();
+    check("and the wait still returns the signal it asked for",
+          rc == 0 && signal == 64 && dispatched.empty() && state.waiting_for == 0);
+    CheckRetained(process, refused, value);
+  }
+}
+
 static std::mutex watchdog_mutex;
 static std::condition_variable watchdog_done;
 static bool finished;
 
+#ifdef GESHER_TEST_INTERVAL_TIMER
+static void IntervalTimer() {
+  phase = "process real interval timer";
+  variation = 0;
+  Reset(Bit(kSigalrm));
+  S().threads.emplace(1, &state);
+  timer_now = 1000000000;
+  AlarmItimerval setup{{0, 5000}, {0, 10000}}, old{};
+  timer_creation_fails = true;
+  check("failed Windows timer creation reports EAGAIN and leaves no timer",
+        Setitimer(0, &setup, nullptr) == -1 && errno == kEAGAIN && !S().real_armed);
+  timer_creation_fails = false;
+  check("periodic timer shares its process state with getitimer",
+        Setitimer(0, &setup, &old) == 0 && old.value.sec == 0 && old.value.usec == 0 &&
+        Getitimer(0, &old) == 0 && old.value.usec == 10000 && old.interval.usec == 5000 &&
+        timer_due_ticks == -100000);
+  timer_now += 1000000;
+  timer_callback(nullptr, nullptr, S().real_timer);
+  check("early callback does not generate SIGALRM and preserves deadline",
+        (S().process_pending.Mask() & Bit(kSigalrm)) == 0 && timer_due_ticks == -90000);
+  timer_now += 9000000;
+  timer_callback(nullptr, nullptr, S().real_timer);
+  timer_now += 22000000;
+  timer_callback(nullptr, nullptr, S().real_timer);
+  check("blocked SIGALRM remains pending without periodic Windows wakes",
+        S().process_pending.Mask() == Bit(kSigalrm) && !S().real_armed &&
+        alarm_worker_wakes == 0 && Getitimer(0, &old) == 0 && old.value.usec == 0 &&
+        old.interval.usec == 5000);
+  BionicSiginfo info{};
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    PopProcessPending(kSigalrm, &info);
+  }
+  check("consuming pending SIGALRM forwards periodic deadline on its original phase",
+        info.code == kSiKernel && info.pid == 0 && info.uid == 0 &&
+        !S().process_pending.Mask() && timer_due_ticks == -30000);
+  setup.value.usec = 1000000;
+  check("bad replacement and unsupported CPU timers preserve real timer",
+        Setitimer(0, &setup, &old) == -1 && errno == kEINVAL &&
+        Getitimer(1, &old) == -1 && errno == kENOSYS &&
+        Getitimer(0, &old) == 0 && old.value.usec == 3000);
+  check("alarm returns nonzero for a subsecond remainder and replaces it",
+        Alarm(3) == 1 && Getitimer(0, &old) == 0 && old.value.sec == 3 &&
+        old.interval.usec == 0);
+  check("aliased setitimer copies the input before writing previous state",
+        (setup = {{0, 2000}, {0, 5000}}, Setitimer(0, &setup, &setup)) == 0 &&
+        setup.value.sec == 3 && Getitimer(0, &old) == 0 && old.value.usec == 5000);
+  check("disarming ignores nonzero interval and stops the owned timer",
+        Setitimer(0, nullptr, &old) == 0 && old.interval.usec == 2000 &&
+        timer_due_ticks == 0 && !S().real_armed);
+  timer_now += 20000000;
+  timer_callback(nullptr, nullptr, S().real_timer);
+  check("stale callback after disarm cannot synthesize a signal", !S().process_pending.Mask());
+
+  forked_child = true;
+  check("fork child reports that it cannot arm the absent thread pool",
+        (setup = {{}, {0, 1000}}, Setitimer(0, &setup, nullptr)) == -1 && errno == kENOSYS);
+  forked_child = false;
+  state.mask = 0;
+  check("unblocked plain alarm arms", Setitimer(0, &setup, nullptr) == 0);
+  timer_now += 1000000;
+  timer_callback(nullptr, nullptr, S().real_timer);
+  check("unblocked alarm can wake the existing signal worker",
+        alarm_worker_wakes == 1 && S().process_pending.Mask() == Bit(kSigalrm));
+  S().threads.clear();
+  S().process_pending.Clear();
+}
+#endif
+
 int main() {
+#ifdef GESHER_TEST_INTERVAL_TIMER
+  IntervalTimer();
+#endif
   // A wait that blocks would hang forever; report it as a failure instead.
   std::thread watchdog([] {
     std::unique_lock<std::mutex> lock(watchdog_mutex);
@@ -646,6 +891,7 @@ int main() {
   TranslatedReceiver();
   SuspendMasks();
   WaitSets();
+  WaitInterrupts();
   Reset(timer_bit);
   check("all fixture-owned pending records are released", queued_records == 0);
   std::printf("Bionic mask entry points: %d checks, %d failures; actual pending/action/delivery helpers; "

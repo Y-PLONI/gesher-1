@@ -187,12 +187,47 @@ public final class ActivityManagerService extends IActivityManager.Default {
         mProviders.unpublish(app);
     }
 
+    /** How long a bound widget provider's idle process stays after its last work. */
+    static final long WIDGET_PROVIDER_LINGER_MS = 15_000;
+    private volatile java.util.function.Predicate<String> mBoundWidgetPackages = name -> false;
+    private final java.util.concurrent.ScheduledExecutorService mLingerTimer =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread t = new Thread(task, "widget-provider-linger");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /** Server-local: which packages provide widgets a host has bound (AppWidgetService). */
+    void setBoundWidgetPackages(java.util.function.Predicate<String> bound) {
+        mBoundWidgetPackages = java.util.Objects.requireNonNull(bound);
+    }
+
+    /**
+     * A bound widget provider's process stays {@link #WIDGET_PROVIDER_LINGER_MS} after its
+     * last work instead of exiting at once. On Android it stays cached after its broadcast,
+     * and AppWidgetManager converts the widget's collections (binding the provider's own
+     * RemoteViewsService) on a background thread after onUpdate or onReceive returned.
+     * Afterwards it is asked about again, without counting as new work.
+     */
+    private boolean lingers(ActivityTaskManagerService.ProcessRecord app) {
+        // Host fixtures may allocate this service without its field initializers.
+        java.util.function.Predicate<String> bound = mBoundWidgetPackages;
+        if (app == null || bound == null || mLingerTimer == null || !bound.test(app.packageName)) return false;
+        long left = app.lastActive + WIDGET_PROVIDER_LINGER_MS - android.os.SystemClock.uptimeMillis();
+        if (left <= 0) return false;
+        mLingerTimer.schedule(() -> { if (!app.dead) mAtm.exitIfUnused(app); }, left + 50,
+                java.util.concurrent.TimeUnit.MILLISECONDS);
+        return true;
+    }
+
     /**
      * Whether something keeps the process although it has no activity: a service of it,
-     * a manifest receiver waiting/executing, or a provider another package uses.
+     * a manifest receiver waiting/executing, a provider another package uses, or a bound
+     * widget provider's short linger ({@link #lingers}).
      */
     boolean keepsAlive(ActivityTaskManagerService.ProcessRecord app) {
         if (app != null && GmsPackageSupport.PACKAGE_GMS.equals(app.packageName)) return true;
+        if (lingers(app)) return true;
         return mServices.hasServices(app) || mBroadcasts.hasReceivers(app) || mProviders.hasClients(app);
     }
 
@@ -435,6 +470,71 @@ public final class ActivityManagerService extends IActivityManager.Default {
                 throw new UnsupportedOperationException("MIME resolution uses stable provider acquisition");
             }
         };
+    }
+
+    /**
+     * The package installer's read of an install request's content URI (PackageInstallerService
+     * InstallRequest; UriGrants.installRead decides the mode). {@code asCaller}: a server-hosted
+     * provider is called with the caller's own Binder identity (its live process) and
+     * attribution, so it applies that caller's permissions, grants and rows, never the
+     * server's. Otherwise an app process's provider is called as the server, which
+     * installRead allows only for the caller's own provider or a URI granted to it.
+     * {@code cancel} receives the provider's cancellation for a stalled request.
+     */
+    android.content.res.AssetFileDescriptor openInstallContent(android.net.Uri uri, ApkPackage caller,
+            boolean asCaller, java.util.function.Consumer<Runnable> cancel) throws java.io.IOException {
+        if (!mCallers.isSystem()) throw new SecurityException("Install content requires server identity");
+        String authority = uri.getAuthority();
+        if (authority == null || android.content.ContentProvider.getUserIdFromAuthority(authority, 0) != 0) {
+            throw new java.io.FileNotFoundException("Only user 0 content is available");
+        }
+        ContentProviderHolder holder = mProviders.getContentProvider(null, "android",
+                android.content.ContentProvider.getAuthorityWithoutUserId(authority), true, true);
+        if (holder == null || holder.provider == null) {
+            throw new java.io.FileNotFoundException("No provider for install content");
+        }
+        try {
+            android.os.ICancellationSignal signal = holder.provider.createCancellationSignal();
+            if (signal != null) {
+                cancel.accept(() -> {
+                    try { signal.cancel(); } catch (RemoteException | RuntimeException ignored) { }
+                });
+            }
+            android.content.res.AssetFileDescriptor content;
+            if (asCaller) {
+                // Only a provider object in this process observes a restored Binder identity.
+                if (!(holder.provider.asBinder() instanceof android.os.Binder)) {
+                    throw new SecurityException("Install content provider is not server hosted");
+                }
+                int pid = mAtm.installReadPid(caller);
+                if (pid <= 0 || !caller.packageName.equals(mCallers.packageForPid(pid))) {
+                    throw new java.io.FileNotFoundException("The requesting app has no live process");
+                }
+                long server = Binder.clearCallingIdentity();
+                try {
+                    Binder.restoreCallingIdentity(((long) caller.uid() << 32) | (pid & 0xffffffffL));
+                    // Exactly the caller's attribution, as its own ContentResolver presents it;
+                    // the provider heads the chain with its own data source.
+                    content = holder.provider.openAssetFile(
+                            new android.content.AttributionSource.Builder(caller.uid()).setPid(pid)
+                                    .setPackageName(caller.packageName).build(), uri, "r", signal);
+                } finally {
+                    Binder.restoreCallingIdentity(server);
+                }
+            } else {
+                content = holder.provider.openAssetFile(
+                        new android.content.AttributionSource(android.os.Process.SYSTEM_UID, "android", null),
+                        uri, "r", signal);
+            }
+            if (content == null) throw new java.io.FileNotFoundException("Provider returned no install content");
+            return content;
+        } catch (RemoteException died) {
+            throw new java.io.IOException("Install content provider unavailable", died);
+        } finally {
+            if (!holder.noReleaseNeeded && holder.connection != null) {
+                mProviders.removeContentProvider(holder.connection, true);
+            }
+        }
     }
 
     @Override

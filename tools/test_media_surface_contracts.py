@@ -14,6 +14,8 @@ import shlex
 import subprocess
 import tempfile
 
+from codec_contract_source import member, adapter, shared, read, ENGINE
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -43,7 +45,27 @@ def method(source: str, marker: str) -> str:
 
 
 def generate(component: str, ref: str | None) -> str:
-    if component == "codec":
+    is_shared = shared(ref)
+    if component == "codec" and is_shared:
+        source = source_text("compat/media/jni/media_codec_jni.cc", ref)
+        engine = read(ENGINE, ref)
+        template = (ROOT / "tests/media/codec_window_host.cc.in").read_text(encoding="utf-8")
+        replacements = {
+            "@THROW_CODEC_EXCEPTION@": method(source, "void ThrowCodecException(") + "\n" + method(source, "void ThrowCodecStatus("),
+            "@SET_SURFACE@": member(engine, "SetSurfaceLocked") + "\n" + member(engine, "SetSurface") + "\n" + adapter(source, "  void SetSurface(JNIEnv*") + "\n" + method(source, "  static SurfaceDeliverHook MakeReaderHook("),
+            "@RELEASE_OUTPUT@": member(engine, "ReleaseOutput"),
+            "@POST_FATAL@": member(engine, "RetireSurfaceFailure") + "\n" + member(engine, "IsReleasedOrFatal"),
+        }
+        for name in ("Start", "Stop", "StopLocked", "StopWorker", "Reset", "Flush", "Release", "DequeueInput", "DequeueOutput", "SetVideoScalingMode"):
+            key = re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper()
+            if key == "SET_VIDEO_SCALING_MODE": key = "SET_VIDEO_SCALING"
+            replacements["@" + key + "@"] = member(engine, name)
+        replacements["@DEQUEUE_OUTPUT@"] += "\n" + adapter(source, "  int DequeueOutput(JNIEnv*")
+        for key, name in {"RELEASE_OUTPUT": "releaseOutputBuffer", "DEQUEUE_INPUT": "dequeueInputBuffer", "DEQUEUE_OUTPUT": "dequeueOutputBuffer", "SET_SURFACE": "setSurface", "START": "start", "STOP": "stop", "FLUSH": "flush", "VIDEO_SCALING": "setVideoScalingMode"}.items():
+            prefix = "jint" if key.startswith("DEQUEUE") else "void"
+            replacements["@JNI_" + key + "@"] = method(source, prefix + " JNICALL MC_" + name + "(")
+        source += engine
+    elif component == "codec":
         source = source_text("compat/media/jni/media_codec_jni.cc", ref)
         template = (ROOT / "tests/media/codec_window_host.cc.in").read_text(encoding="utf-8")
         replacements = {
@@ -77,6 +99,7 @@ def generate(component: str, ref: str | None) -> str:
         members = re.findall(r"  int64_t timestamp_ns_ = [^;]+;", header)
         if len(members) != 1:
             raise ValueError("timestamp member boundary changed")
+        members += re.findall(r"  int32_t dataspace_ = [^;]+;", header)
         template = (ROOT / "tests/media/surface_timestamp_host.cc.in").read_text(encoding="utf-8")
         if "int video_scaling_mode" not in source:
             template = template.replace(", int video_scaling_mode = 1", "")
@@ -88,10 +111,20 @@ def generate(component: str, ref: str | None) -> str:
                                    "class QueueSurface::Buffer")
             pool_classes += ("\nQueueSurface::QueueSurface() : frame_pool_(std::make_shared<FramePool>()) {\n"
                              "  frame_pool_->Configure(buffer_->width, buffer_->height);\n}\n")
+        declaration = re.search(r"  [^;\n]+ PublishLocked\([^;]+;", header)
+        if declaration is None:
+            raise ValueError("queue publication declaration changed")
+        declaration = " ".join(declaration[0].split())
+        publication = ""
+        if "struct Publication {" in header:
+            publication = method(header, "  struct Publication {") + ";\n"
+            publication += "  std::function<int(const SurfaceFrame&)> forwarding_listener_;"
         replacements = {
+            "@PUBLISH_MEMBERS@": publication + "\n  " + declaration,
             "@FRAME_POOL_MEMBERS@": pool_members,
             "@FRAME_POOL_CLASSES@": pool_classes,
-            "@TIMESTAMP_MEMBER@": members[0].strip(),
+            "@PRODUCER_MEMBERS@": "\n".join(members).strip(),
+            "@SEPARATE_CPU_LOCK@": str(int("locked_buffer_" in header)),
             "@TIMESTAMP_DISPATCH@": section(source, "    case NATIVE_WINDOW_SET_BUFFERS_TIMESTAMP: {",
                                             "    case NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION:"),
             "@PUBLISH@": section(source, "int QueueSurface::unlockAndPost() {",
@@ -103,7 +136,9 @@ def generate(component: str, ref: str | None) -> str:
         template = template.replace(marker, body)
     digest = hashlib.sha256(source.encode()).hexdigest()
     print(component + " source SHA256 " + digest, flush=True)
-    return "// Production source SHA256: " + digest + "\n" + template
+    epoch = "uint64_t," if component == "codec" and "IsCallbackCurrent(" in source else ""
+    return (f"#define CODEC_CALLBACK_EPOCH_ARGS {epoch}\n"
+            + f"#define SHARED_CODEC_ENGINE {int(is_shared)}\n// Production source SHA256: " + digest + "\n" + template)
 
 
 def main() -> int:

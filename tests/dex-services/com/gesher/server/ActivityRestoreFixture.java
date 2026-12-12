@@ -7,6 +7,7 @@ import android.app.ActivityManager;
 import android.app.IActivityClientController;
 import android.app.IApplicationThread;
 import android.app.ResultInfo;
+import android.app.servertransaction.ActivityResultItem;
 import android.app.servertransaction.ActivityTransactionItem;
 import android.app.servertransaction.ClientTransaction;
 import android.app.servertransaction.ClientTransactionItem;
@@ -24,6 +25,7 @@ import android.os.IInterface;
 import android.os.Parcel;
 import android.os.PersistableBundle;
 import android.os.RemoteException;
+import com.android.internal.content.ReferrerIntent;
 import com.android.internal.pm.parsing.pkg.PackageImpl;
 import com.android.internal.pm.pkg.component.ParsedActivityImpl;
 import java.lang.reflect.Constructor;
@@ -140,13 +142,20 @@ public final class ActivityRestoreFixture {
         }
     }
 
+    /** A transaction rejected by the fixture, distinct from a failed lifecycle callback. */
+    private static final class InjectedTransactionFailure extends RemoteException {
+        InjectedTransactionFailure(String message) { super(message); }
+    }
+
     private static final class AppThread extends IApplicationThread.Default {
         final IBinder binder = new Binder();
         final List<Event> events = new ArrayList<>();
         final ArrayDeque<Event> pending = new ArrayDeque<>();
         IActivityClientController controller;
+        boolean failNextResultTransaction;
         boolean autoAck = true;
         boolean failNextTransaction;
+        Operation onScheduleFailure;
         Operation onExit;
         @Override public void scheduleExit() {
             try { if (onExit != null) onExit.run(); }
@@ -156,8 +165,18 @@ public final class ActivityRestoreFixture {
         @Override public IBinder asBinder() { return binder; }
 
         @Override public void scheduleTransaction(ClientTransaction transaction) throws RemoteException {
-            if (failNextTransaction) { failNextTransaction = false; throw new RemoteException("isolated failed restore IPC"); }
+            if (failNextTransaction) {
+                failNextTransaction = false;
+                try { if (onScheduleFailure != null) onScheduleFailure.run(); }
+                catch (Exception failure) { throw new AssertionError("Launch failure callback failed", failure); }
+                throw new RemoteException("isolated failed restore IPC");
+            }
             try {
+                if (failNextResultTransaction
+                        && transaction.getTransactionItems().stream().anyMatch(ActivityResultItem.class::isInstance)) {
+                    failNextResultTransaction = false;
+                    throw new InjectedTransactionFailure("isolated failed result IPC");
+                }
                 for (ClientTransactionItem item : transaction.getTransactionItems()) {
                     IBinder token = null;
                     if (item instanceof ActivityTransactionItem activity) {
@@ -169,6 +188,8 @@ public final class ActivityRestoreFixture {
                     events.add(event);
                     if (autoAck) acknowledge(event); else pending.addLast(event);
                 }
+            } catch (InjectedTransactionFailure failure) {
+                throw failure;
             } catch (Exception failure) {
                 throw new AssertionError("Lifecycle callback failed", failure);
             }
@@ -335,7 +356,7 @@ public final class ActivityRestoreFixture {
 
     private static void testSavedStatePreservedAcrossProcessDeath() throws Exception {
         Harness h = new Harness();
-        Object r1 = h.record("MainAct", 1, "a", "RESUMED");
+        Object r1 = h.record("MainAct", 1, "a", "STOPPING");
 
         Bundle saved = new Bundle();
         saved.putString("saved_text", "user_entered_form_data");
@@ -345,6 +366,7 @@ public final class ActivityRestoreFixture {
         h.activityStopped(r1, saved, persist);
         check(get(r1, "savedState") == saved, "activityStopped did not retain savedState on record");
         check(get(r1, "persistentState") == persist, "activityStopped did not retain persistentState on record");
+        set(r1, "state", state("STOPPING"));
         h.activityStopped(r1, null, null);
         check(get(r1, "savedState") == saved, "Stop timeout discarded saved state");
         check(get(r1, "persistentState") == persist, "Null stop discarded persistent state");
@@ -423,7 +445,7 @@ public final class ActivityRestoreFixture {
     private static void testFinishingActivitiesCleanedUpWhileNonFinishingPreserved() throws Exception {
         Harness h = new Harness();
         // Task 2: Root (non-finishing) and Top (finishing)
-        Object root = h.record("RootAct", 2, "a", "STOPPED");
+        Object root = h.record("RootAct", 2, "a", "STOPPING");
         Object top = h.record("TopAct", 2, "a", "RESUMED");
         set(top, "finishing", true);
 
@@ -464,7 +486,7 @@ public final class ActivityRestoreFixture {
 
     private static void testPendingResultsPreservedAcrossProcessDeath() throws Exception {
         Harness h = new Harness();
-        Object parent = h.record("ParentAct", 4, "a", "STOPPED");
+        Object parent = h.record("ParentAct", 4, "a", "STOPPING");
 
         Bundle parentState = new Bundle();
         parentState.putString("screen", "parent_step_2");
@@ -518,9 +540,95 @@ public final class ActivityRestoreFixture {
         System.out.println("Activity state restore: pendingResults retention and LaunchActivityItem delivery passed");
     }
 
+    @SuppressWarnings("unchecked")
+    private static List<ResultInfo> pendingResults(Object record) throws Exception {
+        return (List<ResultInfo>) get(record, "pendingResults");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void testChildDeathCompletesResult(boolean detachedRecipient) throws Exception {
+        Harness h = new Harness();
+        int task = 7;
+        Object parent = h.record("ParentAct", task, "a", "STOPPING");
+        Bundle snapshot = new Bundle();
+        snapshot.putString("screen", "awaiting_result");
+        h.activityStopped(parent, snapshot, null);
+        Object childProcess = detachedRecipient ? h.process : h.newProcess(PID + 2, new AppThread());
+        Object child = h.record("ChildAct", task, "a", "RESUMED", childProcess, parent, "child", 51);
+
+        h.processDied(childProcess);
+        h.processDied(childProcess); // Repeated Binder/host notification for the same death.
+        check(!h.records.contains(child), "Unrestorable child was not removed");
+
+        List<ResultInfo> results = new ArrayList<>();
+        if (detachedRecipient) {
+            check(get(parent, "app") == null, "Retained parent still has a dead process");
+            check(pendingResults(parent).size() == 1, "Cancellation was not queued for the detached parent");
+            AppThread replacement = new AppThread();
+            h.newProcess(PID + 3, replacement);
+            h.moveTaskToFront(task);
+            LaunchActivityItem launch = replacement.findLaunchItem(parent);
+            check(launch != null, "Detached parent did not relaunch");
+            Bundle restored = (Bundle) field(LaunchActivityItem.class, "mState").get(launch);
+            check(restored != null && "awaiting_result".equals(restored.getString("screen")),
+                    "Parent did not restore its saved state alongside the cancellation");
+            List<ResultInfo> delivered = (List<ResultInfo>) field(LaunchActivityItem.class, "mPendingResults").get(launch);
+            check(delivered != null, "Restored launch did not carry a cancellation");
+            results.addAll(delivered);
+        } else {
+            IBinder parentToken = token(parent);
+            boolean resumed = false;
+            for (Event event : h.thread.events) {
+                if (event.token != parentToken) continue;
+                if (event.item instanceof ResumeActivityItem) resumed = true;
+                if (event.item instanceof ActivityResultItem resultItem) {
+                    check(!resumed, "Cancellation was sent after the parent resumed");
+                    results.addAll((List<ResultInfo>) field(ActivityResultItem.class, "mResultInfoList").get(resultItem));
+                }
+            }
+            check(resumed, "Removing the dead child did not resume its live parent");
+        }
+        check(results.size() == 1, "Expected exactly one cancellation, got " + results.size());
+        ResultInfo result = results.get(0);
+        check(result.mRequestCode == 51 && "child".equals(result.mResultWho)
+                        && result.mResultCode == Activity.RESULT_CANCELED && result.mData == null,
+                "Canceled result did not preserve the request routing");
+        check(pendingResults(parent).isEmpty(), "Delivered cancellation remained queued");
+    }
+
+    private static void testSavedChildDeathRetainsResultRoute() throws Exception {
+        Harness h = new Harness();
+        Object parent = h.record("ParentAct", 8, "a", "STOPPED");
+        AppThread childThread = new AppThread();
+        Object childProcess = h.newProcess(PID + 2, childThread);
+        Object child = h.record("ChildAct", 8, "a", "STOPPING", childProcess, parent, "child", 51);
+        h.activityStopped(child, new Bundle(), null);
+        h.processDied(childProcess);
+        check(h.records.contains(child) && get(child, "resultTo") == parent,
+                "Retained child lost its result destination");
+        check(pendingResults(parent).isEmpty(), "Retained child canceled its result prematurely");
+    }
+
+    private static void testFinishingChildDeathKeepsResult() throws Exception {
+        Harness h = new Harness();
+        Object parent = h.record("ParentAct", 9, "a", "STOPPING");
+        Object child = h.record("ChildAct", 9, "a", "RESUMED", parent, "child", 51);
+        h.activityStopped(parent, new Bundle(), null);
+        h.thread.autoAck = false;
+        Intent data = new Intent("fixture.restore.ALREADY_FINISHED");
+        h.asApp(() -> h.controller.finishActivity(token(child), Activity.RESULT_OK, data,
+                Activity.DONT_FINISH_TASK_WITH_ACTIVITY));
+        h.processDied(h.process);
+
+        List<ResultInfo> results = pendingResults(parent);
+        check(results.size() == 1 && results.get(0).mResultCode == Activity.RESULT_OK
+                        && data.getAction().equals(results.get(0).mData.getAction()),
+                "Death replaced or duplicated the already committed result");
+    }
+
     private static void testMoveTaskToFrontRelaunch() throws Exception {
         Harness h = new Harness();
-        Object root = h.record("TaskRoot", 5, "a", "STOPPED");
+        Object root = h.record("TaskRoot", 5, "a", "STOPPING");
         Bundle state = new Bundle();
         state.putString("session_token", "token_xyz");
         h.activityStopped(root, state, null);
@@ -547,7 +655,7 @@ public final class ActivityRestoreFixture {
 
     private static void testActivityPausedFinishingRelaunchesUnderlying() throws Exception {
         Harness h = new Harness();
-        Object bottom = h.record("BottomAct", 6, "a", "STOPPED");
+        Object bottom = h.record("BottomAct", 6, "a", "STOPPING");
         Bundle state = new Bundle();
         state.putString("bottom_key", "bottom_val");
         h.activityStopped(bottom, state, null);
@@ -582,26 +690,140 @@ public final class ActivityRestoreFixture {
         System.out.println("Activity state restore: finishing child relaunches underlying dead activity with state passed");
     }
 
-    private static void testFailedRestoreDelivery() throws Exception {
+    @SuppressWarnings("unchecked")
+    private static void testFailedRestoreDelivery(boolean deathDuringIpc) throws Exception {
         Harness h = new Harness();
-        Object record = h.record("MainAct", 10, "a", "STOPPED");
+        Object record = h.record("MainAct", 10, "a", "STOPPING");
         Bundle saved = new Bundle(); saved.putString("retry", "snapshot");
         h.activityStopped(record, saved, null);
         h.processDied(h.process);
+        // The fixture is loaded apart from the server classes on ART; reach the
+        // record's queues reflectively instead of through its package-private type.
+        List<ResultInfo> queuedResults = pendingResults(record);
+        List<ReferrerIntent> queuedIntents = (List<ReferrerIntent>) get(record, "pendingNewIntents");
+        ResultInfo first = new ResultInfo("first", 60, Activity.RESULT_OK,
+                new Intent("fixture.restore.RESULT_1"), new Binder());
+        ReferrerIntent firstIntent = new ReferrerIntent(new Intent("fixture.restore.INTENT_1"),
+                OWNER, new Binder());
+        queuedResults.add(first);
+        queuedIntents.add(firstIntent);
+
         AppThread failing = new AppThread(); failing.failNextTransaction = true;
         Object failedProcess = h.newProcess(PID + 20, failing);
-        h.attach(record, failedProcess); h.realStartActivity(record);
+        AppThread retry = new AppThread();
+        ResultInfo second = new ResultInfo("second", 61, Activity.RESULT_CANCELED, null, new Binder());
+        ReferrerIntent secondIntent = new ReferrerIntent(new Intent("fixture.restore.INTENT_2"),
+                OWNER, new Binder());
+        Operation replaceProcess = () -> {
+            h.processDied(failedProcess);
+            check(!(boolean)get(record, "launchScheduled"), "Failed launch stranded scheduled flag");
+            queuedResults.add(second);
+            queuedIntents.add(secondIntent);
+            h.newProcess(PID + 21, retry);
+            h.moveTaskToFront(10);
+            if (deathDuringIpc) {
+                check(retry.findLaunchItem(record) == null, "Replacement launched before old IPC resolved");
+            }
+        };
+        if (deathDuringIpc) failing.onScheduleFailure = replaceProcess;
+        h.attach(record, failedProcess);
+        h.realStartActivity(record);
         check(failing.findLaunchItem(record) == null, "Failed IPC delivered a launch");
-        check(get(record, "savedState") == saved, "Failed IPC consumed snapshot");
-        h.processDied(failedProcess);
-        check(!(boolean)get(record, "launchScheduled"), "Failed launch stranded scheduled flag");
-        AppThread retry = new AppThread(); h.newProcess(PID + 21, retry);
-        h.moveTaskToFront(10);
+        if (!deathDuringIpc) {
+            check(get(record, "savedState") == saved, "Failed IPC consumed snapshot");
+            replaceProcess.run();
+        }
         LaunchActivityItem delivered = retry.findLaunchItem(record);
         check(delivered != null, "Failed launch could not be relaunched after process death");
         check("snapshot".equals(((Bundle)field(LaunchActivityItem.class, "mState").get(delivered)).getString("retry")),
                 "Retry lost original snapshot");
+        List<ResultInfo> results = (List<ResultInfo>) field(LaunchActivityItem.class, "mPendingResults").get(delivered);
+        List<ReferrerIntent> intents = (List<ReferrerIntent>) field(LaunchActivityItem.class,
+                "mPendingNewIntents").get(delivered);
+        check(List.of(first, second).equals(results), "Retry lost or reordered queued activity results");
+        check(List.of(firstIntent, secondIntent).equals(intents), "Retry lost or reordered queued new intents");
+        check(queuedResults.isEmpty() && queuedIntents.isEmpty(),
+                "Accepted launch left previously delivered callbacks queued");
         check(get(record, "savedState") == null, "Successful resumed acknowledgment did not release snapshot");
+    }
+
+    private static void testLateStopDoesNotRestoreStaleState() throws Exception {
+        Harness h = new Harness();
+        Object record = h.record("MainAct", 11, "a", "STOPPING");
+        Bundle saved = new Bundle();
+        saved.putString("form", "saved text");
+        PersistableBundle persistent = new PersistableBundle();
+        persistent.putString("document", "committed");
+
+        h.asApp(() -> h.controller.activityStopped(token(record), saved, persistent, null, null));
+        check(get(record, "state") == state("STOPPED"), "Current stop did not complete");
+        check("saved text".equals(((Bundle) get(record, "savedState")).getString("form")),
+                "Current stop did not commit transient state");
+
+        h.thread.autoAck = false;
+        h.moveTaskToFront(11);
+        check(get(record, "state") == state("RESUMING"), "Front task did not schedule resume");
+        Event resume = h.thread.pending.removeFirst();
+        check(resume.token == token(record) && resume.item instanceof ResumeActivityItem,
+                "Nothing was sent to resume the stopped activity");
+
+        Bundle stale = new Bundle();
+        stale.putString("form", "outdated text");
+        PersistableBundle stalePersistent = new PersistableBundle();
+        stalePersistent.putString("document", "outdated");
+        h.asApp(() -> h.controller.activityStopped(token(record), stale, stalePersistent, null, null));
+        check("saved text".equals(((Bundle) get(record, "savedState")).getString("form")),
+                "Superseded stop replaced transient state during resume");
+        h.asApp(() -> h.thread.acknowledge(resume));
+        check(get(record, "state") == state("RESUMED"), "Resume acknowledgment did not complete");
+        check(get(record, "savedState") == null, "Resume did not clear transient state");
+
+        h.asApp(() -> h.controller.activityStopped(token(record), stale, stalePersistent, null, null));
+        check(get(record, "savedState") == null, "Late stop repopulated transient state after resume");
+        check("committed".equals(((PersistableBundle) get(record, "persistentState")).getString("document")),
+                "Late stop replaced the committed persistent state");
+
+        h.processDied(h.process);
+        check(!h.records.contains(record), "Process death retained activity using a late snapshot");
+    }
+
+    private static void testFailedFinishResultDelivery() throws Exception {
+        Harness h = new Harness();
+        Object recipient = h.record("ParentAct", 20, "a", "RESUMED");
+        Object older = h.record("ChildAct", 21, "b", "STOPPED", recipient, "route", 56);
+        Object newer = h.record("ChildAct", 21, "b", "STOPPED", recipient, "route", 56);
+
+        h.thread.failNextResultTransaction = true;
+        h.asApp(() -> h.controller.finishSubActivity(token(recipient), "route", 56));
+        check(!h.thread.failNextResultTransaction, "Resumed result dispatch was never attempted");
+        check(!h.records.contains(older) && !h.records.contains(newer),
+                "Rejected dispatch prevented finishing the selected children");
+        List<?> pending = (List<?>) get(recipient, "pendingResults");
+        check(pending.size() == 2, "Rejected finish transaction discarded the caller's queued results");
+        check(get(pending.get(0), "source") == newer && get(pending.get(1), "source") == older,
+                "Rejected finish transaction changed the selected result order");
+
+        set(recipient, "state", state("STOPPING"));
+        Bundle snapshot = new Bundle();
+        snapshot.putString("restore", "finish-result");
+        h.asApp(() -> h.controller.activityStopped(token(recipient), snapshot, null, null, null));
+        h.processDied(h.process);
+        check(h.records.contains(recipient) && get(recipient, "app") == null,
+                "Stopped parent was not retained after process death");
+        AppThread replacement = new AppThread();
+        h.newProcess(PID + 32, replacement);
+        h.moveTaskToFront(20);
+        LaunchActivityItem launch = replacement.findLaunchItem(recipient);
+        check(launch != null, "No restored launch after rejected result transaction");
+        @SuppressWarnings("unchecked")
+        List<ResultInfo> results = (List<ResultInfo>) field(LaunchActivityItem.class, "mPendingResults").get(launch);
+        check(results != null && results.size() == 2, "Restored activity lost results from rejected IPC");
+        for (ResultInfo result : results) {
+            check(result.mRequestCode == 56 && "route".equals(result.mResultWho)
+                            && result.mResultCode == Activity.RESULT_CANCELED && result.mData == null,
+                    "Restored finish result changed routing, status, or data");
+        }
+        check(pending.isEmpty(), "Restored launch kept already accepted results queued");
     }
 
     private static void testForceStopLiveSavedRecord() throws Exception {
@@ -625,14 +847,26 @@ public final class ActivityRestoreFixture {
     public static int run(boolean realBinder, String group) throws Exception {
         binder = realBinder;
         checks = 0;
-        if (group.equals("all") || group.equals("saved")) { testSavedStatePreservedAcrossProcessDeath(); testFailedRestoreDelivery(); }
+        if (group.equals("all") || group.equals("saved")) {
+            testSavedStatePreservedAcrossProcessDeath();
+            testFailedRestoreDelivery(false);
+            testFailedRestoreDelivery(true);
+        }
         if (group.equals("all") || group.equals("cleanup")) {
             testFinishingActivitiesCleanedUpWhileNonFinishingPreserved();
             testForceStopLiveSavedRecord();
         }
-        if (group.equals("all") || group.equals("results")) testPendingResultsPreservedAcrossProcessDeath();
+        if (group.equals("all") || group.equals("results")) {
+            testPendingResultsPreservedAcrossProcessDeath();
+            testChildDeathCompletesResult(false);
+            testChildDeathCompletesResult(true);
+            testSavedChildDeathRetainsResultRoute();
+            testFinishingChildDeathKeepsResult();
+        }
         if (group.equals("all") || group.equals("movetask")) testMoveTaskToFrontRelaunch();
         if (group.equals("all") || group.equals("paused")) testActivityPausedFinishingRelaunchesUnderlying();
+        if (group.equals("all") || group.equals("finish-result-retry")) testFailedFinishResultDelivery();
+        if (group.equals("all") || group.equals("late-stop")) testLateStopDoesNotRestoreStaleState();
         return checks;
     }
 }

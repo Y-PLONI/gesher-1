@@ -11,6 +11,14 @@
 
 namespace gesher_arm64 {
 
+// The guest's AT_HWCAP: HWCAP_FP | ASIMD | AES | PMULL | SHA1 | SHA2 | CRC32,
+// what dynarmic's A64 frontend implements, and HWCAP_CPUID: the translator
+// emulates EL0 reads of the ID registers as Linux does (translator.cc). Not
+// HWCAP_ATOMICS: dynarmic does not translate LSE; the translator emulates
+// each LSE instruction a guest runs anyway, one at a time (translator.cc),
+// so code that checks keeps the translated LL/SC paths.
+constexpr uint64_t kGuestHwcap = 0x8FB;
+
 // The host table the loader gave gesher_arm64_init.
 extern const gesher_arm64_host* g_host;
 
@@ -30,6 +38,14 @@ void AddVaListFunction(const void* fn, int index);
 // Call its va_list form without copying a fixed guest-stack window.
 void AddPointerVariadicFunction(const void* fn, void* va_fn, int fixed_arguments);
 
+// A variadic function with `fixed_arguments` named integer or pointer
+// arguments and no named floating-point ones (printf): the guest's call is
+// made as a call of its va_list form `va_fn`, with a list over the guest's
+// own argument registers (X and V, all 128 bits) and stack. AAPCS64 and
+// System V place a variable argument that does not fit its register bank
+// differently, so the registers and stack cannot be handed over as they are.
+void AddVariadicFunction(const void* fn, void* va_fn, int fixed_arguments);
+
 // Places AArch64 instructions in a guest code page (registered as guest code)
 // and returns their address: guest-side implementations (setjmp/longjmp).
 void* EmitGuestCode(const uint32_t* insns, size_t count);
@@ -48,10 +64,20 @@ void GuestProtectionChanged(const void* start, size_t size, bool exec, bool writ
 // [start, start + size) was unmapped or mapped by the loader: its protection
 // is no longer the guest's last mprotect/mmap of it.
 void ForgetGuestProtection(const void* start, size_t size);
+// [start, start + size) no longer holds what the guest ran there: it was
+// unmapped (munmap, the tail of a shrinking mremap), or a mapping that is not
+// executable replaced it. Its pages stop being guest code and every Jit drops
+// its translations of them, so whatever is mapped at those addresses next
+// (the guest's, the loader's or the host's) is not run as the old code. A
+// later executable mapping or mprotect makes them guest code again.
+void GuestCodeUnmapped(const void* start, size_t size);
 // mremap moved [from, from + from_size) to [to, to + to_size): both ranges
-// have new contents, so every Jit drops its translations of them; the
-// destination is clean guest code only if the whole source was.
-void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size);
+// have new contents, so every Jit drops its translations of them. The
+// destination is guest code if the source was (clean only if the whole source
+// was), and the source stops being guest code unless it stays mapped
+// (MREMAP_DONTUNMAP: `source_unmapped` false).
+void GuestMappingMoved(const void* from, size_t from_size, const void* to, size_t to_size,
+                       bool source_unmapped);
 
 // Does [start, start + size) touch the translator's own code pages (the
 // trampolines and guest-side helpers it writes)?
@@ -100,6 +126,7 @@ void GESHER_SYSV ForkChild();
 // Linux signal numbers, for the crash report.
 constexpr int kSigIll = 4;
 constexpr int kSigTrap = 5;
+constexpr int kSigBus = 7;
 constexpr int kSigSegv = 11;
 constexpr int kSigSys = 31;
 

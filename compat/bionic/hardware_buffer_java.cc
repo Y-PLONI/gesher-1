@@ -1,20 +1,17 @@
-// gesher: the Java side of AHardwareBuffer for ImageReader images.
+// gesher: guest JNI access to Java HardwareBuffers.
 //
 // AHardwareBuffer_fromHardwareBuffer, as Flutter's raster thread imports a
 // platform view's frame (Image.getHardwareBuffer(), then the NDK buffer,
 // eglGetNativeClientBufferANDROID / EGL_NATIVE_BUFFER_ANDROID in
-// egl_native_buffer.cc, and a texture). The Java HardwareBuffers of Gesher are
-// the ones an ImageReader's images give (compat/media/surface/reader_surface.cc);
-// each holds a reference to the image's RGBA AHardwareBuffer, so fromHardwareBuffer
-// returns that buffer and, as the NDK says, takes no reference: it lives as long
-// as the Java object. HardwareBuffer allocation is not supported, and
-// AHardwareBuffer_toHardwareBuffer is not provided: the symbol stays undefined
-// for apps that import it.
+// egl_native_buffer.cc, and a texture). A Java HardwareBuffer, created by the
+// app or obtained from ImageReader, owns a reference to its backing buffer.
+// As the NDK specifies, fromHardwareBuffer returns it without acquiring another.
 //
 // android.hardware.SyncFence's natives, over Gesher's native fences
 // (gesher/native_fence.h): Image.getFence() and an app's SyncFence of a fence
 // descriptor (eglDupNativeFenceFDANDROID's).
 #include "abi_types.h"
+#include "hardware_buffer_transfer.h"
 #include "jni_bridge.h"
 
 #include "../media/surface/reader_surface.h"
@@ -22,6 +19,8 @@
 #include <gesher/bionic_shim.h>
 #include <gesher/native_fence.h>
 
+#include "android_os_Parcel.h"
+#include <binder/Parcel.h>
 #include <nativehelper/JNIHelp.h>
 #include <unistd.h>
 
@@ -30,13 +29,49 @@
 #include <memory>
 
 namespace gesher::bionic {
+
+void ahb::WriteHardwareBufferParcel(JNIEnv* env, jobject parcel_object,
+                                    const AHardwareBuffer* buffer) {
+  android::Parcel* parcel = android::parcelForJavaObject(env, parcel_object);
+  if (parcel == nullptr) {
+    jniThrowNullPointerException(env, "HardwareBuffer destination parcel");
+    return;
+  }
+  if (!parcel->allowFds()) {
+    jniThrowException(env, "android/os/BadParcelableException",
+                      "HardwareBuffer requires a file descriptor in its parcel");
+    return;
+  }
+  BufferTransfer transfer{};
+  int fd = -1;
+  int status = PrepareBufferTransfer(buffer, &transfer, &fd);
+  if (status == android::OK) status = parcel->write(&transfer, sizeof(transfer));
+  if (status == android::OK) status = parcel->writeDupFileDescriptor(fd);
+  if (status != android::OK) {
+    jniThrowExceptionFmt(env, "android/os/BadParcelableException",
+                         "Could not write HardwareBuffer to parcel (%d)", status);
+  }
+}
+
+AHardwareBuffer* ahb::ReadHardwareBufferParcel(JNIEnv* env, jobject parcel_object,
+                                               BufferTransfer* transfer) {
+  const android::Parcel* parcel = android::parcelForJavaObject(env, parcel_object);
+  if (parcel == nullptr) return nullptr;
+  android::binder::unique_fd fd;
+  if (parcel->read(transfer, sizeof(*transfer)) != android::OK ||
+      parcel->readUniqueFileDescriptor(&fd) != android::OK) return nullptr;
+  AHardwareBuffer* buffer = nullptr;
+  if (ImportBufferTransfer(*transfer, fd.release(), &buffer) != android::OK) return nullptr;
+  return buffer;
+}
+
 namespace {
 
 // The JNIEnv is the loaded library's System V proxy; the Java object is read
 // through the runtime's own.
 void* BIONIC_SYSV FromHardwareBuffer(JNIEnv* env, jobject hardware_buffer) {
   if (env == nullptr || hardware_buffer == nullptr) return nullptr;
-  return media::ReaderHardwareBufferNative(RealJniEnv(env), hardware_buffer);
+  return media::HardwareBufferNative(RealJniEnv(env), hardware_buffer);
 }
 
 [[maybe_unused]] const bool g_registered = [] {

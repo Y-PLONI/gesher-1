@@ -19,6 +19,9 @@
 #   gesher-app my.apk --activity .Other [--ez KEY true|false]...
 #   gesher-app install my.apk          install or update the package (and its
 #                                      Start menu shortcut, Gesher Apps\<label>)
+#   gesher-app install my.apk --desktop-shortcut  ... and a shortcut on the user's
+#                                      desktop too (gesher-launch's install confirmation;
+#                                      not in portable Gesher or with GESHER_SHORTCUTS=0)
 #   gesher-app launch com.example      start an installed package (its shortcut's
 #                                      command; `launch my.apk` = `gesher-app my.apk`)
 #   gesher-app uninstall com.example   uninstall a package (and its shortcut and
@@ -37,6 +40,7 @@
 #                                      allow|deny`: the user's choice for one
 #   gesher-app settings-closed TOKEN...  (the Control Center runs it) the app details it
 #                                      showed for these Settings requests closed
+#   gesher-app accounts [list | remove TYPE NAME]  list saved accounts or remove one
 #   gesher-app list                    the installed packages
 #   gesher-app status                  the device's processes
 #   gesher-app cameras                 list Windows cameras and their frame sizes
@@ -47,6 +51,12 @@
 #                                      on an app's toast, given to the device (ADR 0051)
 #   gesher-app apk-icon my.apk         (the .apk icon handler runs it) draw my.apk's app
 #                                      icon for Explorer, without installing it
+#   gesher-app apk-info my.apk OUT [SNAPSHOT_DIR]  (run before installing
+#                                      an APK opened from Explorer) my.apk's package,
+#                                      version, label and icon, and the installed
+#                                      version, as key=value lines in the file OUT;
+#                                      no device, nothing installed; SNAPSHOT_DIR captures
+#                                      the inputs and includes their digest in OUT
 #   gesher-app my.apk --single-process the app alone in this process, with
 #                                      stand-in services (no device)
 #   gesher-app my.apk --system-server  a device of this run only, the app in
@@ -69,7 +79,14 @@ $ErrorActionPreference = 'Stop'
 # AppContainer M1 is a developer probe. Installed app launches use the ordinary runtime.
 Remove-Item Env:GESHER_SANDBOX -ErrorAction SilentlyContinue
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
-. (Join-Path $scriptRoot 'gesher-ui.ps1')
+$script:GesherUiResolver = $null
+function Get-GesherText([string] $Key, [object[]] $Values = @()) {
+  if ($null -eq $script:GesherUiResolver) {
+    . (Join-Path $scriptRoot 'gesher-ui.ps1')
+    $script:GesherUiResolver = (Get-Command Get-GesherText -CommandType Function).ScriptBlock
+  }
+  return (& $script:GesherUiResolver $Key $Values)
+}
 . (Join-Path $scriptRoot 'gesher-runtime-files.ps1')
 $here = $scriptRoot
 
@@ -101,10 +118,10 @@ $root = Set-GesherProfileEnvironment $here
 # The optional addon installer records an explicit per-profile choice. An explicit
 # environment value (including 0) takes precedence for a single invocation.
 $enableMicrogForProfile = -not $env:GESHER_MICROG_SPOOF -and (Test-Path (Join-Path $root 'microg.enabled'))
-$commands = 'install', 'uninstall', 'view', 'list', 'status', 'start', 'shutdown', 'launch', 'toast-activated', 'apk-icon', 'proxy', 'windows', 'special-access', 'settings-closed', 'settings-shown', 'sync-shortcuts', 'cameras', 'spell-checker', 'mobile-data'
+$commands = 'install', 'uninstall', 'view', 'list', 'status', 'start', 'shutdown', 'launch', 'toast-activated', 'apk-icon', 'apk-info', 'proxy', 'windows', 'special-access', 'accounts', 'device-admin', 'settings-closed', 'settings-shown', 'sync-shortcuts', 'cameras', 'spell-checker', 'mobile-data'
 if ($Arguments.Count -eq 0) {
   Write-Host ((Get-GesherText 'usage') + 'gesher-app APK [--window | --hidden-window | --headless [--keep-task]] [--activity CLASS] [--ez KEY true|false]... [--proxy host:port|direct|windows] [--detach | --wait | --single-process | --system-server]')
-  Write-Host '       gesher-app launch PACKAGE|APK [options] | install APK | uninstall PACKAGE | view PACKAGE URL | list | status | start | shutdown | proxy [[PACKAGE] host:port|direct|windows] | windows PACKAGE separate|shared'
+  Write-Host '       gesher-app launch PACKAGE|APK [options] | install APK [--desktop-shortcut] | uninstall PACKAGE | view PACKAGE URL | accounts [list | remove TYPE NAME] | list | status | start | shutdown | proxy [[PACKAGE] host:port|direct|windows] | windows PACKAGE separate|shared'
   Write-Host '       gesher-app spell-checker list|use COMPONENT|automatic|enable|disable|language ID'
   Write-Host '       gesher-app cameras [rear CAMERA_ID | reset]'
   Write-Host '       gesher-app mobile-data [on|off] | mobile-data roaming [on|off]'
@@ -173,9 +190,23 @@ $apkFull = $null
 if ($commands -notcontains $command) {
   $apkFull = (Resolve-Path $command).Path
 } elseif ($rest.Count -gt 0 -and ($command -eq 'install' -or $command -eq 'apk-icon' -or
+    $command -eq 'apk-info' -or
     ($command -eq 'launch' -and (Test-Path -LiteralPath $rest[0] -PathType Leaf)))) {
   $apkFull = (Resolve-Path -LiteralPath $rest[0]).Path
   $rest = @($rest | Select-Object -Skip 1)
+}
+# apk-info's output file (it need not exist yet): a full Windows path, converted below
+# as the APK's is.
+$apkInfoOut = $null
+$apkSnapshot = $null
+if ($command -eq 'apk-info') {
+  if (-not $apkFull -or $rest.Count -lt 1 -or $rest.Count -gt 2) {
+    Write-Host ((Get-GesherText 'usage') + 'gesher-app apk-info APK OUT [SNAPSHOT_DIR]')
+    exit 2
+  }
+  $apkInfoOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($rest[0])
+  if ($rest.Count -eq 2) { $apkSnapshot = (Resolve-Path -LiteralPath $rest[1]).Path }
+  $rest = @()
 }
 Set-Location -LiteralPath $here
 # A Windows path as gesher-base's path model reads it (docs/posix.md): no drive
@@ -190,62 +221,71 @@ function UserPath([string] $p) {
   return ConvertTo-GesherAndroidPath -Path $p -KeepLongPath
 }
 
-foreach ($d in 'system/framework', 'art', 'data', 'i18n/etc/icu', 'tzdata') {
-  New-Item -ItemType Directory -Force (Join-Path $root $d) | Out-Null
-}
 # ICU's data, the framework's resources and the system properties, where Android
 # keeps them; refreshed when a new version of Gesher brings different ones.
-$runtimeSync = New-GesherRuntimeSync -InstallDirectory $here -ProfileDirectory $root -Component app
-function Install([string] $from, [string] $to) {
-  Sync-GesherRuntimeFile -Source $from -Destination $to -State $runtimeSync
+foreach ($d in 'system/framework', 'art', 'data', 'i18n/etc/icu', 'tzdata') {
+  $dirPath = Join-Path $root $d
+  if (-not [IO.Directory]::Exists($dirPath)) { [void][IO.Directory]::CreateDirectory($dirPath) }
 }
-$data = Get-Item (Join-Path $here 'icudt*l.dat')
-Install $data.FullName (Join-Path $root "i18n/etc/icu/$($data.Name)")
+$runtimeSync = New-GesherRuntimeSync -InstallDirectory $here -ProfileDirectory $root -Component app
+$canFastVerify = ($null -ne $runtimeSync.Generation -and -not $runtimeSync.ForceRefresh)
+function Install([string] $from, [string] $to, [switch] $readOnly) {
+  if ($canFastVerify) {
+    $srcInfo = [IO.FileInfo]::new($from)
+    $dstInfo = [IO.FileInfo]::new($to)
+    # Published code must also be read-only: a writable copy goes through the sync below.
+    if ($srcInfo.Exists -and $dstInfo.Exists -and $srcInfo.Length -eq $dstInfo.Length -and $srcInfo.LastWriteTimeUtc -eq $dstInfo.LastWriteTimeUtc -and (-not $readOnly -or $dstInfo.IsReadOnly)) {
+      return
+    }
+  }
+  $parentDir = [IO.Path]::GetDirectoryName($to)
+  if ($parentDir -and -not [IO.Directory]::Exists($parentDir)) { [void][IO.Directory]::CreateDirectory($parentDir) }
+  Sync-GesherRuntimeFile -Source $from -Destination $to -State $runtimeSync -ReadOnly:$readOnly
+}
+$icuFiles = [IO.Directory]::GetFiles($here, 'icudt*l.dat')
+if ($icuFiles.Count -ne 1) { $data = Get-Item (Join-Path $here 'icudt*l.dat'); $icuSrc = $data.FullName; $icuName = $data.Name }
+else { $icuSrc = $icuFiles[0]; $icuName = [IO.Path]::GetFileName($icuSrc) }
+Install $icuSrc (Join-Path $root "i18n/etc/icu/$icuName")
 Install (Join-Path $here 'framework-res.apk') (Join-Path $root 'system/framework/framework-res.apk')
 Install (Join-Path $here 'build.prop') (Join-Path $root 'system/build.prop')
 # The shared libraries apps name in <uses-library> (org.apache.http.legacy), and
 # their declarations, as /system/framework and /system/etc/permissions.
-if (Test-Path (Join-Path $here 'org.apache.http.legacy.jar')) {
-  New-Item -ItemType Directory -Force (Join-Path $root 'system/etc/permissions') | Out-Null
-  Install (Join-Path $here 'org.apache.http.legacy.jar') (Join-Path $root 'system/framework/org.apache.http.legacy.jar')
+if ([IO.File]::Exists((Join-Path $here 'org.apache.http.legacy.jar'))) {
+  Install (Join-Path $here 'org.apache.http.legacy.jar') (Join-Path $root 'system/framework/org.apache.http.legacy.jar') -ReadOnly
   Install (Join-Path $here 'etc/permissions/org.apache.http.legacy.xml') (Join-Path $root 'system/etc/permissions/org.apache.http.legacy.xml')
 }
-if (Test-Path (Join-Path $here 'com.android.location.provider.jar')) {
-  New-Item -ItemType Directory -Force (Join-Path $root 'system/etc/permissions') | Out-Null
-  Install (Join-Path $here 'com.android.location.provider.jar') (Join-Path $root 'system/framework/com.android.location.provider.jar')
+if ([IO.File]::Exists((Join-Path $here 'com.android.location.provider.jar'))) {
+  Install (Join-Path $here 'com.android.location.provider.jar') (Join-Path $root 'system/framework/com.android.location.provider.jar') -ReadOnly
   Install (Join-Path $here 'etc/permissions/com.android.location.provider.xml') (Join-Path $root 'system/etc/permissions/com.android.location.provider.xml')
 }
 foreach ($library in 'android.test.base', 'android.test.mock', 'android.test.runner') {
-  if (Test-Path (Join-Path $here "$library.jar")) {
-    New-Item -ItemType Directory -Force (Join-Path $root 'system/etc/permissions') | Out-Null
-    Install (Join-Path $here "$library.jar") (Join-Path $root "system/framework/$library.jar")
+  if ([IO.File]::Exists((Join-Path $here "$library.jar"))) {
+    Install (Join-Path $here "$library.jar") (Join-Path $root "system/framework/$library.jar") -ReadOnly
     Install (Join-Path $here "etc/permissions/$library.xml") (Join-Path $root "system/etc/permissions/$library.xml")
   }
 }
-if (Test-Path (Join-Path $here 'etc/permissions/privapp-permissions-microg.xml')) {
-  New-Item -ItemType Directory -Force (Join-Path $root 'system/etc/permissions') | Out-Null
+if ([IO.File]::Exists((Join-Path $here 'etc/permissions/privapp-permissions-microg.xml'))) {
   Install (Join-Path $here 'etc/permissions/privapp-permissions-microg.xml') (Join-Path $root 'system/etc/permissions/privapp-permissions-microg.xml')
 }
 # The system fonts and fonts.xml (docs/fonts.md), as /system/fonts and /system/etc.
-if (Test-Path (Join-Path $here 'fonts/fonts.xml')) {
-  foreach ($d in 'system/fonts', 'system/etc') { New-Item -ItemType Directory -Force (Join-Path $root $d) | Out-Null }
+if ([IO.File]::Exists((Join-Path $here 'fonts/fonts.xml'))) {
   Install (Join-Path $here 'fonts/fonts.xml') (Join-Path $root 'system/etc/fonts.xml')
   # Windows' own fonts as fallback families, used in place (ADR 0044).
-  if (Test-Path (Join-Path $here 'fonts/windows-fonts.xml')) {
+  if ([IO.File]::Exists((Join-Path $here 'fonts/windows-fonts.xml'))) {
     Install (Join-Path $here 'fonts/windows-fonts.xml') (Join-Path $root 'system/etc/windows-fonts.xml')
   }
-  foreach ($f in Get-ChildItem (Join-Path $here 'fonts') -Filter *.ttf) {
-    Install $f.FullName (Join-Path $root "system/fonts/$($f.Name)")
+  foreach ($fontPath in [IO.Directory]::EnumerateFiles((Join-Path $here 'fonts'), '*.ttf')) {
+    Install $fontPath (Join-Path $root ("system/fonts/" + [IO.Path]::GetFileName($fontPath)))
   }
 }
 
 # Gesher's default sounds (docs/media.md), as /system/media/audio.
-if (Test-Path (Join-Path $here 'media/audio')) {
-  foreach ($f in Get-ChildItem -Recurse -File (Join-Path $here 'media/audio')) {
-    $rel = $f.FullName.Substring((Join-Path $here 'media').Length + 1)
-    $to = Join-Path $root "system/media/$rel"
-    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
-    Install $f.FullName $to
+$audioRoot = Join-Path $here 'media/audio'
+if ([IO.Directory]::Exists($audioRoot)) {
+  $mediaPrefixLen = (Join-Path $here 'media').Length + 1
+  foreach ($audioPath in [IO.Directory]::EnumerateFiles($audioRoot, '*', [IO.SearchOption]::AllDirectories)) {
+    $rel = $audioPath.Substring($mediaPrefixLen)
+    Install $audioPath (Join-Path $root "system/media/$rel")
   }
 }
 Complete-GesherRuntimeSync -State $runtimeSync
@@ -315,6 +355,8 @@ try {
   if ($commands -contains $command) {
     $launcherArgs = @($command)
     if ($apkFull) { $launcherArgs += UserPath $apkFull }
+    if ($apkInfoOut) { $launcherArgs += UserPath $apkInfoOut }
+    if ($apkSnapshot) { $launcherArgs += UserPath $apkSnapshot }
     Invoke-Dalvikvm @dvm com.gesher.app.Launcher @launchErrorArguments @launcherArgs @rest
     exit $LASTEXITCODE
   }

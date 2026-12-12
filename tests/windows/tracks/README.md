@@ -5,7 +5,13 @@ without touching each other's lines.
 
 CI runs seven isolated shards on each of Windows 2022 and Windows 2025:
 
-- `native`, `desktop`, `windowing`, `services`, `contracts`, `media`, and `compilation`.
+- `native`: core libraries, POSIX, native libraries, processes, ARM64 and native networking.
+- `desktop`: graphics, fonts, input, windows, IME, RTL, locale, surfaces and process-helper controls.
+- `windowing`: ANGLE, popups, WebView, lifecycle and the windows3 and windows4 tracks.
+- `services`: system services, shell, networking, device services, devices, Bluetooth, libcore I/O and the geocoder.
+- `contracts`: microG, web3, end-to-end, exec4, ptrace, browser, compatibility and system contract checks.
+- `media`: media, recording, native media formats, OpenSL, the muxer and NDK extractor and codec checks.
+- `compilation`: boot images, AOT policies, profiles and shared libraries.
 
 `../test-shards.json` assigns every `.ps1` file in this directory to one owner.
 A new, missing or multiply assigned track fails preflight rather than silently
@@ -21,10 +27,12 @@ pwsh -NoProfile -File tests/windows/test-test-shards.ps1
 ```
 
 Without `-Shard`, the complete suite still runs in name order. The existing
-`-FrameworkContractsOnly` local mode also remains available. The required
-`ci-required` check waits for every Windows shard to succeed. Each shard uploads
-its own results. `TRACK_START` and `TRACK_END` record durations for subsequent
-balancing.
+`-FrameworkContractsOnly` local mode also remains available. CI runs those
+contracts' tracks in their shards (`50-services.ps1` in services, `94-` to
+`99-` in contracts, `30-graphics.ps1` and `32-fonts.ps1` in desktop), and
+preserves `test (windows-2022)` and `test (windows-2025)` as summary checks: neither can pass if any of the seven
+shards fails, is skipped or is cancelled. Each shard uploads its own results;
+`TRACK_START` and `TRACK_END` record durations for subsequent balancing.
 
 ### Runtime file contracts
 

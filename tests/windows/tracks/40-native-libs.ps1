@@ -32,6 +32,21 @@ Check 'dlopen: Android linker errors for app paths, Windows errors for Windows D
   'dlopen-errors: PASS a PE image that fails keeps the Windows error',
   ' assertions, 0 failures')
 
+# A library stored in an APK, opened by a "base.apk!/<entry>" path as bionic's
+# linker opens it (issue #695: LSPatch's System.load of
+# base.apk!/assets/lspatch/so/x86_64/liblspatch.so), through gesher-base's and
+# the bionic shim's dlopen; a missing, compressed or misaligned entry is
+# bionic's "library ... not found".
+Check 'dlopen: a library stored in an APK opens from base.apk!/<entry> as on bionic' {
+  & "$Dir/apk_zip_dlopen_test.exe" (NoDrive "$Dir/apk_zip_lib.so")
+} @('apk-zip: PASS its constructor ran and its exports work',
+  'apk-zip: PASS dladdr names it <apk realpath>!/<entry>',
+  'apk-zip: PASS a DEFLATED entry is "library ... not found"',
+  'apk-zip: PASS the bionic shim''s dlopen of the same path returns the same handle',
+  'apk-zip: PASS android_dlopen_ext(FORCE_LOAD) of the loaded APK library fails, not returning it',
+  'apk-zip: PASS dlopen(RTLD_NOLOAD) of a stored library not loaded fails with bionic''s text',
+  'apk_zip_dlopen_test all passed')
+
 # Public loading/lookup/iteration on real ELF dependency graphs. The second
 # executable changes only the test copy's protection primitive for one failure.
 foreach ($transactionExe in 'elf_load_transaction_test.exe', 'elf_load_transaction_failure_test.exe') {
@@ -39,6 +54,9 @@ foreach ($transactionExe in 'elf_load_transaction_test.exe', 'elf_load_transacti
     & "$Dir/$transactionExe" (NoDrive "$Dir/elf-load-transaction")
   } @('elf_load_transaction_test all passed')
 }
+Check 'ELF loader: LD_LIBRARY_PATH takes priority over the requesting object RUNPATH' {
+  & "$Dir/elf_load_transaction_test.exe" (NoDrive "$Dir/elf-load-transaction") '--runpath-environment'
+} @('elf_load_transaction_test all passed')
 
 # textrel.so contains dynamic relocations into a read-only pointer table.
 # Its constructor and selftest both require the relocated pointers to work.
@@ -133,6 +151,8 @@ Check 'native libs: partial unwind covers hidden code and preserves executable d
 Check 'ELF loader: raw syscalls emulated; code made executable at run time rewritten when it runs (hand-assembled)' {
   & "$Dir/elf_deferred_code_test.exe"
 } @('unpacking: a syscall stub reached only by `ret` is emulated',
+    'encrypted: the ciphertext in the unpacker''s page is not rewritten',
+    'encrypted: decrypted code reads the TEB (rewritten as it runs)',
     'elf_deferred_code_test all passed')
 
 Check 'native libs: raw syscalls, syscall(2), ptrace and regex from a .so; code it patches into itself is rewritten' {
@@ -165,7 +185,99 @@ Check 'native libs: SCM_RIGHTS through the descriptor broker from a .so' {
   }
   & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_rights_test.so")
 } @('a read of the ten bytes gets no descriptor', 'the moved end reads the byte before it without a descriptor',
+    'one read gets the first message and only its descriptor',
+    'receiver close SOCK_STREAM: the last receiver close releases it (EOF)',
+    'in flight SOCK_DGRAM: the carrier''s close releases the receiver and it',
+    'quota: then sendmsg fails with ETOOMANYREFS',
     'unix_rights: all passed', 'unix_rights: all passed (without a broker)', 'elf_load_test all passed')
+
+# SCM_RIGHTS between real separate processes (#56 N43): a receiving end in a
+# child gets what was queued for it, or, closed there unread, releases it (a
+# pipe whose sole writer waited reaches end of file); the in-flight quota is
+# each sending process's own; a process holding no end of a stream connection
+# can neither take from, bound nor deposit into its queue.
+Check 'native libs: SCM_RIGHTS between processes: receiver close, per-sender quota, authenticated stream queues' {
+  $device = 'rights-processes-' + [guid]::NewGuid().ToString('N')
+  $broker = Start-Process -FilePath "$Dir/binderd.exe" -ArgumentList $device -PassThru -WindowStyle Hidden
+  try {
+    Start-Sleep -Milliseconds 500
+    $env:GESHER_BINDER = $device
+    & "$Dir/unix_rights_process_test.exe"
+  } finally {
+    Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
+    Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
+  }
+} @('unix rights processes: ', ' checks, 0 failures')
+
+# AF_UNIX SOCK_SEQPACKET pairs (N44, tests/native/unix_seqpacket_contract.inc,
+# which the Linux reference also runs): reliable ordered records, EAGAIN and
+# blocking when the peer is full, end of file, EPIPE, ECONNRESET, half-close,
+# poll/epoll, and SCM_RIGHTS descriptors that live and die with their record
+# (through a binderd of the test's own, then without a broker).
+Check 'native libs: AF_UNIX SOCK_SEQPACKET records, backpressure, shutdown and descriptors from a .so' {
+  $device = 'seqpacket-' + [guid]::NewGuid().ToString('N')
+  $broker = Start-Process -FilePath "$Dir/binderd.exe" -ArgumentList $device -PassThru -WindowStyle Hidden
+  try {
+    Start-Sleep -Milliseconds 500
+    $env:GESHER_BINDER = $device
+    & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
+  } finally {
+    Remove-Item Env:GESHER_BINDER -ErrorAction SilentlyContinue
+    Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
+  }
+  & "$Dir/elf_load_test.exe" (NoDrive "$Dir/unix_seqpacket_test.so")
+} @('unix_seqpacket: all passed (with a broker)', 'unix_seqpacket: all passed (without a broker)',
+    'elf_load_test all passed')
+
+# The walk over a seqpacket end's queued bytes that finds the peer's reset
+# marker stays inside them when they end mid-record (each case ends at an
+# inaccessible page).
+Check 'native libs: AF_UNIX SOCK_SEQPACKET queue walk stays inside queued bytes that end mid-record' {
+  & "$Dir/seqpacket_queue_host_test.exe"
+} @('seqpacket queue walk: ', ' checks, 0 failures')
+
+# Blocking record locks (N36, tests/native/record_lock_wait_contract.inc, which
+# the Linux reference also runs): F_SETLKW/F_OFD_SETLKW wake on unlock, close
+# and owner exit, keep OFD locks across dup, serve waiters in arrival order,
+# fail with EINTR for a signal without SA_RESTART; then two loader processes
+# for a process lock released by its holder's exit, and an EDEADLK cycle.
+Check 'native libs: blocking record locks (F_SETLKW, F_OFD_SETLKW) from a .so, in and across processes' {
+  & "$Dir/elf_load_test.exe" (NoDrive "$Dir/record_lock_wait_test.so")
+  $pairs = @(@('holder', 'waiter'), @('cycle-a', 'cycle-b'), @('unlock-holder', 'release-waiter'),
+    @('close-holder', 'close-waiter'), @('lockf-holder', 'lockf-waiter'), @('intr-holder', 'intr-waiter'))
+  # No stop-holder/stop-waiter pair here: a SIGSTOP (NtSuspendProcess) can land
+  # while the waiter holds the machine-wide record-lock registry mutex, which
+  # then blocks every process's lock calls until SIGCONT; the Linux reference
+  # runs that pair.
+  foreach ($pair in $pairs) {
+    # A directory beside the loader's working directory: both loaders and the
+    # guest code name it by the same relative path (as the other .so fixtures do).
+    $shared = 'recordwait-' + [guid]::NewGuid().ToString('N')
+    New-Item -ItemType Directory -Path $shared | Out-Null
+    try {
+      $jobs = foreach ($role in $pair) {
+        $env:GESHER_LOCK_ROLE = $role
+        $env:GESHER_LOCK_DIR = $shared
+        $log = Join-Path $shared "$role.log"
+        Start-Process -FilePath "$Dir/elf_load_test.exe" -ArgumentList (NoDrive "$Dir/record_lock_wait_test.so") `
+          -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $log -PassThru -NoNewWindow
+      }
+      Remove-Item Env:GESHER_LOCK_ROLE, Env:GESHER_LOCK_DIR -ErrorAction SilentlyContinue
+      foreach ($job in $jobs) {
+        if (-not $job.WaitForExit(60000)) { Stop-Process -Id $job.Id -Force -ErrorAction SilentlyContinue }
+      }
+      foreach ($role in $pair) { Get-Content (Join-Path $shared "$role.log") -Raw }
+    } finally {
+      Remove-Item Env:GESHER_LOCK_ROLE, Env:GESHER_LOCK_DIR -ErrorAction SilentlyContinue
+      Remove-Item -Recurse -Force $shared -ErrorAction SilentlyContinue
+    }
+  }
+} @('record_lock_wait: all passed', 'record_lock_wait: role holder passed', 'record_lock_wait: role waiter passed',
+    'record_lock_wait: role cycle-a passed', 'record_lock_wait: role cycle-b passed',
+    'record_lock_wait: role unlock-holder passed', 'record_lock_wait: role release-waiter passed',
+    'record_lock_wait: role close-holder passed', 'record_lock_wait: role close-waiter passed',
+    'record_lock_wait: role lockf-holder passed', 'record_lock_wait: role lockf-waiter passed',
+    'record_lock_wait: role intr-holder passed', 'record_lock_wait: role intr-waiter passed')
 
 # What getenv returned and what environ pointed at keep their bytes after the
 # variable is putenv()ed, setenv()ed or unsetenv()ed again, as bionic's
@@ -201,6 +313,15 @@ Check 'native libs: a UPX-packed .so unpacks itself with raw syscalls and runs i
 } @('unpacks its code at run time (UPX)', 'code unpacked at run time: yes',
     'raw_syscall: all passed', 'elf_load_test all passed')
 
+# Issue #510: a library whose .text is encrypted in place (IBM Trusteer's
+# libtaz_full.so): nothing is rewritten at load, its initializer's checksum
+# over the ciphertext verifies, and the decrypted code is rewritten as it runs.
+Check 'native libs: a .so whose code is encrypted in place decrypts itself and runs' {
+  & "$Dir/elf_load_test.exe" (NoDrive "$Dir/encrypted_text.so")
+} @('unpacks its code at run time (code encrypted in place)', 'code unpacked at run time: yes',
+    'encrypted_text: init_array[0] decrypted .text and its checksum verified PASS',
+    'encrypted_text: all passed', 'elf_load_test all passed')
+
 # A memfd whose size ends inside a page: what a shared mapping writes past EOF
 # in that last page is seen by the next mapping (as on Linux, where UPX 5
 # writes its return stub there), without growing the file; ftruncate to the
@@ -223,6 +344,40 @@ Check 'native libs: a stand-in libart.so a packer finds in /proc/self/maps and h
     'PASS  /proc/self/maps names the stand-in at its base',
     'PASS  LoadClass through DT_GNU_HASH', 'PASS  LoadClass through the file''s .symtab',
     'PASS  the hook reads ClassDef::class_data_off_ at 0x18', 'art_shim_test all passed')
+
+# ADR 0098: the x86-64 ART symbol layer. art_lsplant_test.so does what an
+# ART-hooking framework does (LSPlant's ElfImg resolution, Dobby's inline hooks,
+# its calls with its own libc++); the test plays ART, whose side is faked.
+Check 'native libs: the ART symbol layer an ART-hooking framework finds, calls and hooks' {
+  & "$Dir/art_symbol_layer_test.exe" (NoDrive "$Dir/art_lsplant_test.so") (NoDrive (Join-Path ([IO.Path]::GetTempPath()) 'gesher-art-layer-test'))
+} @('PASS  /proc/self/maps shows a read-only MAP_PRIVATE file mapping as r--p',
+    'PASS  /proc/self/maps shows a read-only MAP_SHARED file mapping as r--s',
+    'PASS  its base line is the stand-in''s code, r-xp, at the load base',
+    'PASS  every symbol resolves to the layer''s address',
+    'PASS  art_quick_to_interpreter_bridge is ART''s bridge (base + st_value)',
+    'PASS  GetMethodShorty: ART''s JNIEnv for the library''s, the jmethodID, the shorty back',
+    'PASS  GetDescriptor built in the storage (long): in the library''s std::string',
+    'PASS  Dobby-style hooks of five functions (near slot mapped with MAP_FIXED in a maps gap)',
+    'PASS  a function not hooked: the dispatcher leaves the call to ART''s body',
+    'PASS  SetStatus: the backup reaches ART''s original with them, then ART''s body runs',
+    'PASS  DoCollection on an ART-only thread: the hook runs there (its thread_local works)',
+    'art_symbol_layer_test all passed')
+
+# ADR 0098, ART's own side (patches/art/0805, compat/art/art_symbol_layer.cc):
+# gesher.ArtLayerDispatchTest loads art_lsplant_test.so, which hooks the
+# stand-in's SetStatus, RegisterNative and UnregisterNative Dobby's way; then
+# ART's class initialization and RegisterNatives/UnregisterNatives reach the
+# hooks, and their backups reach ART's own bodies.
+Check 'native libs: ART calls its hookable functions through a patched ART symbol layer' {
+  & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
+    -Xint '-Xusejit:false' -cp (NoDrive "$Dir/jni-test.dex") gesher.ArtLayerDispatchTest (NoDrive (Resolve-Path "$Dir/art_lsplant_test.so").Path)
+} @('ART''s Class::SetStatus reaches the hook while a class loads: ok',
+    'the backup reached ART''s body: the class is initialized (42): ok',
+    'ART''s ClassLinker::RegisterNative reaches the hook once (1): ok',
+    'the hook gets the ArtMethod being registered: ok',
+    'the backup reached ART''s body: the registered native runs (42): ok',
+    'the backup reached ART''s body: the native is unregistered: ok',
+    'ArtLayerDispatchTest all passed')
 
 Check 'bionic shim: ftruncate rights, cursor and same-size final-page invalidation' {
   & "$Dir/bionic_ftruncate_test.exe"
@@ -250,6 +405,18 @@ Check 'native libs: System.load of an NDK .so; JNI_OnLoad, RegisterNatives, Java
     'GetEnv guest boundary: all passed', 'GetEnv attach/detach: all passed',
     'JniTest all passed')
 
+# System.load of a library stored in an APK ("<apk>!/<entry>", issue #695:
+# LSPatch's base.apk!/assets/lspatch/so/x86_64/liblspatch.so) through ART, the
+# JNI bridge's ElfOpen and the zip lookup (compat/bionic/zip_library.cc); a
+# compressed or missing entry is bionic's "library ... not found".
+Check 'native libs: System.load of base.apk!/<entry>, a library stored in an APK, as on bionic' {
+  & "$Dir/dalvikvm.exe" "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$root/system")/framework/boot.art" `
+    -Xint '-Xusejit:false' -cp (NoDrive "$Dir/jni-test.dex") gesher.ApkZipTest `
+    (NoDrive (Resolve-Path "$Dir/apk_zip_lib.so").Path) (NoDrive (Resolve-Path "$Dir").Path)
+} @('System.load of base.apk!/assets/lspatch/so/x86_64/libapkzip.so loads the stored library: ok',
+    'System.load of a DEFLATED entry fails with bionic''s text: ok',
+    'ApkZipTest all passed')
+
 # Step 5, libc++: a C++ .so against the NDK's libc++_shared.so, which the
 # loader loads from the same directory; C++ exceptions are thrown and caught
 # inside the loaded code (libunwind finds .eh_frame through dl_iterate_phdr).
@@ -276,7 +443,8 @@ Check 'native libs: gesher-app runs nativeapp.apk; lib/x86_64 loaded from the AP
 
 # The same run's platform checks (tests/apps/nativeapp/jni/nativeapp.cpp):
 # libandroid (an asset read through AAssetManager_fromJava, AAssetDir,
-# AConfiguration, no sensors, ALooper_addFd with a pipe callback and an
+# AConfiguration, the host's sensor inventory (its count depends on the PC's
+# sensors and Gesher's stationary accelerometer), ALooper_addFd with a pipe callback and an
 # eventfd ident on the library's own thread's looper, ALooper_wake, and a pipe
 # on Java's main Looper whose callback the message loop runs) and the libc the
 # shim provides (a socket pair with poll and select, TCP over loopback,
@@ -285,9 +453,19 @@ Check 'native libs: gesher-app runs nativeapp.apk; lib/x86_64 loaded from the AP
 Check 'native libs: gesher-app runs nativeapp.apk; libandroid assets/looper and libc sockets/readdir/std::filesystem/signals from the .so' {
   $global:LASTEXITCODE = $nativeAppExit
   $nativeAppOut
-} @('NativeActivity platform: asset=Hello from an asset, assets=hello.txt, config=ok, sensors=0, looper=ok, mainlooper=armed, socketpair=ok, tcp=ok, getaddrinfo=ok, readdir=a.txt/b.txt/sub, fscanf=ok, filesystem=ok, signals=ok, strftime=ok, sysconf=ok, perfhint=ok',
+} @('NativeActivity platform: asset=Hello from an asset, assets=hello.txt, config=ok, sensors=',
+    ', looper=ok, mainlooper=armed, socketpair=ok, tcp=ok, getaddrinfo=ok, readdir=a.txt/b.txt/sub, fscanf=ok, filesystem=ok, signals=ok, strftime=ok, sysconf=ok, perfhint=ok',
     'NativeActivity main looper: fd callback ran',
     'gesher-app: done')
+Check 'native libs: nativeapp reports the NDK sensor inventory as a non-negative count' {
+  $platformLine = @($nativeAppOut | Where-Object { "$_" -like '*NativeActivity platform:*' }) | Select-Object -First 1
+  $global:LASTEXITCODE = $nativeAppExit
+  if ("$platformLine" -match 'config=ok, sensors=(\d+), looper=ok') {
+    "nativeapp NDK sensor count: $($Matches[1]) (non-negative)"
+  } else {
+    "no non-negative NDK sensor count in: $platformLine"
+  }
+} @('nativeapp NDK sensor count: ')
 
 # The graphics half of the NDK (docs/native-libs.md, "Graphics"; ADR 0023):
 # libglapp.so (tests/apps/glapp/jni/glapp.c) draws into Gesher windows made
@@ -545,6 +723,11 @@ foreach ($device in 'default', 'warp') {
   } (@('egl_context_destroy_test: ok: glUseProgram then draw: thread A''s draw after X''s destruction has its own program''s color',
       'egl_context_destroy_test: ok: draw with the same program: thread A''s draw after X''s destruction has its own program''s color',
       'egl_context_destroy_test: ok: destroying thread has another context current: thread B''s context C still draws',
+      'egl_context_destroy_test: ok: eglTerminate on shared default display: thread A still draws green after thread B called eglTerminate',
+      'egl_context_destroy_test: ok: eglTerminate on shared default display: thread B draws yellow after re-init',
+      'egl_context_destroy_test: ok: last eglTerminate: eglCreateContext is refused with EGL_NOT_INITIALIZED (0x3001)',
+      'egl_context_destroy_test: ok: last eglTerminate: context Y was destroyed by the last eglTerminate',
+      'egl_context_destroy_test: ok: last eglTerminate: the display draws after eglInitialize',
       'egl_context_destroy_test all passed') +
     # The WARP run must really be on WARP, not silently on the default adapter.
     @(if ($device -eq 'warp') { 'gesher EGL: default display: ANGLE, Direct3D 11 WARP device' }))

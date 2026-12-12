@@ -5,9 +5,12 @@ import java.util.*;
 
 public final class Camera2CaptureDispatchHost {
     private static final boolean SCAN_GATE = @SCAN_GATE@;
+    private static final boolean ADMITTED_TARGETS = @ADMITTED_TARGETS@;
     private static final List<String> EVENTS = new ArrayList<>();
     private static int checks;
-    private static boolean record = true, openFails, readFails, deliverFails;
+    private static boolean record = true, openFails, readFails, deliverFails, closeFails;
+    /** Set by the fixture's device open: the client disconnects while the open is under way. */
+    private static Camera2CaptureDispatchHost disconnectDuringOpen;
     private static int openWidth, openHeight, opens;
 
     @PRODUCTION@
@@ -17,9 +20,11 @@ public final class Camera2CaptureDispatchHost {
     private final ArrayDeque<Frame> frames = new ArrayDeque<>();
     private final String mCameraId = "test";
     private final Device mDevice = new Device();
+    private final CameraService mService = new CameraService();
     private final Callbacks mCallbacks = new Callbacks();
     private WindowsCamera.Capture mCapture;
     private Size mCaptureFor;
+    private boolean mDisconnected, mOpening;
     private final CameraImageSource.Choice mSourceChoice = new CameraImageSource.Choice();
 
     private Frame next(CaptureTiming timing) { return frames.poll(); }
@@ -41,6 +46,7 @@ public final class Camera2CaptureDispatchHost {
     private static final int AF_STATE_MASK = 0xff, AF_LENS_MOVING = 0x100;
     private int autoFocusFrame(CameraMetadataNative settings, byte[] nv12) { return 0; }
     private void startAutoFocus(WindowsCamera.Capture capture) {}
+    private void disabled() { throw new AssertionError("The dispatch fixture admits camera access"); }
     private void stopAutoFocus() {}
     private static void event(String value) { if (record) EVENTS.add(value); }
     private static void check(boolean condition, String message) {
@@ -75,11 +81,26 @@ public final class Camera2CaptureDispatchHost {
         @Override public int hashCode() { return width * 31 + height; }
     }
     private static final class Device { final String id = "device", name = "fake"; }
+    private record Target(int streamId, Surface surface, int format, Size size) {}
     private static final class Request {
         final int requestId = 7;
         final CameraMetadataNative settings = new CameraMetadataNative();
-        final int[] streamIds, surfaceIds;
-        Request(int[] streams, int[] surfaces) { streamIds = streams; surfaceIds = surfaces; }
+        final int[] streamIds = {0, 2, 99}, surfaceIds = {1, 99};
+        final List<Target> targets = new ArrayList<>();
+
+        Request(Map<Integer, Stream> streams) {
+            // Admission is outside this extraction. Supply the resolved outputs
+            // the current owner stores, or the legacy indexes above for replay.
+            if (ADMITTED_TARGETS) {
+                for (int streamId : streamIds) {
+                    Stream stream = streams.get(streamId);
+                    if (stream == null) continue;
+                    int index = streamId == 0 ? 1 : 0;
+                    targets.add(new Target(streamId, stream.surfaces.get(index),
+                            stream.format, stream.size));
+                }
+            }
+        }
     }
     private final class Frame {
         final Request request;
@@ -104,16 +125,26 @@ public final class Camera2CaptureDispatchHost {
         static CameraMetadataNative metadata(CameraMetadataNative value) { return value; }
     }
     private static final class RemoteException extends Exception {}
+    private static final class ServiceSpecificException extends RuntimeException {
+        ServiceSpecificException(int code, String message) { super(message); }
+    }
+    private static final class ICameraService { static final int ERROR_DISABLED = 6; }
     private static final class ICameraDeviceCallbacks {
         static final int ERROR_CAMERA_DEVICE = 1, ERROR_CAMERA_BUFFER = 5, ERROR_CAMERA_REQUEST = 3, ERROR_CAMERA_RESULT = 4;
     }
     private static final class SystemClock {
         static long elapsedRealtimeNanos() { return 1234567; }
         static long elapsedRealtime() { return 0; }
+        static long uptimeMillis() { return System.nanoTime() / 1_000_000; }
     }
     private static final class CameraService {
         static final int HAL_BLOB = 33;
-        static void log(String message) {}
+        static String lastLog;
+        static void log(String message) { lastLog = message; }
+        // This fixture measures capture dispatch after successful admission. CameraPermissionContractTest
+        // exercises the actual AppOps service boundary, including denial and capture cleanup.
+        boolean startCapture(String id, Camera2CaptureDispatchHost owner) { return true; }
+        void captureFailedToOpen(String id, Camera2CaptureDispatchHost owner) {}
     }
     private static final class WindowsCamera {
         static final class OpenException extends Exception {}
@@ -125,12 +156,18 @@ public final class Camera2CaptureDispatchHost {
                 output[0] = 42;
                 return 0;
             }
-            void close() { event("close:" + width + "x" + height); }
+            void close() {
+                event("close:" + width + "x" + height);
+                if (closeFails) throw new IllegalStateException("fixture close failure");
+            }
         }
         static Capture open(String device, int width, int height) throws OpenException {
             opens++; openWidth = width; openHeight = height;
             event("open:" + width + "x" + height);
             if (openFails) { openFails = false; throw new OpenException(); }
+            if (disconnectDuringOpen != null) {
+                synchronized (disconnectDuringOpen.mLock) { disconnectDuringOpen.mDisconnected = true; }
+            }
             Capture value = new Capture(); value.width = width; value.height = height; return value;
         }
     }
@@ -193,7 +230,8 @@ public final class Camera2CaptureDispatchHost {
 
     private static Camera2CaptureDispatchHost fixture() {
         EVENTS.clear(); openWidth = 0; openHeight = 0; opens = 0;
-        openFails = false; readFails = false; deliverFails = false; record = true;
+        openFails = false; readFails = false; deliverFails = false; closeFails = false; record = true;
+        disconnectDuringOpen = null;
         Camera2CaptureDispatchHost fixture = new Camera2CaptureDispatchHost();
         fixture.mStreams.put(0, new Stream(640, 480, 1, 0));
         fixture.mStreams.put(1, new Stream(1280, 720, 1, 1)); // not requested; sets native capture size
@@ -201,7 +239,7 @@ public final class Camera2CaptureDispatchHost {
         return fixture;
     }
     private void enqueue(long number) {
-        frames.add(new Frame(new Request(new int[] {0, 2, 99}, new int[] {1, 99}), number));
+        frames.add(new Frame(new Request(mStreams), number));
     }
 
     private static void behavior() {
@@ -214,7 +252,12 @@ public final class Camera2CaptureDispatchHost {
                 "jpeg:320x240:81", "deliver:2:3", "result:1");
 
         f = fixture(); f.enqueue(0); f.mCallbacks.removeJpeg = true; f.captureFrames();
-        events("open:1280x720", "read:1382400", "started:0", "deliver:10:raw", "result:0");
+        if (ADMITTED_TARGETS) {
+            events("open:1280x720", "read:1382400", "started:0", "deliver:10:raw",
+                    "jpeg:320x240:81", "deliver:2:3", "result:0");
+        } else {
+            events("open:1280x720", "read:1382400", "started:0", "deliver:10:raw", "result:0");
+        }
 
         f = fixture(); f.enqueue(0); f.enqueue(1); openFails = true; f.captureFrames();
         check(opens == 2, "failed open retries subsequent admitted frame");
@@ -263,13 +306,76 @@ public final class Camera2CaptureDispatchHost {
         f.mStreams.remove(2);
         for (int n = 0; n < 1000; n++) f.enqueue(n);
         record = false;
+        int beforeCapture = f.mStreams.queries;
         f.captureFrames();
-        System.out.println("1000 admitted frames / 3 requested stream ids: map queries=" + f.mStreams.queries);
-        if (SCAN_GATE) check(f.mStreams.queries == 3000, "one live lookup per requested stream id");
+        int captureQueries = f.mStreams.queries - beforeCapture;
+        System.out.println("1000 admitted frames: capture-time stream map queries=" + captureQueries);
+        if (SCAN_GATE) check(captureQueries == (ADMITTED_TARGETS ? 0 : 3000),
+                "capture uses resolved targets without extra stream map lookups");
     }
 
-    public static void main(String[] args) {
-        behavior(); measurement();
+    private static final boolean OPEN_WAIT = @OPEN_WAIT@;
+
+    /** A disconnect's bounded wait for an open under way on the capture thread. */
+    private static void openWait() throws Exception {
+        if (!OPEN_WAIT) return;
+        Camera2CaptureDispatchHost f = fixture();
+        Thread capture = new Thread(() -> {});
+        f.mOpening = true;
+        CameraService.lastLog = null;
+        long start = System.nanoTime();
+        boolean finished;
+        synchronized (f.mLock) {
+            finished = f.awaitOpenLocked(capture, 200);
+        }
+        long waited = (System.nanoTime() - start) / 1_000_000;
+        check(!finished && waited >= 190 && CameraService.lastLog != null
+                        && CameraService.lastLog.contains("did not finish in 200 ms"),
+                "a hung open ends the wait at its bound and is logged (waited " + waited + " ms)");
+
+        Camera2CaptureDispatchHost g = fixture();
+        g.mOpening = true;
+        CameraService.lastLog = null;
+        Thread opener = new Thread(() -> {
+            try { Thread.sleep(50); } catch (InterruptedException e) { return; }
+            synchronized (g.mLock) { g.mOpening = false; g.mLock.notifyAll(); }
+        });
+        opener.start();
+        synchronized (g.mLock) {
+            finished = g.awaitOpenLocked(capture, 5_000);
+        }
+        opener.join();
+        check(finished && CameraService.lastLog == null, "an open that returns ends the wait without a log");
+
+        Camera2CaptureDispatchHost h = fixture();
+        h.mOpening = true;
+        synchronized (h.mLock) {
+            finished = h.awaitOpenLocked(Thread.currentThread(), 5_000);
+        }
+        check(finished, "the capture thread does not wait for its own open");
+    }
+
+    /** A disconnect during the open whose device close fails still ends the open. */
+    private static void failedCloseEndsOpen() {
+        Camera2CaptureDispatchHost f = fixture();
+        disconnectDuringOpen = f;
+        closeFails = true;
+        RuntimeException thrown = null;
+        try {
+            f.open(new Size(640, 480));
+        } catch (RuntimeException e) {
+            thrown = e;
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+        check(thrown instanceof IllegalStateException && !f.mOpening && f.mCapture == null,
+                "a failed device close during a disconnected open leaves no open in flight");
+        disconnectDuringOpen = null;
+        closeFails = false;
+    }
+
+    public static void main(String[] args) throws Exception {
+        behavior(); measurement(); openWait(); failedCloseEndsOpen();
         System.out.println("Camera2 capture dispatch checks passed: " + checks);
     }
 }

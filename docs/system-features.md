@@ -173,7 +173,7 @@ Not reported:
 
 | Feature | When | What backs it |
 | --- | --- | --- |
-| `android.software.app_widgets` | always | AppWidgetManager service |
+| `android.software.app_widgets` | always | AppWidgetService and Gesher Widgets, the device's host (docs/app-widgets.md) |
 | `android.hardware.touchscreen`, `android.hardware.faketouch` | always | phone-sized window, mouse as touch (DeviceProfile); earlier decision |
 | `android.hardware.screen.portrait`, `.landscape` | always | windows rotate (docs/windows3.md) |
 | `android.hardware.touchscreen.multitouch`, `.multitouch.distinct` | Windows touch digitizer with ≥ 2 contacts (`SM_DIGITIZER` ready with integrated/external touch, `SM_MAXIMUMTOUCHES`) | WM_POINTER contacts become separate MotionEvent pointer ids (`compat/input/translate.cc`, up to 16) |
@@ -229,7 +229,7 @@ promises. Absent (c): nothing implements it.
 | `android.hardware.consumerir`, `.uwb`, `.thread_network`, `.bluetooth_le.channel_sounding` | c | no service |
 | `android.hardware.gamepad` | c | no game controller input (XInput / GameInput to `SOURCE_GAMEPAD`) |
 | `android.hardware.faketouch.multitouch.*` | c | precision touchpad contacts are not delivered as separate pointers |
-| `android.hardware.vulkan.*`, `android.software.vulkan.deqp.level` | c | Vulkan is not built |
+| `android.hardware.vulkan.*`, `android.software.vulkan.deqp.level` | c | `libvulkan.so` bridges headless Vulkan 1.0 to the Windows Vulkan loader (docs/native-libs.md), but without Android surfaces, swapchains, external memory or a dEQP run, so no Vulkan feature or level is claimed |
 | `android.software.opengles.deqp.level` | c | dEQP is not run against Gesher's ANGLE |
 | `android.hardware.opengles.aep` | c | see "OpenGL ES version" |
 | `android.hardware.type.pc` | open question | Gesher presents a phone (DeviceProfile, `touchscreen`, Pixel build properties). `type.pc` makes apps and Play treat it as a ChromeOS-style PC (keyboard and mouse first, large-screen app catalog). It is a product decision about the presented form factor, not a hardware fact. Not claimed. |
@@ -242,8 +242,8 @@ promises. Absent (c): nothing implements it.
 ## Validation
 
 - `tests/dex-services/gesher/services/PackageServiceQueriesTest.java`: the
-  production list matches this process's probes (WebView2 Runtime, hardware
-  summary, low-RAM), has exactly one OpenGL ES entry carrying
+  production list declares App Widgets and matches this process's probes (WebView2
+  Runtime, hardware summary, low-RAM), has exactly one OpenGL ES entry carrying
   `ro.opengles.version`, which is the default display's version
   (`WindowsHost.glEsVersion`; 2.0 under `GESHER_EGL_DEVICE=warp`), and builds a
   `SystemFeaturesCache`. It also runs the bounded probe with an answer, with a

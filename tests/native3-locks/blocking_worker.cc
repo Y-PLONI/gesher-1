@@ -15,6 +15,7 @@
 namespace locks = gesher::record_locks;
 #ifdef GESHER_RECORD_WAIT_TEST
 #include "cleanup_controls.h"
+#include "descriptor_controls.h"
 #endif
 #else
 #include <signal.h>
@@ -57,6 +58,12 @@ int main(int argc, char** argv) {
     Print("public-result", result); Print("public-einval", error == EINVAL);
     return close(fd) ? 88 : 0;
   }
+  if (std::strcmp(argv[1], "public-wait") == 0) {
+    Print("public-waiting", 1);
+    errno = 0; int result = fcntl(fd, command, &lock);
+    Print("public-wait-result", result);
+    return close(fd) ? 89 : 0;
+  }
   if (std::strcmp(argv[1], "probe") == 0) {
     errno = 0;
     int result = fcntl(fd, F_SETLK, &lock);
@@ -72,6 +79,11 @@ int main(int argc, char** argv) {
 #ifdef GESHER_RECORD_WAIT_TEST
   if (std::strcmp(argv[1], "cleanup-controls") == 0) {
     int error = cleanup_controls::Run(prepared, cancel, argv[4]);
+    cleanup_controls::Close(cancel);
+    return close(fd) ? 97 : error;
+  }
+  if (std::strcmp(argv[1], "descriptor-controls") == 0) {
+    int error = descriptor_controls::Run(fd, argv[2], prepared, argv[4]);
     cleanup_controls::Close(cancel);
     return close(fd) ? 97 : error;
   }
