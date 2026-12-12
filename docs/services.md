@@ -511,7 +511,10 @@ or MODE_IGNORED for usage access) through `AppOpsService`: persisted with the
 package's signing identity, app-op watchers notified, and read by the app's own check
 (`Settings.canDrawOverlays`, `Settings.System.canWrite`,
 `PackageManager.canRequestPackageInstalls` and usage stats). Every switch starts off (each op's default; the appop
-permissions themselves are never granted). The Control Center reads and writes them with
+permissions themselves are never granted). Battery optimization
+(`settings:ignore_battery_optimizations`, for an app requesting
+REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) is a Settings choice that is not an app-op (ADR 0098).
+The Control Center reads and writes them with
 `gesher-app special-access PACKAGE [OP allow|deny]`, a `gesher` service transaction that
 only the host shell may call (an attached app is refused). The device checks the package,
 the op and eligibility, and the dialog reads and changes switches in the background.
@@ -536,6 +539,30 @@ requires a decision, the intent opens Install unknown apps and the server checks
 source on close. The user confirms the specific APK on Windows, then the server checks
 authorization again before publishing package code. Trusted install sources keep their
 existing Windows confirmation. Exact alarms and full-screen intents have no switch.
+
+`ACTION_INSTALL_PACKAGE` and `ACTION_VIEW` of an APK `content://` URI (issue #695) resolve
+first to the package installer (`android/com.gesher.server.InstallStart`, as AOSP's
+priority-1 InstallStart; an installed app's own APK handler is listed after it) and follow
+the same path. The requesting app is its attached process, or a PendingIntent's verified
+creator. It must declare `REQUEST_INSTALL_PACKAGES` (unless it targets SDK 25 or lower),
+otherwise it gets `RESULT_CANCELED`. The server never reads as itself what the requester
+could not read: a server-hosted provider (Downloads, media, documents) is called with the
+requester's own Binder identity and exactly its attribution (uid, pid, package; these
+providers head their attribution chains with the platform's identity, as the call-log and
+contacts providers do), so its permissions, grants and per-app rows apply; an app's provider, which sees only the server's identity, is read only when it
+belongs to the requester's UID or the requester holds a URI grant for that URI. Otherwise
+`startActivity` throws `SecurityException`, or a server-hosted provider's refusal ends the
+request with `RESULT_FIRST_USER`. The server copies the content (at most 1 GiB, five
+minutes; a provider call that never returns keeps counting against the requester's session
+quota) into a session the requester owns, so the requester is the install's initiator and
+installer of record, then opens Install unknown apps if needed and the Windows
+confirmation. With `EXTRA_RETURN_RESULT` the activity result follows the install itself:
+`RESULT_OK` with `EXTRA_INSTALL_RESULT` 1, `RESULT_FIRST_USER` with a legacy failure code
+(an unreadable, unsigned or invalid APK: `INSTALL_FAILED_INVALID_APK`), or
+`RESULT_CANCELED` when the user declines; without it the result is `RESULT_CANCELED`.
+`file://` and other schemes do not resolve, and uninstall intents are not handled. Tested
+by `PackageInstallIntentTest`.
+
 StorageStatsService honours the Usage access op as usage stats do, including when an
 ordinary standalone application hosts the service in its own process. Usage access and
 SettingsProvider writes are decided for the caller's current installation: a process
@@ -560,6 +587,21 @@ its attached children. Changing the alert-window mode updates the existing surfa
 and their input routes. Offscreen Windows tests run this path with real HWNDs. Windows
 desktop stacking still uses Gesher's existing popup ownership. Windows documents use
 the system document picker when the application requests document selection.
+
+**Battery optimization (ADR 0098).** `ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` opens the
+app's details, whose switch puts the installation on the user power allowlist
+(`PowerAllowlist`). `DeviceIdleController` reports it: `isPowerSaveWhitelistApp` (what
+`PowerManager.isIgnoringBatteryOptimizations` asks), the user and full lists (filtered by
+package visibility, as AOSP) and the app id arrays; registered receivers hear
+`ACTION_POWER_SAVE_WHITELIST_CHANGED`. `ExactAlarmAccess.exempt` exempts the member's app id
+from the exact-alarm permission, as AOSP's `isAppOnWhitelist`. A PC has no Doze or App
+Standby, so nothing else changes for the app. Apps still cannot write the allowlist
+(DEVICE_POWER). Android 16's request dialog sets no result: the request answers
+RESULT_CANCELED and the app reads its state back. The choice is bound to the installation
+(`PackageChoiceStore`, `data/system/power-allowlist`): an update keeps it, an uninstall drops
+it, an unreadable file grants nothing. Tests: tests/dex-services
+`BatteryOptimizationAccessTest` (track 94), `tools/test_package_choice_store.py`,
+tests/windows/shell `ControlPanelSpecialAccessChecks.ps1`.
 
 `storagestats` (StorageStatsService) measures apps' code, data and cache directories and
 the shared view's media on the host files. Component enabled states, memory info, the SIM
@@ -650,7 +692,8 @@ telemetry.
   (`SharedLibrarySnapshotTest`, track 94).
 - **Real apps** ([e2e.md](e2e.md), ADR 0034; ci run 40077182991): stand-ins
   for `power`, `thermalservice`, `alarm`, `clipboard`, `appops`, `appwidget`
-  and `search` (`DeviceServices.java`), a primary shared storage volume in
+  and `search` (`DeviceServices.java`; `appwidget` is now the real
+  `AppWidgetService`, [app-widgets.md](app-widgets.md)), a primary shared storage volume in
   `mount`, system features, `startActivities`, PendingIntents
   (`PendingIntents.java`) and bindApplication's `disabledCompatChanges` by
   target SDK (`CompatChanges.java`, generated from the framework's
@@ -680,8 +723,8 @@ telemetry.
   - `PASS  installer: gesher-app installs lifecycle.apk and runs it on the Gesher device (a persistent system server); list shows it`
   - `PASS  installer: gesher-app shutdown stops the Gesher device's processes`
   - `PASS  installer: gesher-app --system-server runs the app with the services in a system server process`
-  - `PASS  installer: .apk opens with gesher-app through the registered command`
-  - `PASS  installer: the Gesher device started by a double-click keeps running after its console is gone`
+  - `PASS  installer: opening an APK whose version is installed launches the installed package through the registered command, with no dialog`
+  - `PASS  installer: the Gesher device started by opening an APK from Explorer keeps running after its console is gone`
   - `PASS  installer: uninstall stops the Gesher device and removes its data`
   - `PASS  installer: uninstall removes the .apk association`
   - `PASS  installer: installs, runs Hello and gesher-app, uninstalls`
@@ -763,6 +806,13 @@ telemetry.
   the same process the client gets the object itself), destroy when nothing
   keeps the service; `setServiceForeground` posts the notification to the
   stand-in `notification` service (new: `INotificationManager` stub).
+  `startForegroundService` gives an app targeting O or later 30 seconds to call
+  `startForeground`; each later foreground start arms its own deadline. A
+  missed deadline ends the started lifetime and reports
+  `ForegroundServiceDidNotStartInTimeException` to the app, at teardown when an
+  auto-create binding keeps the instance. Known gaps: no ANR stage precedes the
+  crash, and a process under a debugger is not exempt (Gesher does not track
+  debugger attachment).
 - Broadcasts: registered receivers for implicit broadcasts
   (`scheduleRegisteredReceiver`), manifest receivers for explicit ones and
   implicit ones to their package (`scheduleReceiver`); not ordered, not

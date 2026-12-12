@@ -94,6 +94,7 @@
       "58-devices.ps1",
       "61-bluetooth.ps1",
       "83-libcore-io.ps1",
+      "91-print.ps1",
       "geocoder-operation-fixture.ps1",
       "geocoder-operation.ps1"
     ],
@@ -109,6 +110,7 @@
       "77-exec4-spawn.ps1",
       "78-ptrace.ps1",
       "93-microg-gms.ps1",
+      "91-dynamic-code.ps1",
       "94-framework-fixes.ps1",
       "95-browser.ps1",
       "95-compatibility-followup.ps1",
@@ -120,7 +122,9 @@
     "helpers": {
       "50-services.ps1": [
         "CheckTimed",
-        "RunTimed"
+        "RunTimed",
+        "StartTimed",
+        "WaitTimed"
       ],
       "61-aot2.ps1": [
         "Aot2Run"
@@ -134,7 +138,8 @@
       "71-media4-format.ps1",
       "76-media4-opensl.ps1",
       "79-media4-muxer.ps1",
-      "87-ndk-extractor.ps1"
+      "87-ndk-extractor.ps1",
+      "88-ndk-codec.ps1"
     ],
     "helpers": {
       "50-services.ps1": [

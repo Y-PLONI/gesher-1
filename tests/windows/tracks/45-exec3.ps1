@@ -7,7 +7,7 @@ Check 'exec3: binder startup waits for a protocol connection with bounded failur
 
 Check 'exec3: host property callbacks, cached refresh and structured log file lifetimes' {
   & "$Dir/exec3_property_host_probe.exe"
-} @('exec3 property host: 12 checks, 0 failed')
+} @('exec3 property host: 13 checks, 0 failed')
 
 Check 'exec3: local-exec FS rewrite preserves registers, flags, SIMD and thread isolation' {
   & "$Dir/exec3_tls_probe.exe"
@@ -127,7 +127,12 @@ if (-not (Test-Path "$Dir/exec3.apk")) {
     # Its stdout/stderr (Main's redacting System.out/err and the log echo) hold no credential.
     if ($result.Text.Contains('SYNTHETIC')) { 'exec3: a credential reached the app output' }
     else { 'exec3: no credential in the app output' }
-  } @('exec2: SUMMARY pass=10 fail=0',
+  } @('exec2: SUMMARY pass=18 fail=0',
+      'exec2: PASS non-restarting signal interrupts a live child wait',
+      'exec2: PASS restarting signals leave both child waits active',
+      'exec2: PASS competing waiters collect one child once and both retire',
+      'exec2: PASS any-child wait retains fast-exit identities and statuses',
+      'exec2: PASS ignored SIGCHLD wakes a blocking waiter without a zombie',
       'Exec4DeviceTest PASS host environment changes reach native environ and spawned children',
       'Exec3DeviceTest PASS native exec, spawn, popen, system, signals and waitpid in an app',
       'Exec3DeviceTest PASS shell, Java process signals, tools and shared properties on the device',
@@ -153,7 +158,12 @@ if (-not (Test-Path "$Dir/exec3.apk")) {
     if ($exec3Target.Code -ne 0) { throw "exec3 target install failed: $($exec3Target.Text)" }
     $exec3App = InvokeExec3Timed -Arguments ($exec3DeviceVm + 'com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/exec3.apk"), '--headless', '--ez', 'exec3.commands', 'true') -Trace
     $exec3Wanted = @(
-      'exec2: SUMMARY pass=10 fail=0',
+      'exec2: SUMMARY pass=18 fail=0',
+      'exec2: PASS non-restarting signal interrupts a live child wait',
+      'exec2: PASS restarting signals leave both child waits active',
+      'exec2: PASS competing waiters collect one child once and both retire',
+      'exec2: PASS any-child wait retains fast-exit identities and statuses',
+      'exec2: PASS ignored SIGCHLD wakes a blocking waiter without a zombie',
       'Exec4DeviceTest PASS host environment changes reach native environ and spawned children',
       'gesher-app: app process for com.gesher.exec3',
       'Exec3DeviceTest PASS native exec, spawn, popen, system, signals and waitpid in an app',

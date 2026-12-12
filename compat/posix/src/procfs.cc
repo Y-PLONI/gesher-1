@@ -43,9 +43,11 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <gesher/tid.h>
 #include <dirent.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -129,34 +131,96 @@ std::vector<int> OpenFds() {
   return fds;
 }
 
-std::vector<DWORD> ThreadIds() {
-  std::vector<DWORD> tids;
+// Enumerates live threads of this process. When `tids` is non-null, appends
+// each Windows thread ID; otherwise counts them without allocating.
+// Uses NtGetNextThread so reading /proc/self/status or /proc/self/stat does
+// not snapshot every thread on the system via TH32CS_SNAPTHREAD.
+size_t EnumerateOwnThreads(std::vector<DWORD>* tids) {
+  if (tids != nullptr) tids->clear();
+  using NtGetNextThreadFn = LONG(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+  static const auto nt_next_thread = reinterpret_cast<NtGetNextThreadFn>(
+      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread")));
+  if (nt_next_thread != nullptr) {
+    constexpr LONG kStatusNoMoreEntries = static_cast<LONG>(0x8000001A);
+    size_t count = 0;
+    HANDLE cur = nullptr;
+    HANDLE next = nullptr;
+    LONG status = 0;
+    // NtGetNextThread skips a thread it cannot open with the requested access,
+    // so ask for what the thread's DACL allows: a live thread whose DACL denies
+    // the queries below is still listed by Toolhelp, and then Toolhelp counts.
+    bool complete = true;
+    while (complete && (status = nt_next_thread(GetCurrentProcess(), cur, MAXIMUM_ALLOWED, 0, 0,
+                                                &next)) == 0) {
+      if (cur != nullptr) CloseHandle(cur);
+      cur = next;
+      // An exited thread with an open handle still appears in NtGetNextThread;
+      // filter it out to match TH32CS_SNAPTHREAD and IsOwnThread().
+      const DWORD wait = WaitForSingleObject(cur, 0);
+      if (wait == WAIT_TIMEOUT) {
+        const DWORD id = GetThreadId(cur);
+        if (id == 0) {
+          complete = false;
+        } else {
+          if (tids != nullptr) tids->push_back(id);
+          ++count;
+        }
+      } else if (wait != WAIT_OBJECT_0) {
+        complete = false;
+      }
+    }
+    if (cur != nullptr) CloseHandle(cur);
+    if (complete && status == kStatusNoMoreEntries) {
+      if (tids != nullptr) std::sort(tids->begin(), tids->end());
+      return count;
+    }
+    if (tids != nullptr) tids->clear();
+  }
+
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-  if (snapshot == INVALID_HANDLE_VALUE) return tids;
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
   THREADENTRY32 entry;
   memset(&entry, 0, sizeof(entry));
   entry.dwSize = sizeof(entry);
   DWORD pid = GetCurrentProcessId();
-  for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
-    if (entry.th32OwnerProcessID == pid) tids.push_back(entry.th32ThreadID);
+  size_t count = 0;
+  for (BOOL has = Thread32First(snapshot, &entry); has; has = Thread32Next(snapshot, &entry)) {
+    if (entry.th32OwnerProcessID == pid) {
+      if (tids != nullptr) tids->push_back(entry.th32ThreadID);
+      ++count;
+    }
   }
   CloseHandle(snapshot);
+  if (tids != nullptr) std::sort(tids->begin(), tids->end());
+  return count;
+}
+
+size_t ThreadCount() { return EnumerateOwnThreads(nullptr); }
+
+// Linux TIDs of this process's live threads, ascending (the main thread's is
+// the process ID, gesher/tid.h).
+std::vector<DWORD> ThreadIds() {
+  std::vector<DWORD> tids;
+  EnumerateOwnThreads(&tids);
+  for (DWORD& tid : tids) tid = static_cast<DWORD>(LinuxTidFromWinTid(tid));
   std::sort(tids.begin(), tids.end());
   return tids;
 }
 
 bool IsOwnThread(unsigned long tid) {
-  if (tid == GetCurrentThreadId()) return true;
+  const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(tid));
+  if (win_tid == 0) return false;
+  if (win_tid == GetCurrentThreadId()) return true;
   // A targeted task lookup must not enumerate every thread on the machine.
   // An exited thread can still have a handle and an owner, so also check its
   // signalled state. Holding this handle prevents reuse during both queries.
-  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, tid);
+  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, win_tid);
   if (thread == nullptr) {
     // A custom thread DACL may deny even limited queries. Keep the previous
     // directory-visibility contract for that uncommon case.
     if (GetLastError() != ERROR_ACCESS_DENIED) return false;
     const auto tids = ThreadIds();
-    return std::binary_search(tids.begin(), tids.end(), tid);
+    return std::binary_search(tids.begin(), tids.end(), static_cast<DWORD>(tid));
   }
   bool own = GetProcessIdOfThread(thread) == GetCurrentProcessId() &&
              WaitForSingleObject(thread, 0) == WAIT_TIMEOUT;
@@ -193,12 +257,13 @@ std::string ProcessComm() {
 }
 
 // A thread's name (prctl(PR_SET_NAME) sets it, misc.cc), or the process's.
-std::string ThreadComm(DWORD tid) {
+std::string ThreadComm(DWORD linux_tid) {
+  const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(linux_tid));
   using GetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
   static auto get = reinterpret_cast<GetThreadDescriptionFn>(
       reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
   std::string comm;
-  HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+  HANDLE h = win_tid != 0 ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, win_tid) : nullptr;
   if (h != nullptr && GetProcessIdOfThread(h) == GetCurrentProcessId() && get != nullptr) {
     PWSTR description = nullptr;
     if (SUCCEEDED(get(h, &description)) && description != nullptr) {
@@ -237,6 +302,40 @@ struct Memory {
 
 Memory ProcessMemory() {
   Memory m;
+#if defined(_WIN64)
+  // ProcessVmCounters (3) returns VirtualSize alongside RSS and PrivateUsage
+  // in one syscall, avoiding a full VirtualQuery walk of the address space.
+  struct VmCountersEx {
+    SIZE_T PeakVirtualSize;
+    SIZE_T VirtualSize;
+    ULONG PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+    SIZE_T PrivateUsage;
+  };
+  static_assert(sizeof(VmCountersEx) == 96);
+  using NtQueryInfoProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+  static const auto nt_query_process = reinterpret_cast<NtQueryInfoProcessFn>(
+      reinterpret_cast<void*>(
+          GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
+  if (nt_query_process != nullptr) {
+    VmCountersEx vm{};
+    if (nt_query_process(GetCurrentProcess(), 3 /* ProcessVmCounters */, &vm, sizeof(vm),
+                         nullptr) == 0) {
+      m.vsize = vm.VirtualSize;
+      m.rss = vm.WorkingSetSize;
+      m.peak_rss = vm.PeakWorkingSetSize;
+      m.private_bytes = vm.PrivateUsage;
+      return m;
+    }
+  }
+#endif
   PROCESS_MEMORY_COUNTERS_EX counters = {};
   counters.cb = sizeof(counters);
   if (GetProcessMemoryInfo(GetCurrentProcess(),
@@ -285,13 +384,15 @@ std::string Environ() {
 }
 
 // Linux's single-letter states: R for the calling thread, S for others.
-char ThreadState(DWORD tid) { return tid == GetCurrentThreadId() ? 'R' : 'S'; }
+char ThreadState(DWORD linux_tid) {
+  return WinTidFromLinuxTid(static_cast<pid_t>(linux_tid)) == GetCurrentThreadId() ? 'R' : 'S';
+}
 
 std::string Status(DWORD tid) {
   bool process = tid == 0;
   DWORD pid = GetCurrentProcessId();
   Memory m = ProcessMemory();
-  std::vector<DWORD> tids = ThreadIds();
+  const size_t thread_count = ThreadCount();
   uid_t uid = getuid();
   gid_t gid = getgid();
   DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -317,7 +418,7 @@ std::string Status(DWORD tid) {
   s += Format("VmData:\t%8llu kB\nVmStk:\t%8llu kB\nVmExe:\t%8d kB\nVmLib:\t%8d kB\n",
               m.private_bytes / 1024, static_cast<unsigned long long>(high - low) / 1024, 0, 0);
   s += Format("VmPTE:\t%8d kB\nVmSwap:\t%8d kB\n", 0, 0);
-  s += Format("Threads:\t%llu\n", static_cast<unsigned long long>(tids.size()));
+  s += Format("Threads:\t%llu\n", static_cast<unsigned long long>(thread_count));
   s += "SigQ:\t0/63438\n";
   s += "SigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
   s += "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n";
@@ -338,7 +439,8 @@ std::string Stat(DWORD tid) {
   if (process) {
     GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
   } else {
-    HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    const DWORD win_tid = WinTidFromLinuxTid(static_cast<pid_t>(tid));
+    HANDLE h = win_tid != 0 ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, win_tid) : nullptr;
     if (h != nullptr) {
       GetThreadTimes(h, &created, &exited, &kernel, &user);
       CloseHandle(h);
@@ -348,7 +450,9 @@ std::string Stat(DWORD tid) {
   PROCESS_MEMORY_COUNTERS counters = {};
   counters.cb = sizeof(counters);
   GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters));
-  int processor = tid == GetCurrentThreadId() ? static_cast<int>(GetCurrentProcessorNumber()) : 0;
+  int processor = !process && WinTidFromLinuxTid(static_cast<pid_t>(tid)) == GetCurrentThreadId()
+                      ? static_cast<int>(GetCurrentProcessorNumber())
+                      : 0;
   std::string comm = process ? ProcessComm() : ThreadComm(tid);
   return Format("%lu (%s) %c %d %lu %lu 0 -1 4194304 %lu 0 0 0 %llu %llu 0 0 20 0 %llu 0 %llu %llu "
                 "%llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 %d 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
@@ -356,7 +460,7 @@ std::string Stat(DWORD tid) {
                 process ? 'R' : ThreadState(tid), static_cast<int>(getppid()),
                 static_cast<unsigned long>(pid), static_cast<unsigned long>(pid),
                 static_cast<unsigned long>(counters.PageFaultCount), Ticks(user), Ticks(kernel),
-                static_cast<unsigned long long>(ThreadIds().size()), StartTicks(created), m.vsize, m.rss / 4096, processor);
+                static_cast<unsigned long long>(ThreadCount()), StartTicks(created), m.vsize, m.rss / 4096, processor);
 }
 
 }  // namespace
@@ -372,6 +476,33 @@ extern "C" const unsigned char* gesher_auxv_random(void) {
   }();
   (void)filled;
   return bytes;
+}
+
+// The arm64 guest's view (compat/arm64/arm64_runtime.cc): once the translator
+// runs arm64 code in this process, /proc/self/auxv describes the CPU it
+// translates and the vDSO it maps, as an arm64 device's does. Before, the
+// file gave arm64 code the host's x86 CPUID bits as AT_HWCAP (CX8 reads as
+// HWCAP_ATOMICS) while getauxval gave it the translator's. getauxval keeps
+// two views: arm64 code calls the translator's (compat/arm64/dll/guest_libc.cc
+// GuestGetauxval), x86_64 code the shim's, which the functions below answer
+// with the host CPU whether or not arm64 code runs in the process.
+namespace {
+std::atomic<bool> g_arm64_guest{false};
+std::atomic<uint64_t> g_arm64_hwcap{0}, g_arm64_hwcap2{0};
+std::atomic<const void*> g_arm64_vdso{nullptr};
+}  // namespace
+
+extern "C" void gesher_auxv_set_arm64_guest(uint64_t hwcap, uint64_t hwcap2, const void* vdso) {
+  g_arm64_hwcap.store(hwcap, std::memory_order_relaxed);
+  g_arm64_hwcap2.store(hwcap2, std::memory_order_relaxed);
+  g_arm64_vdso.store(vdso, std::memory_order_relaxed);
+  g_arm64_guest.store(true, std::memory_order_release);
+}
+
+// AT_SYSINFO_EHDR: the vDSO's ELF header, or null without one.
+extern "C" const void* gesher_auxv_sysinfo_ehdr(void) {
+  return g_arm64_guest.load(std::memory_order_acquire) ? g_arm64_vdso.load(std::memory_order_relaxed)
+                                                       : nullptr;
 }
 
 extern "C" const char* gesher_auxv_platform(void) {
@@ -426,27 +557,40 @@ namespace {
 // (type, value) pairs ending with AT_NULL; the values getauxval reports
 // (compat/bionic/posix_bionic.cc). Code that reads the file instead of
 // calling getauxval exists: UPX's unpacker takes AT_PAGESZ from it, and stops
-// on an int3 if it cannot be opened.
+// on an int3 if it cannot be opened. Once arm64 code runs, the CPU entries
+// are the translated CPU's, as arm64 code's getauxval reports them.
 std::string Auxv() {
+  static const char kArm64Platform[] = "aarch64";
+  const bool arm64 = g_arm64_guest.load(std::memory_order_acquire);
   const unsigned char* random_bytes = gesher_auxv_random();
-  const char* platform = gesher_auxv_platform();
+  const char* platform = arm64 ? kArm64Platform : gesher_auxv_platform();
   const char* execfn = gesher_auxv_execfn();
+  const uint64_t hwcap = arm64 ? g_arm64_hwcap.load(std::memory_order_relaxed) : gesher_auxv_hwcap();
+  const uint64_t hwcap2 =
+      arm64 ? g_arm64_hwcap2.load(std::memory_order_relaxed) : gesher_auxv_hwcap2();
   const uint64_t pairs[][2] = {
       {6, 4096},                                              // AT_PAGESZ
       {17, 100},                                              // AT_CLKTCK
-      {16, gesher_auxv_hwcap()},                              // AT_HWCAP
+      {16, hwcap},                                            // AT_HWCAP
       {11, static_cast<uint64_t>(getuid())},                  // AT_UID
       {12, static_cast<uint64_t>(getuid())},                  // AT_EUID
       {13, static_cast<uint64_t>(getgid())},                  // AT_GID
       {14, static_cast<uint64_t>(getgid())},                  // AT_EGID
       {23, 0},                                                // AT_SECURE
       {25, reinterpret_cast<uint64_t>(random_bytes)},         // AT_RANDOM
-      {26, gesher_auxv_hwcap2()},                             // AT_HWCAP2
+      {26, hwcap2},                                           // AT_HWCAP2
       {15, reinterpret_cast<uint64_t>(platform)},             // AT_PLATFORM
       {31, reinterpret_cast<uint64_t>(execfn)},               // AT_EXECFN
       {0, 0},                                                 // AT_NULL
   };
-  return std::string(reinterpret_cast<const char*>(pairs), sizeof(pairs));
+  std::string content;
+  // AT_SYSINFO_EHDR comes first, as Linux puts it, when there is a vDSO.
+  if (const void* vdso = gesher_auxv_sysinfo_ehdr()) {
+    const uint64_t entry[2] = {33, reinterpret_cast<uint64_t>(vdso)};
+    content.append(reinterpret_cast<const char*>(entry), sizeof(entry));
+  }
+  content.append(reinterpret_cast<const char*>(pairs), sizeof(pairs));
+  return content;
 }
 
 std::string Statm() {
@@ -480,9 +624,32 @@ std::string MappedFile(void* address) {
   for (const auto& dm : drives) {
     size_t t = dm.target.size();
     if (path.size() > t && _wcsnicmp(path.c_str(), dm.target.c_str(), t) == 0 && path[t] == L'\\') {
-      const std::wstring windows = dm.drive + path.substr(t);
+      std::wstring windows = dm.drive + path.substr(t);
       // Gesher's ELF loader, by its Android name (system_linker.h).
       if (system_linker::IsFile(windows)) return system_linker::kPath;
+      // GetMappedFileNameW returns the long name even if mmap opened an 8.3
+      // alias. Native ART symbol resolvers commonly scan maps with sscanf's
+      // %s (ADR 0086), so a space in the Windows profile hides libart.so from
+      // them. Prefer the file's real, whitespace-free alias when one exists.
+      // Keep the long name if short names are unavailable: never invent a
+      // pathname that callers could not open. map_files uses this name too.
+      if (windows.find_first_of(L" \t\r\n\v\f") != std::wstring::npos) {
+        // Keep the basename: resolvers also match names longer than 8.3,
+        // such as libdexfile.so, which must not become LIBDEX~1.SO.
+        const size_t slash = windows.find_last_of(L'\\');
+        const std::wstring directory = windows.substr(0, slash);
+        const DWORD size = GetShortPathNameW(directory.c_str(), nullptr, 0);
+        if (size != 0) {
+          std::wstring short_name(size, L'\0');
+          const DWORD length = GetShortPathNameW(directory.c_str(), short_name.data(), size);
+          if (length != 0 && length < size) {
+            short_name.resize(length);
+            if (short_name.find_first_of(L" \t\r\n\v\f") == std::wstring::npos) {
+              windows = short_name + windows.substr(slash);
+            }
+          }
+        }
+      }
       return LinuxPath(windows.c_str());
     }
   }
@@ -520,7 +687,19 @@ void Perms(const MEMORY_BASIC_INFORMATION& info, char perms[5]) {
     perms[1] = w ? 'w' : '-';
     perms[2] = x ? 'x' : '-';
   }
-  if (info.Type == MEM_MAPPED && (info.Protect & 0xff) != PAGE_WRITECOPY) perms[3] = 's';
+  // A file view is shared ("s") unless it is private: copy-on-write from the
+  // start (its section or its first protection), or a MAP_PRIVATE view of
+  // mmap's mapped read-only (as a library's code is), which mmap's registry
+  // knows. Linux shows every MAP_PRIVATE file mapping as "p" (an ART symbol
+  // resolver requires "r-xp" for libart.so's code, ADR 0098).
+  if (info.Type == MEM_MAPPED) {
+    const DWORD now = info.Protect & 0xff;
+    const DWORD first = info.AllocationProtect & 0xff;
+    const bool private_view = now == PAGE_WRITECOPY || now == PAGE_EXECUTE_WRITECOPY ||
+                              first == PAGE_WRITECOPY || first == PAGE_EXECUTE_WRITECOPY ||
+                              MappedViewPrivate(info.BaseAddress) == 1;
+    if (!private_view) perms[3] = 's';
+  }
 }
 
 // Every run of the address space. `inodes`: each file's device and inode
@@ -534,6 +713,7 @@ std::vector<Vma> Vmas(bool inodes) {
   MEMORY_BASIC_INFORMATION info;
   ULONG_PTR stack_low = 0, stack_high = 0;
   GetCurrentThreadStackLimits(&stack_low, &stack_high);
+  const char* vdso = static_cast<const char*>(gesher_auxv_sysinfo_ehdr());
   HANDLE default_heap = GetProcessHeap();
   MEMORY_BASIC_INFORMATION heap_info = {};
   if (default_heap != nullptr) {
@@ -561,6 +741,8 @@ std::vector<Vma> Vmas(bool inodes) {
           inode = static_cast<unsigned long long>(st.st_ino);
         }
       }
+    } else if (base == vdso) {
+      name = "[vdso]";
     } else if (reinterpret_cast<ULONG_PTR>(base) >= stack_low &&
                reinterpret_cast<ULONG_PTR>(base) < stack_high) {
       name = "[stack]";

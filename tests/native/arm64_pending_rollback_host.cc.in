@@ -35,14 +35,18 @@ void Require(bool ok, const char* expression, int line) {
 using DWORD = uint32_t;
 using BOOL = int;
 using HANDLE = void*;
-constexpr DWORD MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, MEM_RELEASE = 0x8000;
+constexpr DWORD MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000,
+                MEM_DECOMMIT = 0x4000, MEM_RELEASE = 0x8000;
 constexpr DWORD PAGE_READWRITE = 4, PAGE_EXECUTE_READWRITE = 0x40;
 constexpr DWORD DUPLICATE_SAME_ACCESS = 2;
 constexpr BOOL FALSE = 0;
 constexpr size_t kPage = 4096;
+struct SYSTEM_INFO { DWORD dwPageSize; };
+void GetSystemInfo(SYSTEM_INFO* info) { info->dwPageSize = kPage; }
 std::mutex allocation_mutex;
 std::unordered_map<void*, size_t> allocations;
 size_t allocation_calls = 0;
+bool deny_tls_decommit = false;
 std::atomic<DWORD> next_thread_id{1};
 thread_local DWORD thread_id = next_thread_id.fetch_add(1);
 DWORD GetCurrentThreadId() { return thread_id; }
@@ -55,9 +59,20 @@ BOOL DuplicateHandle(HANDLE, HANDLE, HANDLE, HANDLE*, DWORD, BOOL, DWORD) {
   return 0;
 }
 void* VirtualAlloc(void* address, size_t size, DWORD flags, DWORD protect) {
-  REQUIRE(flags == (MEM_COMMIT | MEM_RESERVE));
   REQUIRE(protect == PAGE_READWRITE || protect == PAGE_EXECUTE_READWRITE);
   REQUIRE(size != 0 && size % kPage == 0);
+  if (flags == MEM_COMMIT) {
+    std::lock_guard<std::mutex> lock(allocation_mutex);
+    const uintptr_t at = reinterpret_cast<uintptr_t>(address);
+    REQUIRE(at % kPage == 0);
+    for (const auto& [base, bytes] : allocations) {
+      const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
+      if (at >= begin && at - begin < bytes && size <= bytes - (at - begin))
+        return mprotect(address, size, PROT_READ | PROT_WRITE) == 0 ? address : nullptr;
+    }
+    return nullptr;
+  }
+  REQUIRE(flags == (MEM_COMMIT | MEM_RESERVE));
   const int fixed = address == nullptr ? 0 : MAP_FIXED_NOREPLACE;
   void* result = mmap(address, size, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0);
@@ -69,8 +84,22 @@ void* VirtualAlloc(void* address, size_t size, DWORD flags, DWORD protect) {
   return result;
 }
 BOOL VirtualFree(void* address, size_t size, DWORD flags) {
-  REQUIRE(flags == MEM_RELEASE && size == 0);
   std::lock_guard<std::mutex> lock(allocation_mutex);
+  if (flags == MEM_DECOMMIT) {
+    if (deny_tls_decommit) return 0;
+    const uintptr_t at = reinterpret_cast<uintptr_t>(address);
+    REQUIRE(at % kPage == 0 && size != 0 && size % kPage == 0);
+    for (const auto& [base, bytes] : allocations) {
+      const uintptr_t begin = reinterpret_cast<uintptr_t>(base);
+      if (at >= begin && at - begin < bytes && size <= bytes - (at - begin)) {
+        REQUIRE(mprotect(address, size, PROT_NONE) == 0);
+        REQUIRE(madvise(address, size, MADV_DONTNEED) == 0);
+        return 1;
+      }
+    }
+    REQUIRE(false);
+  }
+  REQUIRE(flags == MEM_RELEASE && size == 0);
   auto entry = allocations.find(address);
   REQUIRE(entry != allocations.end());
   REQUIRE(munmap(address, entry->second) == 0);
@@ -213,19 +242,39 @@ const gesher_arm64_host* g_host = nullptr;
 thread_local int t_guest_running = 0;
 std::shared_mutex g_host_pages_mutex;
 std::unordered_map<uintptr_t, bool> g_host_pages;
+std::atomic<uint64_t> g_host_pages_epoch{1};
 // translator.h declares these in gesher_arm64; the protection section defines them here.
 void ForgetGuestProtection(const void* start, size_t size);
 void AddGuestCode(const void* start, size_t size);
 @FENV@
 @PROFILE@
+@COUNTERS@
 @REGISTRY@
 @TLS@
+// The shared native TLS assertions use explicit live-block seams. Translated
+// TLS now changes page commitment, so those seams must own actual mappings,
+// rather than stack arrays that a decommit could protect across other locals.
+class TlsTestBlock {
+ public:
+  TlsTestBlock() : bytes_(static_cast<uint8_t*>(
+      VirtualAlloc(nullptr, kTlsBlockSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
+    REQUIRE(bytes_ != nullptr);
+  }
+  ~TlsTestBlock() { REQUIRE(VirtualFree(bytes_, 0, MEM_RELEASE)); }
+  TlsTestBlock(const TlsTestBlock&) = delete;
+  TlsTestBlock& operator=(const TlsTestBlock&) = delete;
+  uint8_t* data() const { return bytes_; }
+  uint8_t& operator[](size_t index) const { REQUIRE(index < kTlsBlockSize); return bytes_[index]; }
+ private:
+  uint8_t* bytes_;
+};
 @ENTRIES@
 @RETIRE@
 @CLASSIFY@
 @BINDINGS@
 @PROTECTION@
-@COUNTERS@
+class Env;
+@ENV_GLOBALS@
 
 // Adapter around the real dispatch/SVC/Attach methods. Host ABI marshalling
 // and Jit construction are represented by controllable callbacks.
@@ -268,7 +317,7 @@ class Env final : public A64::UserCallbacks {
     while (jits_.size() <= depth) {
       jits_.push_back(std::make_unique<A64::Jit>());
       code_generations_.push_back(g_code_generation.load(std::memory_order_acquire));
-      code_.push_back(std::make_unique<JitCode>(jits_.back().get()));
+      code_.push_back(std::make_unique<JitCode>(jits_.back().get(), &counters_));
       RegisterJit(code_.back().get());
       // Production MemoryReadCode marks the page before it reads guest code.
       JitCode* code = code_.back().get();
@@ -286,6 +335,9 @@ class Env final : public A64::UserCallbacks {
     RunGuest(jit);
     depth_ = previous_depth;
   }
+  // The guest stack is committed down to SP before a raw syscall; this
+  // fixture's stack is the host's own.
+  bool EnsureStackCommitted(uintptr_t, bool* = nullptr) { return true; }
   void CallHost(A64::Jit* jit, void* fn, int index, int pointer_variadic_fixed) {
     REQUIRE(!jit->running && t_guest_running == 0 && static_cast<bool>(host_call));
     host_call(jit, fn, index, pointer_variadic_fixed);
@@ -670,6 +722,8 @@ void TestAttachAfterRollback() {
   REQUIRE(std::memcmp(late.tls_block_ + next, image, sizeof(image)) == 0);
   late.UnattachForTest();
   std::memset(late.tls_block_, 0xee, g_tls_offset);
+  // Actual Unpark recommits the entire reservation before calling Attach.
+  REQUIRE(VirtualAlloc(late.tls_block_, kTlsBlockSize, MEM_COMMIT, PAGE_READWRITE));
   late.Attach();
   for (size_t i = 0; i < kTcbSize; ++i) REQUIRE(late.tls_block_[i] == 0);
   REQUIRE(late.tls_block_[stable] == initial && late.tls_block_[next] == image[0]);
@@ -684,7 +738,12 @@ void TestAttachAfterRollback() {
   std::memset(late.tls_block_ + tail, 0x77, 3 * kPage);
   REQUIRE(ApiTlsRollback(tail, 3 * kPage) && g_tls_offset == before);
   REQUIRE(late.tls_block_[tail + 3 * kPage - 1] == 0x77);
+  REQUIRE(VirtualAlloc(late.tls_block_, kTlsBlockSize, MEM_COMMIT, PAGE_READWRITE));
+  // Keep the tail readable after Attach so these existing assertions observe
+  // actual historical clearing, not the OS's zeroing on a later recommit.
+  deny_tls_decommit = true;
   late.Attach();
+  deny_tls_decommit = false;
   for (size_t i = 0; i < 3 * kPage; ++i) REQUIRE(late.tls_block_[tail + i] == 0);
   REQUIRE(late.tls_block_[stable] == initial && existing.tls_block_[stable] == 0xa5);
   std::puts("PASS ARM64 pending rollback: actual Attach restores images and clears retained pooled tails after reclaim");
@@ -730,6 +789,126 @@ void TestPreparedAttach() {
   std::puts("PASS ARM64 pending rollback: owner Attach sees private prepared TLS, foreign threads see only committed images");
 }
 
+// A translation does not outlive the mapping it came from (roadmap N13):
+// munmap, a loader mapping in a guest reservation, a data mapping over code
+// and mremap. The calls are the ones GuestMunmap, GuestMmap and GuestMremap
+// make after the host mapping changed (guest_libc.cc) and the loader's
+// add_code. Only the pages concerned lose their translations, and only in
+// the Jits that have any.
+void TestUnmappedGuestCode() {
+  constexpr size_t kWords = kPage / sizeof(uint32_t);
+  auto* image = static_cast<uint32_t*>(
+      VirtualAlloc(nullptr, 6 * kPage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  REQUIRE(image != nullptr);
+  const uintptr_t base = reinterpret_cast<uintptr_t>(image);
+  const auto page = [&](size_t index) { return image + index * kWords; };
+  const auto address = [&](size_t index) { return base + index * kPage; };
+  const auto guest_code = [&](size_t index) { return InGuestCode(address(index) + 8); };
+  for (size_t i = 0; i < 6; ++i) *page(i) = 100 + static_cast<uint32_t>(i);
+  // The guest maps three pages writable and executable (GuestMmap).
+  GuestProtectionChanged(image, 3 * kPage, true, true, true);
+  AddGuestCode(image, 3 * kPage);
+  REQUIRE(guest_code(0) && guest_code(1) && guest_code(2) && !guest_code(3));
+
+  Env env, idle;
+  const auto runs = [&](Env& thread, const uint32_t* at, uint32_t value) {
+    thread.Dispatch(0, [&](A64::Jit& jit) { REQUIRE(jit.Instruction(at) == value); });
+    REQUIRE(thread.jits_[0]->QueuedRanges() == 0);
+  };
+  const auto drain = [&](Env& thread) {
+    thread.Dispatch(0, [](A64::Jit&) {});
+    REQUIRE(thread.jits_[0]->QueuedRanges() == 0);
+  };
+  runs(env, page(0), 100);
+  runs(env, page(1), 101);
+  runs(idle, page(2), 102);  // idle translated only the third page
+  A64::Jit* outer = env.jits_[0].get();
+  A64::Jit* idle_jit = idle.jits_[0].get();
+  const uint64_t generation = g_code_generation.load();
+  const unsigned clears = outer->clear_count;
+  void* entry = MakeHostEntry(page(1));
+  REQUIRE(entry != nullptr);
+
+  // munmap of the second page: no longer guest code (a branch there is a
+  // fault, or a call of the host code mapped there next), its translations
+  // dropped where there are any, the neighbours and every other cache kept.
+  GuestCodeUnmapped(page(1), kPage);
+  REQUIRE(guest_code(0) && !guest_code(1) && guest_code(2));
+  REQUIRE(outer->QueuedRanges() == 1 && Halted(outer, HaltReason::CacheInvalidation));
+  REQUIRE(idle_jit->QueuedRanges() == 0 && idle_jit->halt.load() == 0);
+  *page(0) = 300;  // written without IC IVAU: a kept translation still reads 100
+  runs(env, page(0), 100);
+  REQUIRE(outer->code.count(address(1)) == 0 && outer->code.count(address(0)) == 1);
+  REQUIRE(g_code_generation.load() == generation && outer->clear_count == clears);
+  // A host_entry stub names the address, not its contents: it stays.
+  REQUIRE(g_entries.count(page(1)) == 1 && g_entries.at(page(1)) == entry);
+  GuestCodeUnmapped(page(1), kPage);  // again: nothing left to drop
+  REQUIRE(outer->QueuedRanges() == 0 && !Halted(outer, HaltReason::CacheInvalidation));
+
+  // The loader maps an object's code into pages the guest keeps as a
+  // PROT_NONE reservation (android_dlopen_ext): add_code drops what the Jits
+  // translated from the code that was there.
+  GuestProtectionChanged(page(2), kPage, false, false, false);
+  REQUIRE(guest_code(2) && idle_jit->QueuedRanges() == 0);
+  *page(2) = 202;
+  ApiAddCode(page(2), kPage, "library");
+  REQUIRE(guest_code(2) && idle_jit->QueuedRanges() == 1 && outer->QueuedRanges() == 0);
+  runs(idle, page(2), 202);
+
+  // A mapping that is not executable replaces code (MAP_FIXED): data until
+  // the guest makes it executable again.
+  GuestProtectionChanged(page(2), kPage, false, true, true);
+  GuestCodeUnmapped(page(2), kPage);
+  REQUIRE(!guest_code(2) && idle_jit->QueuedRanges() == 1);
+  drain(idle);
+  REQUIRE(idle_jit->code.count(address(2)) == 0);
+  *page(2) = 302;
+  GuestProtectionChanged(page(2), kPage, true, false, false);
+  AddGuestCode(page(2), kPage);
+  REQUIRE(guest_code(2));
+  runs(idle, page(2), 302);
+
+  // mremap moves the first page (writable and executable, never clean R-X)
+  // to the fourth: guest code there, gone here.
+  *page(3) = *page(0);
+  GuestMappingMoved(page(0), kPage, page(3), kPage, true);
+  REQUIRE(!guest_code(0) && guest_code(3) && outer->QueuedRanges() >= 1);
+  runs(env, page(3), 300);
+  REQUIRE(outer->code.count(address(0)) == 0);
+  // Data moved over that code: the destination is data, as the source was.
+  *page(3) = *page(4);
+  GuestMappingMoved(page(4), kPage, page(3), kPage, true);
+  REQUIRE(!guest_code(3) && !guest_code(4) && outer->QueuedRanges() >= 1);
+  drain(env);
+  REQUIRE(outer->code.count(address(3)) == 0);
+  // MREMAP_DONTUNMAP: the source stays mapped with its protection.
+  GuestProtectionChanged(page(5), kPage, true, true, true);
+  AddGuestCode(page(5), kPage);
+  GuestMappingMoved(page(5), kPage, page(4), kPage, false);
+  REQUIRE(guest_code(5) && guest_code(4));
+
+  // A duplicate (mremap with an old size of 0) of code is code; the source stays.
+  GuestMappingMoved(page(5), 0, page(3), kPage, false);
+  REQUIRE(guest_code(5) && guest_code(3));
+  GuestCodeUnmapped(page(3), kPage);
+  GuestMappingMoved(page(0), 0, page(3), kPage, false);  // of data: data
+  REQUIRE(!guest_code(0) && !guest_code(3));
+
+  // The translator's own pages are not the guest's to unmap.
+  auto* trampoline = static_cast<uint32_t*>(BindHost(reinterpret_cast<void*>(&NestedHost), -1));
+  REQUIRE(trampoline != nullptr && InGuestCode(reinterpret_cast<uintptr_t>(trampoline)));
+  GuestCodeUnmapped(trampoline, kTrampWords * sizeof(uint32_t));
+  REQUIRE(InGuestCode(reinterpret_cast<uintptr_t>(trampoline)));
+  REQUIRE(g_code_generation.load() == generation && outer->clear_count == clears);
+
+  ApiUnbindHostFunction(reinterpret_cast<void*>(&NestedHost));
+  ApiRemoveCode(image, 6 * kPage);
+  REQUIRE(g_clean_exec.empty() && g_entries.count(page(1)) == 0);
+  for (size_t i = 0; i < 6; ++i) REQUIRE(!guest_code(i));
+  REQUIRE(VirtualFree(image, 0, MEM_RELEASE));
+  std::puts("PASS ARM64 pending rollback: unmapped, replaced and moved guest code loses its region and only its translations; add_code drops a reused range");
+}
+
 void Cleanup() {
   REQUIRE(g_tls_blocks.empty());
   REQUIRE(g_live_jits.empty() && g_clean_exec.empty());
@@ -750,16 +929,24 @@ void Cleanup() {
 }  // namespace fixture
 
 int main() {
+  // The shared native assertions read retired bytes. Exercise the supported
+  // decommit-failure path here so they continue to observe explicit clearing;
+  // the separate TLS lifecycle fixture verifies successful page reclamation.
+  deny_tls_decommit = true;
   fixture::TestTls();
+  deny_tls_decommit = false;
   fixture::TestClassificationAndEntries();
   fixture::TestNestedAndPooledDispatch();
   fixture::TestGuestCodeInvalidation();
   fixture::TestTrampolineReuse();
   fixture::TestSvcSnapshot();
   fixture::TestAttachAfterRollback();
+  deny_tls_decommit = true;
   fixture::TestTlsInteriorReuse();
   fixture::TestTlsPreparation();
+  deny_tls_decommit = false;
   fixture::TestPreparedAttach();
+  fixture::TestUnmappedGuestCode();
   fixture::Cleanup();
   std::puts("ARM64 pending rollback host contracts passed (verbatim production methods; Win32/Jit adapter, no guest execution)");
 }

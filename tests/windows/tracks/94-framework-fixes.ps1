@@ -16,6 +16,15 @@ $bcpFixes = (('core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app')
 $dvmFixes = @("-Xbootclasspath:$bcpFixes", "-Ximage:$(NoDrive "$root/system")/framework/boot.art", '-Xint', '-Xusejit:false',
   '-cp', (NoDrive "$Dir/services-tests.dex"))
 
+$cameraNv12Out = FixesRun ($dvmFixes + 'gesher.services.CameraNv12RgbaTest') 60
+$cameraNv12Code = $LASTEXITCODE
+Check 'camera: actual JNI NV12 pixels, scaling and independent RGBA image ownership' {
+  if ($cameraNv12Code -ne 0) { throw "Camera NV12/RGBA contract failed: $cameraNv12Out" }
+  $cameraNv12Out
+} @('CameraNv12RgbaTest: real JNI matching/scaled pixels and metadata passed',
+    'CameraNv12RgbaTest: held writable snapshots, bounded FIFO and maxImages passed',
+    'CameraNv12RgbaTest all passed:')
+
 $httpEngineOut = FixesRun ($dvmFixes + 'HttpEngineDeviceSmoke') 45
 $httpEngineCode = $LASTEXITCODE
 Check 'network: Android HttpEngine requests over real ART and HTTP sockets' {
@@ -23,14 +32,21 @@ Check 'network: Android HttpEngine requests over real ART and HTTP sockets' {
   $httpEngineOut
 } @('HttpEngineDeviceSmoke passed:')
 
-foreach ($httpCacheTest in @('HttpEngineCacheTest', 'HttpEngineConnectionLifetimeTest', 'HttpEngineReadBufferTest')) {
+foreach ($httpCacheTest in @('HttpEngineCacheTest', 'HttpEngineConnectionLifetimeTest', 'HttpEngineReadBufferTest', 'android.net.http.HttpEngineBrotliTest')) {
   $httpCacheOut = FixesRun ($dvmFixes + $httpCacheTest) 90
   $httpCacheCode = $LASTEXITCODE
   Check "network: $httpCacheTest real-provider contracts on ART" {
     if ($httpCacheCode -ne 0) { throw "HTTP engine contract failed: $httpCacheOut" }
     $httpCacheOut
-  } @("${httpCacheTest} passed:")
+  } @("$($httpCacheTest.Split('.')[-1]) passed:")
 }
+
+$httpAdmissionOut = FixesRun ($dvmFixes + 'HttpEngineAdmissionTest') 180
+$httpAdmissionCode = $LASTEXITCODE
+Check 'network: bounded unary HTTP ownership, cancellation and independent cleanup on ART' {
+  if ($httpAdmissionCode -ne 0) { throw "HTTP admission contract failed: $httpAdmissionOut" }
+  $httpAdmissionOut
+} @('HttpEngineAdmissionTest passed:')
 
 foreach ($httpPolicyMode in @('ordinary', 'global-enabled', 'global-disabled')) {
   $httpPolicyOut = FixesRun ($dvmFixes + 'HttpEngineProtocolPolicyTest' + $httpPolicyMode) 45
@@ -48,7 +64,7 @@ Check 'network: HTTP/2 full duplex, direct buffers, flush and gRPC trailers' {
   $http2Out
 } @('Http2DeviceSmoke passed:')
 
-$http2ContractModes = @('gzip-headers', 'early-read', 'readonly-write', 'large', 'cancel', 'disabled', 'sessions')
+$http2ContractModes = @('gzip-headers', 'brotli', 'brotli-headers', 'brotli-cancel', 'early-read', 'readonly-write', 'large', 'cancel', 'disabled', 'sessions')
 foreach ($http2ContractMode in $http2ContractModes) {
   $http2ContractOut = FixesRun ($dvmFixes + 'Http2DeviceSmoke' + $http2ContractMode) 45
   $http2ContractCode = $LASTEXITCODE
@@ -57,6 +73,13 @@ foreach ($http2ContractMode in $http2ContractModes) {
     $http2ContractOut
   } @('Http2DeviceSmoke passed:')
 }
+
+$http2BindingsOut = FixesRun ($dvmFixes + 'Http2BindingsTest') 60
+$http2BindingsCode = $LASTEXITCODE
+Check 'network: HTTP/2 preserves complete headers and bodies across owned streams' {
+  if ($http2BindingsCode -ne 0) { throw "HTTP/2 binding contracts failed: $http2BindingsOut" }
+  $http2BindingsOut
+} @('Http2BindingsTest passed:')
 
 $http2CreditOut = FixesRun ($dvmFixes + 'Http2CreditContracts') 45
 $http2CreditCode = $LASTEXITCODE
@@ -150,7 +173,7 @@ $exactAlarmCode = $LASTEXITCODE
 Check 'services: exact alarm scheduling contracts, permissions and revocation' {
   $global:LASTEXITCODE = $exactAlarmCode
   $exactAlarmOut
-} @('ExactAlarmContractTest all passed: 414 checks verified')
+} @('ExactAlarmContractTest all passed: 425 checks verified')
 
 $schedulerConstraintsOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' +
   'JobSchedulerConstraintContractTest') 90
@@ -449,7 +472,7 @@ $appOpsCode = $LASTEXITCODE
 Check 'services: AppOps defaults, authority, attributed delivery, foreground lifecycle and signed persistence' {
   $global:LASTEXITCODE = $appOpsCode
   $appOpsOut
-} @('AppOpsContractTest all passed: 494 checks; binder=true')
+} @('AppOpsContractTest all passed: 629 checks; binder=true')
 
 $specialAccessOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'SpecialAccessTest') 90
 $specialAccessCode = $LASTEXITCODE
@@ -457,6 +480,13 @@ Check 'services: special app access switches write, persist and notify real AppO
   $global:LASTEXITCODE = $specialAccessCode
   $specialAccessOut
 } @('SpecialAccessTest all passed:')
+
+$batteryAccessOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'BatteryOptimizationAccessTest') 90
+$batteryAccessCode = $LASTEXITCODE
+Check 'services: the battery optimization switch is what apps read, exempts exact alarms and survives restarts' {
+  $global:LASTEXITCODE = $batteryAccessCode
+  $batteryAccessOut
+} @('BatteryOptimizationAccessTest all passed:')
 $alertWindowUid = [Environment]::GetEnvironmentVariable('GESHER_UID', 'Process')
 $alertWindowBinderUid = [Environment]::GetEnvironmentVariable('GESHER_BINDER_UID', 'Process')
 try {
@@ -527,7 +557,7 @@ $intentUriGrantsCode = $LASTEXITCODE
 Check 'services: Intent URI grants, IBinder owner lifecycle and non-system ignore' {
   $global:LASTEXITCODE = $intentUriGrantsCode
   $intentUriGrantsOut
-} @('IntentUriGrantContractTest passed: 28 checks')
+} @('IntentUriGrantContractTest passed: 44 checks')
 
 # Caller identity and URI snapshots must survive actual ActivityThread delivery,
 # relaunch and results, including a PendingIntent holder cleared by its own send.
@@ -618,7 +648,7 @@ Check 'services: android.view.RenderNode and DisplayListCanvas (pre-API-29 names
 Check 'services: android.net.nsd.NsdManager (the Connectivity module''s API) on the boot class path' {
   $global:LASTEXITCODE = $fixesCode
   $fixesOut
-} @('FrameworkFixesTest: android.net.nsd.NsdManager: discovery starts, registration fails through its listener, unregistering does not throw',
+} @('FrameworkFixesTest: android.net.nsd.NsdManager: discovery starts, registration is withdrawn through its listener, unregistering does not throw',
   'FrameworkFixesTest all passed')
 Check 'services: a split APK install takes its native libraries and ABI from the ABI split (config.arm64_v8a.apk)' {
   $global:LASTEXITCODE = $fixesCode
@@ -679,6 +709,7 @@ Check 'services: HandlerThread.quit with tracing off (MessageQueue''s Perfetto c
 # its own bounded ART process, preserving its exit status as well as its marker.
 foreach ($fixture in @(
   @('DomainVerificationContractTest', 'domain verification empty records and honest mutation results'),
+  @('AppLinksContractTest', 'verified App Links resolution, user choices, signer change and uninstall revocation'),
   @('GmsSetupContractTest', 'GMS foreground idle accounting and reserved account visibility policy'),
   @('NdefDataContractTest', 'NDEF bytes, helpers, malformed input and native Parcel round trips'),
   @('PowerWakeLockCallbackTest', 'wake lock listener callbacks, real held state and token lifetime'),
@@ -832,6 +863,15 @@ Check 'services: a v2-signed APK answers its key, an unsigned one none' {
 } @('SigningTest: a v2-signed APK answers its key, an unsigned one none',
   'SigningTest all passed')
 
+$archiveOut = FixesRun ($dvmFixes + 'gesher.services.PackageArchiveInfoTest' + (NoDrive (Join-Path $PSScriptRoot '../../dex-services/fixtures'))) 90
+$archiveCode = $LASTEXITCODE
+Check 'packages: real framework archive parsing verifies signed content without IncFS' {
+  $global:LASTEXITCODE = $archiveCode
+  $archiveOut
+} @('PackageArchiveInfoTest: signed v2 and rotated v3 archives retain verified identities',
+    'PackageArchiveInfoTest: tampered, unsigned, malformed and missing archives rejected',
+    'PackageArchiveInfoTest all passed:')
+
 $recognitionBrokerOut = FixesRun ($dvmFixes + 'com.gesher.server.SpeechRecognitionContractTest') 45
 $recognitionBrokerCode = $LASTEXITCODE
 Check 'services: speech provider ownership, lifecycle, support and download callbacks' {
@@ -853,6 +893,14 @@ Check 'services: MANAGE_EXTERNAL_STORAGE, policy persistence and StorageService.
   $global:LASTEXITCODE = $externalStorageCode
   $externalStorageOut
 } @('ExternalStorageAccessTest passed')
+
+$pcStorageOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' +
+  'PcStorageAccessTest') 60
+$pcStorageCode = $LASTEXITCODE
+Check 'services: PC storage settings, volumes and access policy' {
+  $global:LASTEXITCODE = $pcStorageCode
+  $pcStorageOut
+} @('PcStorageAccessTest all passed:')
 
 $storagePublicationOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' +
   'ExternalStoragePolicyContractTest') 90

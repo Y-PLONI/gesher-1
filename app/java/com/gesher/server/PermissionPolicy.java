@@ -119,20 +119,28 @@ public final class PermissionPolicy extends IPermissionManager.Default {
         if (userId != 0) throw new IllegalArgumentException("Only user 0 is available");
     }
 
+    private static <T extends android.content.pm.PackageItemInfo> T withMetaData(T info, int flags) {
+        if (info != null && (flags & PackageManager.GET_META_DATA) == 0) info.metaData = null;
+        return info;
+    }
+
     @Override public PermissionInfo getPermissionInfo(String name, String opPackageName, int flags) {
-        return mCatalog.get(name);
+        return withMetaData(mCatalog.get(name), flags);
     }
     @Override public PermissionGroupInfo getPermissionGroupInfo(String name, int flags) {
-        PermissionGroupInfo info = mCatalog.groups().get(name);
-        return info == null ? null : new PermissionGroupInfo(info);
+        return withMetaData(mCatalog.getGroup(name), flags);
     }
     @Override public ParceledListSlice getAllPermissionGroups(int flags) {
-        return new ParceledListSlice<>(new ArrayList<>(mCatalog.groups().values()));
+        List<PermissionGroupInfo> result = new ArrayList<>();
+        for (PermissionGroupInfo info : mCatalog.groups().values()) {
+            result.add(withMetaData(info, flags));
+        }
+        return new ParceledListSlice<>(result);
     }
     @Override public ParceledListSlice queryPermissionsByGroup(String group, int flags) {
         List<PermissionInfo> result = new ArrayList<>();
         for (PermissionInfo info : mCatalog.permissions().values()) {
-            if (java.util.Objects.equals(group, info.group)) result.add(new PermissionInfo(info));
+            if (java.util.Objects.equals(group, info.group)) result.add(withMetaData(info, flags));
         }
         return new ParceledListSlice<>(result);
     }
@@ -739,14 +747,18 @@ public final class PermissionPolicy extends IPermissionManager.Default {
     int checkProcessPermission(String permission, int pid, int uid) {
         CallerIdentity callers = mCallers;
         if (callers == null) return PackageManager.PERMISSION_DENIED;
-        // A package's effective UID comes from its authenticated registered PID.
-        String pkg = callers.packageForPid(pid);
-        if (pkg != null) {
-            ApkPackage installed = mPm.get(pkg);
-            return installed != null && installed.uid() == uid && granted(permission, pkg)
-                    ? PackageManager.PERMISSION_GRANTED : PackageManager.PERMISSION_DENIED;
+        // The attached process owns its installation, even when a newer APK
+        // has already been published with the same package name and UID.
+        ApkPackage owner = callers.packageCodeForPid(pid, uid);
+        if (owner != null) {
+            synchronized (this) {
+                return mPm.get(owner.packageName) == owner && !mPm.isRemovalPending(owner.packageName)
+                        && granted(permission, owner.packageName)
+                        ? PackageManager.PERMISSION_GRANTED : PackageManager.PERMISSION_DENIED;
+            }
         }
-        if (pid == Process.myPid() && (uid == Process.SYSTEM_UID || uid == Process.myUid())) {
+        if (pid == Process.myPid() && callers.packageForPid(pid) == null
+                && (uid == Process.SYSTEM_UID || uid == Process.myUid())) {
             return PackageManager.PERMISSION_GRANTED;
         }
         return PackageManager.PERMISSION_DENIED;

@@ -5,6 +5,7 @@
 #include "event_internal.h"
 #include "internal.h"
 #include "record_lock_descriptors.h"
+#include "socket_user_copy.h"
 
 #include <gesher/clocks.h>
 #include <linux/sync_file.h>
@@ -24,6 +25,7 @@
 #include <cwchar>
 #include <mutex>
 #include <new>
+#include <utility>
 
 namespace gesher {
 using Microsoft::WRL::ComPtr;
@@ -90,10 +92,13 @@ void Mark(int fd, bool present) {
 // A wait registration owns a completion until it is signaled. Closing the EGL
 // sync or its last fd must not close an event still registered with DXGI/D3D.
 // One thread-pool wait per pending fence; no polling thread and no GL context.
+using DeferredResource = std::unique_ptr<void, void (*)(void*)>;
+
 struct CompletionWatch {
   std::mutex mutex;
   HANDLE wait = nullptr;
   std::shared_ptr<NativeFence> fence;
+  DeferredResource resource{nullptr, nullptr};
 };
 
 void CALLBACK Completed(void* argument, BOOLEAN) {
@@ -113,11 +118,13 @@ void CALLBACK Completed(void* argument, BOOLEAN) {
   delete watch;
 }
 
-void RetainUntilComplete(const std::shared_ptr<NativeFence>& fence) {
+void RetainUntilComplete(const std::shared_ptr<NativeFence>& fence,
+                         DeferredResource resource = {nullptr, nullptr}) {
   if (WaitForSingleObject(fence->event, 0) == WAIT_OBJECT_0) { NoteSignaled(*fence); return; }
   auto* watch = new (std::nothrow) CompletionWatch;
   if (!watch) { WaitForSingleObject(fence->event, INFINITE); NoteSignaled(*fence); return; }
   watch->fence = fence;
+  watch->resource = std::move(resource);
   bool registered;
   {
     std::lock_guard<std::mutex> lock(watch->mutex);
@@ -235,6 +242,12 @@ FenceStatus WaitNativeFence(const std::shared_ptr<NativeFence>& fence, uint64_t 
   }
 }
 
+void ReleaseAfterNativeFence(const std::shared_ptr<NativeFence>& fence, void* resource,
+                             void (*release)(void*)) {
+  DeferredResource owned(resource, release);
+  if (fence) RetainUntilComplete(fence, std::move(owned));
+}
+
 HRESULT ServerWaitNativeFence(const std::shared_ptr<NativeFence>& fence, ID3D11Device* device) {
   if (!fence) return E_INVALIDARG;
   FenceStatus status = NativeFenceStatus(fence);
@@ -322,31 +335,30 @@ bool SyncFileIoctl(int fd, unsigned long request, void* argument, int* result) {
   auto fence = LookupNativeFence(fd);
   if (!fence) return false;
   if (request != SYNC_IOC_FILE_INFO) { *result = (errno = ENOTTY, -1); return true; }
-  auto* info = static_cast<sync_file_info*>(argument);
-  if (info == nullptr) { *result = (errno = EFAULT, -1); return true; }
-  if (info->flags != 0 || info->pad != 0) { *result = (errno = EINVAL, -1); return true; }
+  sync_file_info info;
+  if (!ws::usercopy::From(&info, argument, sizeof(info))) { *result = (errno = EFAULT, -1); return true; }
+  if (info.flags != 0 || info.pad != 0) { *result = (errno = EINVAL, -1); return true; }
   // One fence per file: the GPU completion eglDupNativeFenceFDANDROID exported.
   // A descriptor exists only for a completed fence (export waits for it,
   // adoption takes a signaled event), so this is 1; 0 and -EIO keep the
   // kernel's mapping for the other states.
   const FenceStatus state = NativeFenceStatus(fence);
   const int32_t status = state == FenceStatus::kSignaled ? 1 : state == FenceStatus::kPending ? 0 : -EIO;
-  if (info->num_fences != 0) {
-    // Linux: the caller's array must hold every fence; a file with fences
-    // reports the worst of their states.
-    auto* fences = reinterpret_cast<sync_fence_info*>(static_cast<uintptr_t>(info->sync_fence_info));
-    if (fences == nullptr) { *result = (errno = EFAULT, -1); return true; }
+  if (info.num_fences != 0) {
+    // Linux copies the requested array before publishing the file information.
+    auto* fences = reinterpret_cast<void*>(static_cast<uintptr_t>(info.sync_fence_info));
     sync_fence_info one{};
     std::strcpy(one.obj_name, "d3d11");
     std::strcpy(one.driver_name, "gesher");
     one.status = status;
     one.timestamp_ns = status == 1 ? static_cast<uint64_t>(fence->signaled_ns.load(std::memory_order_acquire)) : 0;
-    std::memcpy(fences, &one, sizeof(one));
+    if (!ws::usercopy::To(fences, &one, sizeof(one))) { *result = (errno = EFAULT, -1); return true; }
   }
-  std::memset(info->name, 0, sizeof(info->name));
-  std::strcpy(info->name, "gesher-d3d11");
-  info->status = status;
-  info->num_fences = 1;
+  std::memset(info.name, 0, sizeof(info.name));
+  std::strcpy(info.name, "gesher-d3d11");
+  info.status = status;
+  info.num_fences = 1;
+  if (!ws::usercopy::To(argument, &info, sizeof(info))) { *result = (errno = EFAULT, -1); return true; }
   *result = 0;
   return true;
 }

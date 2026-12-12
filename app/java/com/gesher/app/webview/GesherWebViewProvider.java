@@ -82,6 +82,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -107,6 +108,20 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     private static final String TAG = GesherWebView.TAG;
     /** WebView.setWebContentsDebuggingEnabled. */
     static volatile boolean sDevTools;
+    /**
+     * host:port pairs whose client certificate request an app cancelled: like Android's
+     * WebView, later requests from them go on without a certificate without asking the
+     * app again, until WebView.clearClientCertPreferences. WebView2 keeps its own
+     * no-certificate answer per host for the browser process's lifetime and cannot be
+     * told to forget it, so after a clear such a host may still not ask again.
+     */
+    private static final Set<String> sDeniedClientCerts = ConcurrentHashMap.newKeySet();
+
+    /** WebView.clearClientCertPreferences. */
+    static void clearClientCertPreferences() {
+        sDeniedClientCerts.clear();
+    }
+
     /** The process's first page load is logged (tests/e2e: expectLog). */
     private static boolean sFirstPage;
     /** Main-frame loads finished in this process, numbered in their log lines. */
@@ -336,8 +351,18 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         }
     }
     private final AtomicReference<PendingData> mPendingData = new AtomicReference<>();
+    /** Opt-in event-order diagnostics; never include document bodies or addresses. */
+    private static final boolean TRACE_NAVIGATION =
+            "1".equals(System.getenv("GESHER_TRACE_WEBVIEW_NAVIGATION"));
+
+    private void traceNavigation(String message) {
+        GesherWebView.log("navigation-trace java provider=" + System.identityHashCode(this)
+                + " " + message);
+    }
     /** The WebView's own loads not started yet (onNavigationStarting). */
     private final ApiNavigations mApiNavigations = new ApiNavigations();
+    private final NetworkNavigationErrors mNetworkErrors = new NetworkNavigationErrors();
+    private final WebViewAuthBridge.Endpoint mAuthBridge;
     /** The WebView thread's last NavigationStarting was one of the WebView's own loads. */
     private boolean mStartingApi;
     /** A pending intent fallback cannot replace a newer navigation or stop request. */
@@ -371,6 +396,34 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         mContext = view.getContext();
         Looper looper = Looper.myLooper() != null ? Looper.myLooper() : Looper.getMainLooper();
         mUi = new Handler(looper);
+        mAuthBridge = new WebViewAuthBridge.Endpoint(new WebViewAuthBridge.Transport() {
+            @Override public void command(String session, String method, String parameters, long token) {
+                WebView2Host host = mHost;
+                if (host != null) host.authCommand(session, method, parameters, token);
+            }
+            @Override public void session(String session, String target) {
+                WebView2Host host = mHost;
+                if (host != null) host.authSession(session, target);
+            }
+            @Override public void ready(boolean available) {
+                WebView2Host host = mHost;
+                if (host != null) host.authReady(available);
+                if (!available) GesherWebView.log("HTTP authentication bridge unavailable");
+            }
+            @Override public void unavailable(String reason) {
+                WebView2Host host = mHost;
+                if (host != null) host.authReady(false);
+                GesherWebView.log("HTTP authentication bridge unavailable: " + reason);
+            }
+            @Override public void diagnostic(String message) { GesherWebView.log(message); }
+        }, new WebViewAuthBridge.Scheduler() {
+            @Override public void post(Runnable work) { mUi.post(work); }
+            @Override public void later(Runnable work, long milliseconds) { mUi.postDelayed(work, milliseconds); }
+        }, new WebViewAuthBridge.Scheduler() {
+            private final Handler coordinator = new Handler(Looper.getMainLooper());
+            @Override public void post(Runnable work) { coordinator.post(work); }
+            @Override public void later(Runnable work, long milliseconds) { coordinator.postDelayed(work, milliseconds); }
+        }, this::promptHttpAuth);
         mRequireAnnotation = mContext.getApplicationInfo().targetSdkVersion >= 17;
         mBridgeDispatcher = new JsBridgeDispatcher(mInterfaces, mRequireAnnotation);
         GesherWebView.configure(mContext);
@@ -521,6 +574,8 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
 
     @Override
     public void destroy() {
+        mAuthBridge.close();
+        mNetworkErrors.clear();
         mNavigationGeneration.incrementAndGet();
         WebView2Host host;
         synchronized (mPagePorts) {
@@ -598,6 +653,8 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         }
         long number = mApiNavigations.issued(webView2Url);
         mPendingData.set(data == null ? null : new PendingData(data.url, data.mime, data.body, number));
+        if (TRACE_NAVIGATION) traceNavigation("event=issued api=" + number
+                + " inline=" + (data != null));
         mHost.navigate(webView2Url, headers, number);
     }
 
@@ -1988,6 +2045,12 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             mStartingApi = false;
             if (arg == 1) mApiNavigations.started(a, number(b));
             PendingData published = mPendingData.get();
+            if (TRACE_NAVIGATION) traceNavigation("event=start-before nav=" + id
+                    + " handed=" + number(b) + " native-own=" + (arg == 1) + " own=" + own
+                    + " published=" + (published != null ? published.number : 0)
+                    + " armed=" + (published != null && published.answer.get())
+                    + " matches=" + (published != null
+                            && published.url.equals(ApiNavigations.document(a))));
             // b is the last API load handed to WebView2 before this navigation's
             // callback. A newer document may already be published by the Looper
             // (including inside shouldOverrideUrlLoading) while its Navigate is queued.
@@ -1999,6 +2062,10 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                     published.answer.set(true);
                 }
             }
+            if (TRACE_NAVIGATION) traceNavigation("event=start-after nav=" + id
+                    + " published=" + (published != null ? published.number : 0)
+                    + " retained=" + (published != null && mPendingData.get() == published)
+                    + " armed=" + (published != null && published.answer.get()));
         } else if (type == WebView2Host.EVENT_FAILED && a != null && a.startsWith("Navigate ")) {
             int end = a.lastIndexOf(": ");
             if (end > "Navigate ".length()) {
@@ -2014,6 +2081,10 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             // the page's pushState/replaceState does not end a load (id: the last number
             // WebView2 had been handed).
             mApiNavigations.sameDocument(a, id);
+        }
+        if (TRACE_NAVIGATION && type == WebView2Host.EVENT_PAGE_FINISHED) {
+            traceNavigation("event=finished http=" + id + " status=" + arg
+                    + " handed=" + number(b) + " retire-requested=" + (arg != 14));
         }
         if (type == WebView2Host.EVENT_PARKED) {
             CountDownLatch parked = mParked;
@@ -2037,12 +2108,74 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     }
 
     @Override
+    public boolean usesAuthBroker() {
+        return true;
+    }
+
+    /** The native host's reason code for an unavailable auth bridge, as log text. */
+    private static String nativeAuthUnavailable(String json) {
+        String reason;
+        try { reason = new JSONObject(json).optString("reason"); }
+        catch (org.json.JSONException | RuntimeException malformed) { reason = ""; }
+        switch (reason) {
+            case "setup-timeout": return "extension setup not finished within 15 s";
+            case "process-failed": return "WebView2 process failed";
+            default: return "native WebView host reported it unavailable";
+        }
+    }
+
+    @Override
+    public int onNetworkEvent(String event, String json) {
+        if (event.equals("auth-stop")) { mAuthBridge.stop(); return 1; }
+        if (event.equals("auth-destroy")) { mAuthBridge.close(); return 1; }
+        if (event.equals("auth-unavailable")) { mAuthBridge.unavailable(nativeAuthUnavailable(json)); return 1; }
+        if (event.equals("initialize")) return mNetworkErrors.initialize(json) ? 1 : 0;
+        if (event.equals("clear")) { mNetworkErrors.clear(); return 1; }
+        try {
+            NetworkNavigationErrors.Result result = mNetworkErrors.event(event, json);
+            if (result != null) mUi.post(() -> reportNetworkFailure(result));
+            return result != null && result.limited ? 2 : 1;
+        } catch (IllegalArgumentException e) {
+            // Do not print protocol JSON or parse exception text: it may contain credentials.
+            mNetworkErrors.clear();
+            return 0;
+        }
+    }
+
+    private void reportNetworkFailure(NetworkNavigationErrors.Result failure) {
+        if (mDestroyed) return;
+        String url = FileUrls.fromWebView2(failure.url);
+        if (!failure.canceled) {
+            Request request = new Request(url, failure.mainFrame, false, false, failure.method, null);
+            String description = failure.error;
+            final int code = networkErrorCode(description);
+            mClient.onReceivedError(mView, request, new WebResourceError() {
+                @Override public int getErrorCode() { return code; }
+                @Override public CharSequence getDescription() { return description; }
+            });
+        }
+    }
+
+    private static int networkErrorCode(String error) {
+        if (error.equals("net::ERR_INSUFFICIENT_RESOURCES")) return WebViewClient.ERROR_TOO_MANY_REQUESTS;
+        for (int status = 0; status <= 18; status++) {
+            if (error.equals("net::" + errorName(status)) || error.equals(errorName(status))) {
+                return errorCode(status);
+            }
+        }
+        if (error.startsWith("net::ERR_CERT_")) return WebViewClient.ERROR_FAILED_SSL_HANDSHAKE;
+        return WebViewClient.ERROR_IO;
+    }
+
+    @Override
     public boolean onNavigationStarting(String url, boolean userInitiated, boolean redirect, long handed) {
         final long generation = mNavigationGeneration.incrementAndGet();
         // WebView2Host knows one outstanding load of the WebView's own at a time; a second
         // one issued before the first started reaches here too. Android does not ask the
         // app about either (a WebViewClient that takes its base URL would cancel the load).
         mStartingApi = !redirect && mApiNavigations.started(url, handed);
+        if (TRACE_NAVIGATION) traceNavigation("event=classify handed=" + handed
+                + " own=" + mStartingApi + " redirect=" + redirect + " user=" + userInitiated);
         if (mStartingApi) return false;
         String appUrl = FileUrls.fromWebView2(url);
         final String fallback = IntentFallback.httpUrl(appUrl);
@@ -2098,7 +2231,17 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         // NavigationStarting and resource admission run on the same WebView STA.
         // Claim before dispatch: a delayed older worker must not consume the next
         // navigation's allowance or reread a later publication's body and MIME.
+        PendingData observed = TRACE_NAVIGATION ? mPendingData.get() : null;
+        boolean armed = observed != null && observed.answer.get();
         PendingData data = claimData(url, context, mainFrame);
+        if (TRACE_NAVIGATION && context == CONTEXT_DOCUMENT) {
+            traceNavigation("event=request request=" + id + " main=" + mainFrame
+                    + " observed=" + (observed != null ? observed.number : 0)
+                    + " armed-before=" + armed
+                    + " matches=" + (observed != null
+                            && observed.url.equals(ApiNavigations.document(url)))
+                    + " claimed=" + (data != null ? data.number : 0));
+        }
         sRequests.execute(() -> answerRequest(id, url, method, headers, context, mainFrame, data));
     }
 
@@ -2157,10 +2300,19 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             response = null;
         }
         if (response == null) {
+            if (TRACE_NAVIGATION && context == CONTEXT_DOCUMENT) {
+                traceNavigation("event=response request=" + id + " status=0 owner="
+                        + (data != null ? data.number : 0));
+            }
             host.respond(id, 0, "", "", null);
             return;
         }
         int status = response.getStatusCode() > 0 ? response.getStatusCode() : 200;
+        if (TRACE_NAVIGATION && context == CONTEXT_DOCUMENT) {
+            traceNavigation("event=response request=" + id + " status=" + status
+                    + " owner=" + (data != null ? data.number : 0)
+                    + " inline=" + (ownedBody != null));
+        }
         String reason = response.getReasonPhrase() != null ? response.getReasonPhrase() : "OK";
         StringBuilder h = new StringBuilder();
         String mime = response.getMimeType();
@@ -2277,6 +2429,12 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         if (mDestroyed && type != WebView2Host.EVENT_SCRIPT_RESULT) return;
         WebChromeClient chrome = mChrome;
         switch (type) {
+            case WebView2Host.EVENT_AUTH_EXTENSION:
+                mAuthBridge.installed(arg, a);
+                break;
+            case WebView2Host.EVENT_AUTH_BRIDGE:
+                mAuthBridge.event(id, arg, a, b, c);
+                break;
             case WebView2Host.EVENT_READY:
                 if (GesherWebView.DEBUG) GesherWebView.log("WebView2 " + a + " ready");
                 break;
@@ -2302,7 +2460,8 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 if (http >= 400) {
                     mClient.onReceivedHttpError(mView, request, new WebResourceResponse(
                             "text/html", null, http, "HTTP " + http, null, null));
-                } else if (arg >= 0 && arg != 14 /* OPERATION_CANCELED */) {
+                } else if (arg >= 0 && arg != 14 /* OPERATION_CANCELED */
+                        && !"network-errors".equals(c)) {
                     final int code = errorCode(arg);
                     final String description = "net::" + errorName(arg);
                     mClient.onReceivedError(mView, request, new WebResourceError() {
@@ -2836,6 +2995,12 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("realm=\"([^\"]*)\"",
                 java.util.regex.Pattern.CASE_INSENSITIVE).matcher(challenge != null ? challenge : "");
         if (m.find()) realm = m.group(1);
+        promptHttpAuth(url, hostName, realm, (proceed, user, password) ->
+                host.completeBasicAuth(id, proceed, user, password));
+    }
+
+    private void promptHttpAuth(String url, String hostName, String realm, WebViewAuthBridge.Reply reply) {
+        if (hostName == null || hostName.isEmpty()) hostName = Uri.parse(url).getHost();
         final String[] saved = getHttpAuthUsernamePassword(hostName, realm);
         final AtomicBoolean done = new AtomicBoolean();
         HttpAuthHandler handler = new HttpAuthHandler() {
@@ -2846,13 +3011,13 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
 
             @Override
             public void cancel() {
-                if (done.compareAndSet(false, true)) host.completeBasicAuth(id, false, "", "");
+                if (done.compareAndSet(false, true)) reply.answer(false, "", "");
             }
 
             @Override
             public void proceed(String username, String password) {
                 if (done.compareAndSet(false, true)) {
-                    host.completeBasicAuth(id, true, username != null ? username : "",
+                    reply.answer(true, username != null ? username : "",
                             password != null ? password : "");
                 }
             }
@@ -2863,11 +3028,18 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     /**
      * A server asks for a client certificate: WebViewClient.onReceivedClientCertRequest (its
      * default cancels). WebView2 takes certificates from Windows' store only, so proceed()
-     * selects the store's certificate equal to the chain's first; ignore() goes on without one.
+     * selects the store's certificate equal to the chain's first. As in Android's WebView,
+     * ignore() and cancel() both go on without a certificate (the server decides whether it
+     * needs one); cancel() also answers later requests from the same host:port that way.
      */
     private void clientCert(long id, int port, String hostName, String certsJson, String casJson) {
         final WebView2Host host = mHost;
         if (host == null) return;
+        final String hostPort = hostName + ":" + port;
+        if (sDeniedClientCerts.contains(hostPort)) {
+            host.completeClientCert(id, -1);
+            return;
+        }
         final List<byte[]> ders = new ArrayList<>();
         try {
             JSONArray certs = new JSONArray(certsJson);
@@ -2936,7 +3108,9 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
 
             @Override
             public void cancel() {
-                if (done.compareAndSet(false, true)) host.completeClientCert(id, -2);
+                if (!done.compareAndSet(false, true)) return;
+                sDeniedClientCerts.add(hostPort);
+                host.completeClientCert(id, -1);
             }
         };
         mClient.onReceivedClientCertRequest(mView, request);

@@ -161,6 +161,15 @@ def main() -> None:
         inspections = {'@BODY@': 'return mData;', '@MIME@': 'return mDataMime;', '@URL@': 'return mDataUrl;'}
         atomic = False
     exact = '\n'.join(pieces)
+    if 'private void traceNavigation(String message)' in production:
+        trace_flag = re.findall(r'private static final boolean TRACE_NAVIGATION\s*=\s*'
+                               r'"1"\.equals\(System.getenv\("GESHER_TRACE_WEBVIEW_NAVIGATION"\)\);',
+                               production)
+        if len(trace_flag) != 1:
+            raise ValueError('navigation diagnostic flag changed')
+        pieces += [method(production, 'private void traceNavigation(String message)'),
+                   trace_flag[0]]
+        exact = '\n'.join(pieces)
     print('WebView response production SHA256 ' + hashlib.sha256(exact.encode()).hexdigest(), flush=True)
     if atomic:
         boundary = 'PendingData data = mPendingData.get();'
@@ -180,6 +189,8 @@ def main() -> None:
     ))
     template = (ROOT / 'tests/java-performance/WebViewOwnedResponsesHost.java.in').read_text(encoding='utf-8')
     generated = template.replace('@PRODUCTION@', exact).replace('@URL_MAPPINGS@', mappings)
+    generated = generated.replace('@NETWORK_CLEAR_GATE@', str('mNetworkErrors.clear();' in exact).lower())
+    generated = generated.replace('@AUTH_CLOSE_GATE@', str('mAuthBridge.close();' in exact).lower())
     # The native callback is a declared boundary in this Java test. Preserve its
     # old matching behavior for old-source controls; the actual C++ helper has
     # its own executable regression tests.

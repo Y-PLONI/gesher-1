@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <psapi.h>
 #include <gesher/file_description.h>
+#include <gesher/tid.h>
 
 #include <array>
 #include <memory>
@@ -45,13 +46,20 @@
 #include "linux_socket.h"
 #include "record_lock_descriptors.h"
 #include "record_lock_duplicate.h"
+#include "netlink_internal.h"
 #include "socket_internal.h"
 
 namespace {
 
 HANDLE OpenThreadForPriority(id_t who, DWORD access) {
-  if (who == 0 || who == GetCurrentThreadId()) return GetCurrentThread();
-  return OpenThread(access, FALSE, who);
+  if (who == 0) return GetCurrentThread();
+  const DWORD win_tid = gesher::WinTidFromLinuxTid(static_cast<pid_t>(who));
+  if (win_tid == 0) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return nullptr;
+  }
+  if (win_tid == GetCurrentThreadId()) return GetCurrentThread();
+  return OpenThread(access, FALSE, win_tid);
 }
 
 void CloseThreadHandle(HANDLE h) {
@@ -348,8 +356,13 @@ int ioctl(int fd, unsigned long request, ...) {
   if (gesher::SyncFileIoctl(fd, request, argp, &fence_result)) return fence_result;
   gesher::SocketFd state;
   if (gesher::LookupSocket(fd, &state)) {
+    // Android's untrusted app domains cannot issue route netlink ioctls.
+    if (state.description->netlink) return errno = EACCES, -1;
     if (!argp && (request == FIONREAD || request == FIONBIO)) return errno = EFAULT, -1;
     if (request == FIONREAD) {
+      // An AF_UNIX SOCK_SEQPACKET pair's queued record payloads (N44).
+      if (state.description->unix_seqpacket_pair.load())
+        return gesher::ws::UnixSeqpacketAvailable(state.socket, *state.description, argp) != 0 ? -1 : 0;
       if (gesher::ws::Available(state.socket, argp) != 0) return -1;
       // An AF_UNIX datagram pair's payload, without its framing (ADR 0088).
       if (state.description->unix_datagram_pair.load()) *argp = gesher::ws::UnixDatagramPayload(*argp);
@@ -420,10 +433,19 @@ int fcntl(int fd, int cmd, ...) {
     va_end(pointers);
     return gesher::record_locks::DescriptorFcntl(fd, cmd, argument);
   }
+  // Blocking record locks (N36). Signals cannot interrupt this entry; the
+  // bionic shim's fcntl passes its thread's interrupt flag (EINTR).
+  if (cmd == F_SETLKW || cmd == F_OFD_SETLKW) {
+    va_list pointers;
+    va_start(pointers, cmd);
+    struct flock* argument = va_arg(pointers, struct flock*);
+    va_end(pointers);
+    return gesher::record_locks::DescriptorFcntlWait(fd, cmd, argument, nullptr);
+  }
   int arg = 0;
   // Getter commands have no third argument; other supported commands take an int.
   if (cmd == F_SETFD || cmd == F_SETFL || cmd == F_DUPFD ||
-      cmd == F_DUPFD_CLOEXEC || cmd == F_ADD_SEALS) {
+      cmd == F_DUPFD_CLOEXEC || cmd == F_ADD_SEALS || cmd == F_SETPIPE_SZ) {
     va_list args;
     va_start(args, cmd);
     arg = va_arg(args, int);
@@ -436,6 +458,11 @@ int fcntl(int fd, int cmd, ...) {
     if (h == INVALID_HANDLE_VALUE) return errno = EBADF, -1;
     gesher::SocketFd state;
     if (gesher::LookupSocket(fd, &state)) {
+      if (state.description->netlink) {
+        if (cmd == F_GETFL) return gesher::NetlinkGetStatus(*state.description->netlink);
+        if (cmd == F_SETFL)
+          return gesher::NetlinkSetStatus(*state.description->netlink, (arg & O_NONBLOCK) != 0);
+      }
       switch (cmd) {
         case F_GETFL:
           return O_RDWR | (state.description->nonblocking.load() ? O_NONBLOCK : 0);
@@ -457,6 +484,9 @@ int fcntl(int fd, int cmd, ...) {
           return FD_CLOEXEC;  // sockets are never inherited (winsock.cc)
         case F_SETFD:
           return 0;
+        case F_GETPIPE_SZ:
+        case F_SETPIPE_SZ:
+          return errno = EBADF, -1;  // Linux: not a pipe (a socket handle is a pipe to Win32)
         default:
           break;  // F_DUPFD and the rest below
       }
@@ -480,6 +510,10 @@ int fcntl(int fd, int cmd, ...) {
           return gesher::FailWithLastError();
         }
         return 0;
+      case F_GETPIPE_SZ:
+      case F_SETPIPE_SZ:
+        if (GetFileType(h) != FILE_TYPE_PIPE) return errno = EBADF, -1;
+        [[fallthrough]];
       case F_GETFL:
       case F_SETFL:
         status_snapshot = gesher::CaptureDescriptor(fd);
@@ -501,6 +535,8 @@ int fcntl(int fd, int cmd, ...) {
   }
   // The snapshot retains the selected object and description across concurrent
   // close/dup2. Native mode operations must not hold the publication lock.
+  if (cmd == F_GETPIPE_SZ) return gesher::PipeCapacity(status_snapshot);
+  if (cmd == F_SETPIPE_SZ) return gesher::SetPipeCapacity(status_snapshot, arg);
   return cmd == F_GETFL ? gesher::FileDescriptionFlags(status_snapshot)
                        : gesher::SetFileDescriptionFlags(status_snapshot, arg);
 }
@@ -759,6 +795,17 @@ bool FileWriteVector(int fd, const iovec* iov, int iovcnt, bool positioned,
 
 ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
   if (BadVector(fd, iovcnt)) return -1;
+  if (iovcnt == 0) {
+    // Linux still validates read access without issuing a receive. A
+    // zero-length Winsock receive can wait or consume a queued datagram.
+    pthread_testcancel();
+    auto snapshot = gesher::CaptureDescriptor(fd);
+    if (!snapshot) return -1;
+    const int flags = gesher::FileDescriptionIoFlags(snapshot);
+    if (flags < 0) return -1;
+    if ((flags & O_PATH) != 0 || (flags & O_ACCMODE) == O_WRONLY) return errno = EBADF, -1;
+    return 0;
+  }
   ssize_t total = 0;
   if (SocketIo(fd, iov, iovcnt, false, &total)) return total;
   for (int i = 0; i < iovcnt; ++i) {
@@ -812,19 +859,33 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
 }
 
 ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
+  if (offset < 0) return errno = EINVAL, -1;
   if (BadVector(fd, iovcnt)) return -1;
-  ssize_t total = 0;
+  if (iovcnt == 0) return gesher::CheckEmptyPositionedVector(fd, offset, false);
+  std::array<iovec, IOV_MAX> copied;
+  if (!gesher::ws::CopyFromUser(copied.data(), iov, static_cast<size_t>(iovcnt) * sizeof(iovec)))
+    return errno = EFAULT, -1;
+  constexpr size_t maximum = 0x7ffff000;  // Linux MAX_RW_COUNT for 4 KiB pages.
   for (int i = 0; i < iovcnt; ++i) {
-    ssize_t n = pread(fd, iov[i].iov_base, iov[i].iov_len, offset + total);
+    if (copied[i].iov_len > static_cast<size_t>(std::numeric_limits<ssize_t>::max()))
+      return errno = EINVAL, -1;
+  }
+  ssize_t total = 0;
+  for (int i = 0; i < iovcnt && static_cast<size_t>(total) < maximum; ++i) {
+    const size_t length = std::min(copied[i].iov_len, maximum - static_cast<size_t>(total));
+    if (offset > std::numeric_limits<off_t>::max() - total) break;
+    const ssize_t n = pread(fd, copied[i].iov_base, length, offset + total);
     if (n < 0) return total > 0 ? total : -1;
     total += n;
-    if (static_cast<size_t>(n) < iov[i].iov_len) break;
+    if (static_cast<size_t>(n) < length) break;
   }
   return total;
 }
 
 ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
+  if (offset < 0) return errno = EINVAL, -1;
   if (BadVector(fd, iovcnt)) return -1;
+  if (iovcnt == 0) return gesher::CheckEmptyPositionedVector(fd, offset, true);
   ssize_t total = 0;
   if (FileWriteVector(fd, iov, iovcnt, true, offset, &total)) return total;
   for (int i = 0; i < iovcnt; ++i) {

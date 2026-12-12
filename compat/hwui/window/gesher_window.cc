@@ -16,11 +16,13 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 #include "gesher_window.h"
 #include "layered_bitmap.h"
 #include "input_pane.h"
+#include "touchpad_pinch.h"
 #include "drop_target.h"
 #include "window_frame.h"
 
@@ -221,6 +223,43 @@ void Window::UnadviseInputPane() {
   input_pane_.reset();
 }
 
+void Window::AttachTouchpadPinch() {
+  if (hwnd_ == nullptr) return;
+  touchpad_pinch_ = TouchpadPinch::Attach(
+      static_cast<HWND>(hwnd_),
+      [this](TouchpadPinch::Phase phase, float x, float y, float scale_factor) {
+        WindowEvent e;
+        e.time_ms = GetMessageTime();
+        e.type = phase == TouchpadPinch::Phase::kBegin    ? WindowEvent::kPinchBegin
+                 : phase == TouchpadPinch::Phase::kUpdate ? WindowEvent::kPinchUpdate
+                                                          : WindowEvent::kPinchEnd;
+        e.x = x;
+        e.y = y;
+        e.delta = scale_factor;
+        e.modifiers = Modifiers();
+        Queue(e);
+      },
+      // A two-finger pan is the wheel scroll Windows gives a window whose
+      // touchpad contacts DirectManipulation does not own (WM_MOUSEWHEEL /
+      // WM_MOUSEHWHEEL below), in fractional notches.
+      [this](float x, float y, float notches_x, float notches_y) {
+        WindowEvent e;
+        e.time_ms = GetMessageTime();
+        e.type = WindowEvent::kWheel;
+        e.x = x;
+        e.y = y;
+        e.delta = notches_y;
+        e.delta_x = notches_x;
+        e.modifiers = Modifiers();
+        Queue(e);
+      },
+      PixelsPerScrollNotch(DisplayDensityDpi(std::getenv("GESHER_DISPLAY"))));
+}
+
+void Window::DetachTouchpadPinch() {
+  touchpad_pinch_.reset();
+}
+
 void Window::OnInputPane(int left, int top, int right, int bottom) {
   input_pane_screen_[0] = left;
   input_pane_screen_[1] = top;
@@ -384,7 +423,10 @@ void Window::Run(std::wstring title, int width, int height) {
   }
   create_cv_.notify_all();
   if (hwnd != nullptr) {
-    if (SUCCEEDED(com)) AdviseInputPane();
+    if (SUCCEEDED(com)) {
+      AdviseInputPane();
+      AttachTouchpadPinch();
+    }
     // Not GetMessage: once a WebView2 window is a child of this one, its
     // process's input queue is attached to this thread's, and GetMessage may
     // sleep with input queued (the wake bits were seen, or taken, by the
@@ -413,6 +455,7 @@ void Window::Run(std::wstring title, int width, int height) {
     }
   }
   layered_bitmap_.reset();
+  DetachTouchpadPinch();
   if (hwnd != nullptr) {
     gesher::windows::RevokeWindowDropTarget(hwnd);
   }
@@ -744,6 +787,7 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       return 0;
     case WM_DESTROY:
       UnadviseInputPane();
+      DetachTouchpadPinch();
       PostQuitMessage(0);
       return 0;
     case kMsgInputPane: {
@@ -912,6 +956,7 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
         Queue(e);
       }
       if (input_pane_screen_[3] > input_pane_screen_[1]) UpdateInputPane();
+      if (touchpad_pinch_ != nullptr) touchpad_pinch_->OnResize(w, h);
       return 0;
     }
     case WM_ACTIVATE:
@@ -922,7 +967,11 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       return -1;  // DefWindowProc retains normal keyboard-focus behavior.
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
-      if (msg == WM_KILLFOCUS) held_modifiers_ = 0;  // their key-up messages go elsewhere
+      if (msg == WM_KILLFOCUS) {
+        held_modifiers_ = 0;  // their key-up messages go elsewhere
+        // The focus loss below cancels the pinch (ACTION_CANCEL), not ends it.
+        if (touchpad_pinch_ != nullptr) touchpad_pinch_->Cancel(/*emit_end=*/false);
+      }
       e.type = WindowEvent::kFocus;
       e.button = msg == WM_SETFOCUS;
       Queue(e);
@@ -933,6 +982,9 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       if (reinterpret_cast<HWND>(lparam) == hwnd) return 0;
       [[fallthrough]];
     case WM_CANCELMODE:
+      if (msg == WM_CANCELMODE && touchpad_pinch_ != nullptr) {
+        touchpad_pinch_->Cancel();
+      }
       if (buttons_ != 0) {
         // A modal window or another capture owner may receive the button-up.
         // Retire the gesture before Queue/DefWindowProc can reenter us. A normal
@@ -989,7 +1041,11 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       e.x = static_cast<float>(p.x);
       e.y = static_cast<float>(p.y);
       e.delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA;
-      e.modifiers = Modifiers();
+      // MK_CONTROL is Windows' Ctrl state for this wheel message (a touchpad
+      // driver may set it without a key press): META_CTRL_ON on the scroll.
+      int mods = Modifiers();
+      if ((GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0) mods |= kModifierCtrl;
+      e.modifiers = NormalizeModifiers(mods);
       Queue(e);
       return 0;
     }
@@ -1010,8 +1066,18 @@ intptr_t Window::HandleMessage(unsigned msg, uintptr_t wparam, intptr_t lparam) 
       e.modifiers = Modifiers();
       Queue(e);
       return 0;
+    case DM_POINTERHITTEST:
+      return (touchpad_pinch_ != nullptr && touchpad_pinch_->OnPointerHitTest(wparam)) ? 0 : -1;
+    case WM_TIMER:
+      if (wparam == TouchpadPinch::kTimerId && touchpad_pinch_ != nullptr) {
+        touchpad_pinch_->OnTimer();
+        return 0;
+      }
+      return -1;
     // Touch and pen contacts (docs/input.md). The mouse and touchpads keep
-    // their mouse messages (EnableMouseInPointer is off). A pointer Windows
+    // their mouse messages (EnableMouseInPointer is off); a Precision
+    // Touchpad's two-finger scroll and pinch come from DirectManipulation
+    // (DM_POINTERHITTEST above). A pointer Windows
     // does not know, as in a posted message, is taken as a finger.
     case WM_POINTERDOWN:
     case WM_POINTERUPDATE:

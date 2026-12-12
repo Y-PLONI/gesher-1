@@ -51,11 +51,26 @@ import java.util.Set;
 final class ContentProviders {
     /** How long getContentProvider waits for a provider's process to publish it. */
     private static final long PUBLISH_TIMEOUT_MS = 120_000;
+    /**
+     * The data source at the head of a server-hosted provider's attribution chains.
+     * Built on first use: an AttributionSource holds a Binder, which loading this
+     * class must not create.
+     */
+    static android.content.AttributionSource systemDataSource() {
+        return SystemDataSource.VALUE;
+    }
+
+    private static final class SystemDataSource {
+        static final android.content.AttributionSource VALUE =
+                new android.content.AttributionSource.Builder(android.os.Process.SYSTEM_UID)
+                        .setPackageName("android").build();
+    }
 
     private final PackageManagerService mPm;
     private final ActivityTaskManagerService mAtm;
     private final SettingsProvider mSettings;
     private final DocumentsStorageProvider mDocumentsStorage;
+    private final ClipboardImageProvider mClipboardImages;
     private final CallLogProvider mCallLog;
     private final ContactsProvider mContacts;
     private final CallerIdentity mCallers;
@@ -210,6 +225,7 @@ final class ContentProviders {
             }).start();
         }
         mDocumentsStorage = new DocumentsStorageProvider(this, mUriGrants);
+        mClipboardImages = new ClipboardImageProvider(this);
         mCallLog = new CallLogProvider(this, mUriGrants);
         mContacts = new ContactsProvider(this, pm, atm, mUriGrants);
         pm.setHostedProviders(this);
@@ -229,6 +245,7 @@ final class ContentProviders {
         mDownloads = downloads;
     }
     DocumentsStorageProvider documents() { return mDocumentsStorage; }
+    ClipboardImageProvider clipboardImages() { return mClipboardImages; }
 
     /** The system server's {@code media} provider (MediaStore), once it is registered. */
     private volatile MediaStoreProvider mMedia;
@@ -400,6 +417,14 @@ final class ContentProviders {
             }
             enforceAccess(actualPackage, registration.info);
             return mDocumentsStorage.holder();
+        }
+        if (ClipboardImageProvider.AUTHORITY.equals(name)) {
+            RegisteredProvider registration = registeredProvider(name);
+            if (registration != mClipboardImages.registration || declaredProvider(mPm, name) != null) {
+                throw new SecurityException("Clipboard image authority is not uniquely registered");
+            }
+            enforceAccess(actualPackage, registration.info);
+            return mClipboardImages.holder();
         }
         DownloadProvider downloads = mDownloads;
         if (downloads != null && DownloadProvider.AUTHORITY.equals(name)) {

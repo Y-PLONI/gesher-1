@@ -350,6 +350,45 @@ public final class UriGrants {
         }
     }
 
+    /** An install request's URI cannot be read for its caller. */
+    static final int INSTALL_READ_DENIED = 0;
+    /** A server-hosted provider: read with the caller's own Binder identity and attribution. */
+    static final int INSTALL_READ_AS_CALLER = 1;
+    /** An app process's provider, which can only see the server: the caller's own or granted URI. */
+    static final int INSTALL_READ_AS_SERVER = 2;
+
+    /**
+     * How the package installer may read {@code original} for an install request from
+     * {@code caller} (PackageInstallerService). Android's PackageInstaller reads with its own
+     * unprivileged identity plus the caller's grant. Here a server-hosted provider (Downloads,
+     * media, documents) is called as the caller itself, so its permission checks and
+     * per-caller rows apply unchanged. A provider in an app process sees only the server's
+     * Binder identity; it is read only when that provider belongs to the caller's own UID
+     * (its own data, served by its own code) or the caller holds an explicit URI grant for
+     * this URI, so the server never reads anything the caller was not given.
+     */
+    int installRead(ApkPackage caller, Uri original) {
+        Uri uri;
+        try { uri = checkedUri(original, 0); }
+        catch (SecurityException invalid) { return INSTALL_READ_DENIED; }
+        if ("settings".equals(uri.getAuthority())) return INSTALL_READ_DENIED;
+        int read = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        synchronized (mPm) {
+            if (!current(caller)) return INSTALL_READ_DENIED;
+            Source source = source(uri.getAuthority());
+            if (source == null) return INSTALL_READ_DENIED;
+            if (source.registered != null) {
+                return canAccessForCaller(caller, uri, read, 0)
+                        ? INSTALL_READ_AS_CALLER : INSTALL_READ_DENIED;
+            }
+            if (source.uid() == caller.uid()) return INSTALL_READ_AS_SERVER;
+            synchronized (this) {
+                return holdsLocked(caller.uid(), source, uri, read, false)
+                        ? INSTALL_READ_AS_SERVER : INSTALL_READ_DENIED;
+            }
+        }
+    }
+
     private boolean hasDirectAccess(int uid, Source source, Uri uri, int modes) {
         if (uid < 0 || (modes & ACCESS) == 0) return false;
         if (uid == source.uid()) return true;
@@ -760,6 +799,15 @@ public final class UriGrants {
         if (grant != null) publish(owner, List.of(grant));
     }
 
+    List<Grant> prepareClipboard(int uid, String target, List<Uri> uris) {
+        List<Grant> result = new ArrayList<>();
+        for (Uri uri : uris) {
+            Grant grant = prepare(uid, target, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, 0, 0);
+            if (grant != null) result.add(grant);
+        }
+        return result;
+    }
+
     List<Grant> prepareIntent(int uid, String target, Intent root) {
         List<Grant> result = new ArrayList<>();
         if (root == null) return result;
@@ -786,6 +834,65 @@ public final class UriGrants {
             }
         }
         return result;
+    }
+
+    /**
+     * UriGrantsManagerService.enforceRequireContentUriPermissionFromCaller*: an Activity
+     * that declares {@code android:requireContentUriPermissionFromCaller} is started only
+     * when its caller itself holds the declared access (its own provider, a provider
+     * permission or a URI grant) to every content URI the Intent carries: EXTRA_STREAM,
+     * data and ClipData, recursing into ClipData Intents with the top-level grant flags,
+     * whether or not the Intent has grant flags. {@code caller} null means the system.
+     */
+    void enforceRequiredContentUriPermission(ApkPackage caller, int required, Intent root) {
+        if (root == null || caller == null || required == android.content.pm.ActivityInfo.CONTENT_URI_PERMISSION_NONE
+                || (!android.content.pm.ActivityInfo.isRequiredContentUriPermissionRead(required)
+                        && !android.content.pm.ActivityInfo.isRequiredContentUriPermissionWrite(required))) return;
+        int prefix = root.getFlags() & Intent.FLAG_GRANT_PREFIX_URI_PERMISSION;
+        Set<Intent> seen = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        java.util.ArrayDeque<Intent> pending = new java.util.ArrayDeque<>();
+        pending.add(root);
+        while (!pending.isEmpty()) {
+            Intent intent = pending.removeFirst();
+            if (!seen.add(intent)) continue;
+            try {
+                requireCallerAccess(caller, required, prefix,
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class));
+            } catch (android.os.BadParcelableException malformed) {
+                SystemServer.log("requireContentUriPermissionFromCaller: malformed EXTRA_STREAM URI");
+            }
+            try {
+                ArrayList<Uri> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class);
+                if (streams != null) {
+                    for (Uri uri : streams) requireCallerAccess(caller, required, prefix, uri);
+                }
+            } catch (android.os.BadParcelableException malformed) {
+                SystemServer.log("requireContentUriPermissionFromCaller: malformed EXTRA_STREAM list");
+            }
+            requireCallerAccess(caller, required, prefix, intent.getData());
+            android.content.ClipData clip = intent.getClipData();
+            if (clip == null) continue;
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                android.content.ClipData.Item item = clip.getItemAt(i);
+                if (item.getUri() != null) requireCallerAccess(caller, required, prefix, item.getUri());
+                else if (item.getIntent() != null) pending.add(item.getIntent());
+            }
+        }
+    }
+
+    private void requireCallerAccess(ApkPackage caller, int required, int prefix, Uri uri) {
+        if (uri == null || !"content".equals(uri.getScheme())) return;
+        boolean read = !android.content.pm.ActivityInfo.isRequiredContentUriPermissionRead(required)
+                || canAccessForCaller(caller, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION | prefix, 0);
+        boolean write = !android.content.pm.ActivityInfo.isRequiredContentUriPermissionWrite(required)
+                || canAccessForCaller(caller, uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION | prefix, 0);
+        boolean allowed = required == android.content.pm.ActivityInfo.CONTENT_URI_PERMISSION_READ_OR_WRITE
+                ? read || write : read && write;
+        if (!allowed) {
+            throw new SecurityException("You can't launch this activity because you don't have the required "
+                    + android.content.pm.ActivityInfo.requiredContentUriPermissionToShortString(required)
+                    + " access to " + uri);
+        }
     }
 
     void publish(IBinder owner, List<Grant> grants) {
@@ -839,6 +946,21 @@ public final class UriGrants {
                     if (owner != null) mOwned.computeIfAbsent(owner, unused -> new HashSet<>()).add(permission);
                 }
             }
+        }
+    }
+
+    /**
+     * Moves a published batch from a staging owner to its final owner (an activity token).
+     * It takes only this table's monitor, so the activity service calls it under its own
+     * (lock order: the activity monitor, then this); publication validated the batch.
+     */
+    synchronized void transferOwner(IBinder from, IBinder to) {
+        if (from == null || to == null || from == to) return;
+        Set<Permission> permissions = mOwned.remove(from);
+        if (permissions == null) return;
+        for (Permission permission : permissions) {
+            permission.modes.transferOwner(from, to);
+            if (permission.modes.ownedBy(to)) mOwned.computeIfAbsent(to, unused -> new HashSet<>()).add(permission);
         }
     }
 

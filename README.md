@@ -7,8 +7,8 @@
 **Run Android apps on Windows as native Windows processes — no emulator, no virtual machine.**
 
 Gesher (Hebrew: *bridge*) is to Android what Wine is to Windows: a compatibility
-layer. Double-click an `.apk`, and the app runs in an ordinary window, at native
-speed, with no hidden VM and no Android image to boot.
+layer. Double-click an `.apk`, confirm the install, open it, and the app runs in an ordinary
+window, at native speed, with no hidden VM and no Android image to boot.
 
 > **Release: v0.1.0** — Native execution of Android applications on Windows with ART JIT, HWUI/Direct3D acceleration, WASAPI audio, Camera/Location subsystems, microG GMS stubs, ARM64-to-x64 binary translation, and seamless desktop integration.
 > See the [architecture overview](docs/architecture.md).
@@ -148,7 +148,10 @@ Outputs include:
   produced separately by the CI `package` job after supplier verification.
 
 Tests: `tests/build-test-apps.sh out/test-apps` (needs a JDK), then
-`tests/windows/run-tests.ps1` on Windows.
+`tests/windows/run-tests.ps1` on Windows. A failed check runs once more, at most
+three retries per run (`GESHER_CHECK_RETRIES`; `0` turns retrying off); a check
+that passes only on its retry is reported as intermittent (a `RETRY` line, a
+workflow warning and a list at the end of the run), never as an ordinary pass.
 
 ## Updates
 
@@ -168,8 +171,8 @@ Third-party components remain under their respective licenses.
 ## בעברית
 
 ‏**גשר** מריץ אפליקציות אנדרואיד על Windows כתוכנות רגילות, בלי אמולטור ובלי
-מכונה וירטואלית. המטרה היא כלי קל שפותח קובצי ‎`.apk` בלחיצה כפולה ומכבד את
-הסינון שמותקן במחשב.
+מכונה וירטואלית. המטרה היא כלי קל שמתקין קובצי ‎`.apk` בלחיצה כפולה (אחרי אישור
+ההתקנה) ומכבד את הסינון שמותקן במחשב.
 
 גרסה **v0.1.0** כוללת מנוע ART עם JIT, האצת חומרה HWUI/Direct3D, סאונד WASAPI, תמיכת מצלמה ומיקום, שירותי microG GMS, תרגום ספריות ARM64, ושילוב מלא בשולחן העבודה של Windows.
 

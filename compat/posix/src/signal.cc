@@ -1,15 +1,17 @@
 // gesher-base: Linux signal API on Windows.
 //
 // Pending storage and synchronous waits are implemented here. sigsuspend
-// supports ordinary one-argument handlers. Delivery needing an asynchronous
-// machine frame/alternate stack or local job-control stop fails with ENOSYS,
-// without consuming the pending record. See the capability notes in
+// supports ordinary one-argument handlers, on the alternate signal stack for
+// SA_ONSTACK (gesher/signal_stack.h). Delivery needing an asynchronous
+// machine frame or local job-control stop fails with ENOSYS, without
+// consuming the pending record. See the capability notes in
 // docs/research/realtime-signals-2026-11-17.md.
 // Synchronous Windows exceptions are handled separately in fault_signals.cc.
 
 #include <signal.h>
 #include <sys/resource.h>
 #include <gesher/pending_signals.h>
+#include <gesher/signal_stack.h>
 
 #include <errno.h>
 #include <windows.h>
@@ -39,6 +41,9 @@ typedef void* pthread_t;
 #include <mutex>
 #include <new>
 #include <gesher/fork.h>
+#include <gesher/robust_futex.h>
+
+#include "internal.h"
 
 // The underlying winpthreads functions; callers use the POSIX adapters.
 #undef pthread_create
@@ -65,7 +70,10 @@ State& state() {
   return *s;
 }
 
-thread_local stack_t alt_stack = {nullptr, SS_DISABLE, 0};
+thread_local gesher::signals::AltStack alt_stack;
+
+// The calling code's stack pointer, near enough for "on the alternate stack".
+uintptr_t StackPointer() { return reinterpret_cast<uintptr_t>(__builtin_frame_address(0)); }
 
 // The registry owns no thread references. Each registered queue is linked
 // until that thread exits, even if the thread is detached or cancelled.
@@ -255,6 +263,13 @@ int Send(pid_t pid, int signum, int code, const union sigval* value, bool to_thr
     return gesher_kill_other(pid, signum);
   }
   if (signum == 0) return 0;
+  // SIGKILL ends this process without waiting for a signal consumer or
+  // running exit handlers. Keep the status encoding used by the parent.
+  if (signum == SIGKILL) {
+    gesher::RobustListProcessExit(gesher::SignalExitCode(signum));  // as the kernel's exit walks them
+    TerminateProcess(GetCurrentProcess(), gesher::SignalExitCode(signum));
+    return gesher::FailWithLastError();
+  }
   auto& own = CurrentPending();
   State& s = state();
   {
@@ -270,26 +285,24 @@ int Send(pid_t pid, int signum, int code, const union sigval* value, bool to_thr
   return 0;
 }
 
-// Takes the lowest pending signal in `set`, waiting until `deadline` (none:
-// forever). Returns the signal, or -1 with errno EAGAIN when it times out.
+// Takes an eligible thread signal before taking a shared process signal.
+// Waits until `deadline` (none: forever) and reports EAGAIN on timeout.
 int Take(const sigset_t* set, siginfo_t* info,
          const std::chrono::steady_clock::time_point* deadline) {
   State& s = state();
   auto& own = CurrentPending().pending;
+  const sigset_t requested = *set;
   std::unique_lock<std::mutex> guard(s.lock);
-  auto ready = [&] { return ((own.Mask() | s.pending.Mask()) & *set) != 0; };
+  auto ready = [&] { return ((own.Mask() | s.pending.Mask()) & requested) != 0; };
   if (deadline == nullptr) {
     s.sent.wait(guard, ready);
   } else if (!s.sent.wait_until(guard, *deadline, ready)) {
     return errno = EAGAIN, -1;
   }
-  for (int signum = 1; signum <= kMaxSignal; ++signum) {
-    if (((own.Mask() | s.pending.Mask()) & *set & Bit(signum)) != 0) {
-      PopSignalLocked((own.Mask() & Bit(signum)) != 0 ? own : s.pending, signum, info);
-      return signum;
-    }
-  }
-  return errno = EAGAIN, -1;  // not reached: ready() held
+  auto& queue = (own.Mask() & requested) != 0 ? own : s.pending;
+  const int signum = gesher::signals::NextPendingSignal(queue.Mask() & requested);
+  PopSignalLocked(queue, signum, info);
+  return signum;
 }
 
 }  // namespace
@@ -392,14 +405,20 @@ __attribute__((weak)) int sigprocmask(int how, const sigset_t* set, sigset_t* ol
   return gesher_sigprocmask_raw(how, set, oldset);
 }
 
+// Linux's contract (gesher/signal_stack.h): SS_ONSTACK while the caller
+// runs on the stack, and EPERM for a change then; SS_DISABLE; EINVAL for
+// other flags; ENOMEM below MINSIGSTKSZ. The old value is written only on
+// success.
 int sigaltstack(const stack_t* ss, stack_t* old_ss) {
-  if (old_ss != nullptr) *old_ss = alt_stack;
+  gesher_signal_stack_fixup();
+  const bool on = alt_stack.On(StackPointer());
+  stack_t old;
+  alt_stack.Report(on, &old);
   if (ss != nullptr) {
-    if ((ss->ss_flags & SS_DISABLE) == 0 && ss->ss_size < MINSIGSTKSZ) {
-      return errno = ENOMEM, -1;
-    }
-    alt_stack = *ss;
+    const int error = alt_stack.Set(on, *ss, MINSIGSTKSZ);
+    if (error != 0) return errno = error, -1;
   }
+  if (old_ss != nullptr) *old_ss = old;
   return 0;
 }
 
@@ -416,7 +435,7 @@ int kill(pid_t pid, int sig) { return Send(pid, sig, SI_USER, nullptr); }
 int tgkill(pid_t tgid, pid_t tid, int sig) {
   if (sig != 0 && !Valid(sig)) return errno = EINVAL, -1;
   if (tgid <= 0 || tid <= 0) return errno = EINVAL, -1;
-  if (tgid != getpid() || tid != static_cast<pid_t>(GetCurrentThreadId()))
+  if (tgid != getpid() || tid != gettid())
     return errno = ENOSYS, -1;
   return Send(tgid, sig, SI_TKILL, nullptr, true);
 }
@@ -497,6 +516,7 @@ int sigwait(const sigset_t* set, int* sig) {
 int sigsuspend(const sigset_t* mask) {
   if (mask == nullptr) return errno = EFAULT, -1;
 
+  gesher_signal_stack_fixup();
   auto& local = CurrentPending();
   sigset_t temp_mask = *mask & ~(Bit(SIGKILL) | Bit(SIGSTOP));
   sigset_t unmasked = ~temp_mask;
@@ -512,17 +532,11 @@ int sigsuspend(const sigset_t* mask) {
   int delivered_sig = 0;
 
   for (;;) {
-    int candidate = 0;
-    for (int signum = 1; signum <= kMaxSignal; ++signum) {
-      if (((own.Mask() | s.pending.Mask()) & unmasked & Bit(signum)) != 0) {
-        candidate = signum;
-        break;
-      }
-    }
-
-    if (candidate != 0) {
+    auto& queue = (own.Mask() & unmasked) != 0 ? own : s.pending;
+    const uint64_t eligible = queue.Mask() & unmasked;
+    if (eligible != 0) {
+      const int candidate = gesher::signals::NextPendingSignal(eligible);
       struct sigaction act = s.actions[candidate];
-      auto& queue = (own.Mask() & Bit(candidate)) != 0 ? own : s.pending;
       // Check if signal action is to ignore
       if (act.sa_handler == SIG_IGN ||
           (act.sa_handler == SIG_DFL &&
@@ -543,13 +557,15 @@ int sigsuspend(const sigset_t* mask) {
         local.mask = old_mask;
         guard.unlock();
         // A forked child ends as a signal kills it (gesher/fork.h).
-        if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), gesher::SignalExitCode(candidate));
-        ExitProcess(128 + static_cast<UINT>(candidate));
+        const bool forked = gesher::InForkedChild();
+        const DWORD status = forked ? gesher::SignalExitCode(candidate) : 128 + static_cast<UINT>(candidate);
+        gesher::RobustListProcessExit(status);
+        if (forked) TerminateProcess(GetCurrentProcess(), status);
+        ExitProcess(status);
       }
 
       // Action is a user-defined handler
-      if ((act.sa_flags & SA_SIGINFO) != 0 ||
-          ((act.sa_flags & SA_ONSTACK) != 0 && (alt_stack.ss_flags & SS_DISABLE) == 0)) {
+      if ((act.sa_flags & SA_SIGINFO) != 0) {
         local.mask = old_mask;
         return errno = ENOSYS, -1;
       }
@@ -575,7 +591,30 @@ int sigsuspend(const sigset_t* mask) {
   if (delivered_act.sa_handler != nullptr &&
       delivered_act.sa_handler != SIG_DFL &&
       delivered_act.sa_handler != SIG_IGN) {
-    delivered_act.sa_handler(delivered_sig);
+    // As the kernel builds the frame: on the alternate stack for SA_ONSTACK
+    // unless this thread already runs on it (a nested delivery stays there).
+    const uintptr_t sp = StackPointer();
+    const uintptr_t top =
+        alt_stack.DeliveryTop((delivered_act.sa_flags & SA_ONSTACK) != 0, alt_stack.On(sp));
+    gesher::signals::SavedAltStack saved;
+    saved.Save(&alt_stack, static_cast<stack_t*>(nullptr));
+    if (top != 0) {
+      struct Call {
+        void (*handler)(int);
+        int sig;
+      } call{delivered_act.sa_handler, delivered_sig};
+      gesher_call_on_stack(reinterpret_cast<void*>(saved.stack.sp), reinterpret_cast<void*>(top),
+                           [](void* raw) {
+        auto* c = static_cast<Call*>(raw);
+        c->handler(c->sig);
+      }, &call);
+    } else {
+      delivered_act.sa_handler(delivered_sig);
+    }
+    // sigreturn applies the saved stack again; the frame was on the
+    // alternate stack if the handler started there.
+    saved.Restore(&alt_stack, alt_stack.On(top != 0 ? top - 1 : sp),
+                  static_cast<const stack_t*>(nullptr), MINSIGSTKSZ);
   }
 
   guard.lock();
@@ -584,6 +623,103 @@ int sigsuspend(const sigset_t* mask) {
 }
 
 }  // extern "C"
+
+namespace gesher::signals {
+AltStack& ThreadAltStack() { return alt_stack; }
+}  // namespace gesher::signals
+
+namespace {
+// The thread's own TEB stack limits while gesher_call_on_stack runs a
+// function on another stack; `active` until they are back.
+struct OwnStackLimits {
+  bool active;
+  void* base;
+  void* limit;
+};
+thread_local OwnStackLimits own_stack_limits{false, nullptr, nullptr};
+}  // namespace
+
+void gesher::signals::OwnStackRange(uintptr_t* low, uintptr_t* high) {
+  ULONG_PTR deallocation = 0, base = 0;
+  GetCurrentThreadStackLimits(&deallocation, &base);  // DeallocationStack is unchanged
+  *low = deallocation;
+  *high = own_stack_limits.active ? reinterpret_cast<uintptr_t>(own_stack_limits.base) : base;
+}
+
+extern "C" void gesher_switch_stack(void* top, void (*fn)(void*), void* arg);
+
+extern "C" void gesher_call_on_stack(void* low, void* top, void (*fn)(void*), void* arg) {
+  NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+  void* const base = tib->StackBase;
+  void* const limit = tib->StackLimit;
+  const bool outer = !own_stack_limits.active;
+  if (outer) own_stack_limits = {true, base, limit};
+  // Both stacks: frames of either pass the frame-based dispatcher's bounds
+  // check, and the functions run on the other stack probe it as committed.
+  tib->StackBase = top > base ? top : base;
+  tib->StackLimit = low < limit ? low : limit;
+  gesher_switch_stack(top, fn, arg);
+  tib->StackBase = base;
+  tib->StackLimit = limit;
+  if (outer) own_stack_limits.active = false;
+}
+
+extern "C" void gesher_signal_stack_fixup(void) {
+  if (!own_stack_limits.active) return;
+  // Left by a jump: back on the thread's own stack, its limits come back.
+  ULONG_PTR low = 0, high = 0;
+  GetCurrentThreadStackLimits(&low, &high);  // DeallocationStack is unchanged
+  const uintptr_t sp = StackPointer();
+  if (sp < low || sp >= reinterpret_cast<uintptr_t>(own_stack_limits.base)) return;
+  NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+  tib->StackBase = own_stack_limits.base;
+  tib->StackLimit = own_stack_limits.limit;
+  own_stack_limits.active = false;
+}
+
+// gesher_switch_stack(top, fn, arg): the switch itself. The frame pointer
+// keeps the caller's stack pointer, and the unwind information recovers it
+// from there, so unwinding from fn reaches the caller.
+#if defined(__x86_64__)
+asm(".text\n"
+    ".globl gesher_switch_stack\n"
+    ".p2align 4\n"
+    ".seh_proc gesher_switch_stack\n"
+    "gesher_switch_stack:\n"
+    "  pushq %rbp\n"
+    "  .seh_pushreg %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  .seh_setframe %rbp, 0\n"
+    "  .seh_endprologue\n"
+    "  andq $-16, %rcx\n"
+    "  movq %rcx, %rsp\n"
+    "  subq $32, %rsp\n"  // the callee's home area; rsp stays 16-aligned at the call
+    "  movq %r8, %rcx\n"
+    "  callq *%rdx\n"
+    "  leaq 0(%rbp), %rsp\n"
+    "  popq %rbp\n"
+    "  retq\n"
+    ".seh_endproc\n");
+#elif defined(__aarch64__)
+asm(".text\n"
+    ".globl gesher_switch_stack\n"
+    ".p2align 2\n"
+    ".seh_proc gesher_switch_stack\n"
+    "gesher_switch_stack:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  .seh_save_fplr_x 16\n"
+    "  mov x29, sp\n"
+    "  .seh_set_fp\n"
+    "  .seh_endprologue\n"
+    "  and x0, x0, #~15\n"
+    "  mov sp, x0\n"
+    "  mov x0, x2\n"
+    "  blr x1\n"
+    "  mov sp, x29\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".seh_endproc\n");
+#endif
 
 // fork (gesher/fork.h): gesher-base's signal state in a forked child.
 GESHER_FORK_LOCK(gesher::kForkOrderProcess, std::mutex, state().lock);

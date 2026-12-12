@@ -41,9 +41,11 @@ foreach ($variable in '$script:SpecialAccessLabels', '$script:SpecialAccessTimeo
     . ([scriptblock]::Create($assignments[0].Extent.Text))
 }
 
-# The switches the device can answer (SpecialAccess.KINDS), each with both translations.
+# The switches the device can answer (SpecialAccess.KINDS), each with both translations:
+# app-ops, then the Settings choices that are not app-ops (settings:).
 $expected = 'android:system_alert_window', 'android:request_install_packages',
-    'android:write_settings', 'android:get_usage_stats', 'android:manage_external_storage'
+    'android:write_settings', 'android:get_usage_stats', 'android:manage_external_storage',
+    'settings:ignore_battery_optimizations'
 Assert-Access ((@($script:SpecialAccessLabels.Keys) -join ',') -eq ($expected -join ',')) 'The panel knows exactly the device''s switches, in Settings'' order'
 $catalog = Get-Content -LiteralPath $UiMessagesPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $source = [IO.File]::ReadAllText([IO.Path]::GetFullPath(
@@ -52,8 +54,12 @@ foreach ($op in $expected) {
     $key = $script:SpecialAccessLabels[$op]
     $entry = $catalog.messages.$key
     Assert-Access ($null -ne $entry -and $entry.en -and $entry.he -and $entry.en -ne $entry.he) "Both languages label $op"
-    $constant = 'OPSTR_' + $op.Substring('android:'.Length).ToUpperInvariant()
-    Assert-Access ($source.Contains("AppOpsManager.$constant,")) "The device lists $op"
+    if ($op.StartsWith('android:')) {
+        $constant = 'OPSTR_' + $op.Substring('android:'.Length).ToUpperInvariant()
+        Assert-Access ($source.Contains("AppOpsManager.$constant,")) "The device lists $op"
+    } else {
+        Assert-Access ($source.Contains("= `"$op`";")) "The device names $op"
+    }
 }
 foreach ($key in 'cp_access_title', 'cp_access_unavailable', 'cp_access_failed', 'cp_access_loading', 'cp_access_fixed') {
     Assert-Access ($null -ne $catalog.messages.$key -and $catalog.messages.$key.he) "Both languages have $key"
@@ -73,9 +79,15 @@ $parsed = @(ConvertFrom-SpecialAccessOutput @(
     "special-access${tab}android:manage_media${tab}allowed${tab}extra",
     "xspecial-access${tab}android:manage_media${tab}allowed",
     "special-access${tab}android:request_install_packages${tab}allowed${tab}fixed",
+    "special-access${tab}settings:open_supported_links${tab}denied",
+    "special-access${tab}settings:unknown_choice${tab}allowed",
+    "special-access${tab}gesher:ignore_battery_optimizations${tab}allowed",
+    "special-access${tab}android:ignore_battery_optimizations${tab}allowed",
+    "special-access${tab}settings:ignore_battery_optimizations${tab}allowed",
     ''))
-Assert-Access ($parsed.Count -eq 4) "Only well-formed rows of known switches are read ($($parsed.Count))"
+Assert-Access ($parsed.Count -eq 5) "Only well-formed rows of known switches are read ($($parsed.Count))"
 Assert-Access (-not $parsed[0].Fixed -and $parsed[3].Op -eq 'android:request_install_packages' -and $parsed[3].Allowed -and $parsed[3].Fixed) 'A fixed switch is read as fixed'
+Assert-Access ($parsed[4].Op -eq 'settings:ignore_battery_optimizations' -and $parsed[4].Allowed -and -not $parsed[4].Fixed) 'The battery optimization choice, not an app-op, reads allowed'
 Assert-Access ($parsed[0].Op -eq 'android:get_usage_stats' -and $parsed[0].Allowed -eq $true) 'An allowed row reads allowed'
 Assert-Access ($parsed[1].Op -eq 'android:system_alert_window' -and $parsed[1].Allowed -eq $false) 'A denied row (CRLF) reads denied'
 
@@ -94,7 +106,8 @@ foreach ($bad in '', 'a', 'com', 'bad name.app', 'com.example.app;calc', 'com.ex
     Assert-Access ($null -eq (Set-AppSpecialAccess $bad 'android:get_usage_stats' $true)) "An invalid package is not changed: $bad"
 }
 foreach ($op in 'android:camera', 'android:get_usage_stats ', 'ANDROID:GET_USAGE_STATS', '', 'allow',
-        'android:manage_media') {
+        'android:manage_media', 'settings:camera', 'settings:open_supported_links', 'SETTINGS:IGNORE_BATTERY_OPTIMIZATIONS',
+        'android:open_supported_links', 'settings:ignore_battery_optimizations;calc') {
     Assert-Access ($null -eq (Set-AppSpecialAccess 'com.example.app' $op $true)) "An unknown switch is refused: '$op'"
     Assert-Access ($null -eq (Set-AppSpecialAccess 'com.example.app' $op $false)) "An unknown switch cannot be revoked through this interface: '$op'"
 }
@@ -265,7 +278,7 @@ if ($env:OS -eq 'Windows_NT' -and [Threading.Thread]::CurrentThread.ApartmentSta
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
     $uiAst = [System.Management.Automation.Language.Parser]::ParseFile([IO.Path]::GetFullPath(
         (Join-Path (Split-Path -Parent $PanelPath) 'gesher-ui.ps1')), [ref]$tokens, [ref]$parseErrors)
-    foreach ($pair in @(@($uiAst, 'Get-GesherText'), @($ast, 'Show-ModernConfirmDialog'))) {
+    foreach ($pair in @(@($uiAst, 'Get-GesherText'), @($ast, 'Show-ModernConfirmDialog'), @($ast, 'Initialize-PanelDeviceAdminControls'))) {
         $definition = $pair[0].Find({ param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $pair[1]
         }, $false)
@@ -277,7 +290,13 @@ if ($env:OS -eq 'Windows_NT' -and [Threading.Thread]::CurrentThread.ApartmentSta
     $flowDirection = 'LeftToRight'
     $script:Started = [Collections.Generic.List[string]]::new()
     $script:QueryAnswer = $null
-    function Start-PanelSpecialAccess([string[]] $arguments) {
+    $script:AdminAnswer = [PSCustomObject]@{ ExitCode = 0; Lines = @("device-admin`tinactive") }
+    $script:AdminRevocations = 0
+    function Start-PanelSpecialAccess([string[]] $arguments, [string] $command = 'special-access') {
+        if ($command -eq 'device-admin') {
+            if ($arguments.Count -eq 2) { $script:AdminRevocations++ }
+            return [PSCustomObject]@{ Polls = 0; Result = $script:AdminAnswer }
+        }
         $script:Started.Add(($arguments -join ' '))
         $result = if ($arguments.Count -eq 1) { $script:QueryAnswer }
             elseif ($arguments[1] -eq 'android:system_alert_window') { [PSCustomObject]@{ ExitCode = 1; Lines = @() } }
@@ -421,6 +440,43 @@ if ($env:OS -eq 'Windows_NT' -and [Threading.Thread]::CurrentThread.ApartmentSta
             Assert-Access ($script:Seen.Count -eq 0 -and $script:Seen.Error -eq (Get-GesherText 'cp_access_unavailable')) 'An unreadable device shows why, with no switch'
         } else {
             Assert-Access ($script:Seen.Panel -eq 'Collapsed' -and $script:Seen.Count -eq 0) 'An app requesting no special access shows no switch section'
+        }
+    }
+    # A real WPF button queries the host, submits one revocation, waits for its
+    # answer, and retains retry access on failure. Only the host process is scripted.
+    foreach ($succeeds in @($true, $false)) {
+        $script:AdminAnswer = [PSCustomObject]@{ ExitCode = 0; Lines = @("device-admin`tactive") }
+        $script:Seen = @{}
+        New-OwnerWindow
+        $before = $script:AdminRevocations
+        $null = Invoke-DialogProbe {
+            param($dialog)
+            $button = $dialog.FindName('BtnRevokeAdmin')
+            if ($script:Probe.Step -eq 0) {
+                if ($button.Visibility -ne 'Visible') { return $false }
+                $script:AdminAnswer = if ($succeeds) {
+                    [PSCustomObject]@{ ExitCode = 0; Lines = @("device-admin`tinactive") }
+                } else { [PSCustomObject]@{ ExitCode = 1; Lines = @() } }
+                $button.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Button]::ClickEvent))
+                $script:Seen.Disabled = -not $button.IsEnabled
+                $script:Seen.ClickTick = $script:Probe.Ticks
+                $script:Probe.Step = 1
+                return $false
+            }
+            if ($script:Probe.Ticks -lt $script:Seen.ClickTick + 24) { return $false }
+            $script:Seen.Button = [string]$button.Visibility
+            $script:Seen.Enabled = $button.IsEnabled
+            $script:Seen.Error = [string]$dialog.FindName('AdminStatus').Visibility
+            return $true
+        }
+        $null = Show-ModernConfirmDialog -Title 'Admin app' -Message 'Installed' -SpecialAccessPackage 'com.example.app' -CloseOnly
+        $window.Close()
+        Assert-Access ($null -eq $script:Probe.Failure) "Admin dialog probe: $($script:Probe.Failure)"
+        Assert-Access ($script:AdminRevocations -eq $before + 1 -and $script:Seen.Disabled) 'Revocation is submitted once and disabled while pending'
+        if ($succeeds) {
+            Assert-Access ($script:Seen.Button -eq 'Collapsed' -and $script:Seen.Error -eq 'Collapsed') "Successful revocation shows the host inactive result ($($script:Seen | ConvertTo-Json -Compress))"
+        } else {
+            Assert-Access ($script:Seen.Button -eq 'Visible' -and $script:Seen.Enabled -and $script:Seen.Error -eq 'Visible') 'Failed revocation retains retry and shows failure'
         }
     }
 } else {

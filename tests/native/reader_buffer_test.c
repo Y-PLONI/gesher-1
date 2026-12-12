@@ -17,13 +17,16 @@
 //   nativeFenceFd(): a native fence fd of the current EGL display (an
 //     EGL_SYNC_NATIVE_FENCE_ANDROID after glFlush), or -1.
 //
-// Only JNI and the NDK's AHardwareBuffer/EGL/GLES entry points, no libc.
+// Only JNI and the NDK's AHardwareBuffer/ANativeWindow/EGL/GLES entry points, no libc.
 #define EGL_EGLEXT_PROTOTYPES 1
 #define GL_GLEXT_PROTOTYPES 1
 #include <android/hardware_buffer.h>
 #include <android/hardware_buffer_jni.h>
+#include <android/native_window_jni.h>
+#include <errno.h>
 #include <jni.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -34,6 +37,32 @@ enum {
   kStatus, kWidth, kHeight, kFormat, kUsage, kSame, kImage, kIdLo, kIdHi, kUsageHi, kGl2d, kGlExt,
   kPixels
 };
+
+// Set a producer's dataspace and optionally post known RGBA pixels to the
+// actual SurfaceTexture queue using the public NDK entry points.
+JNIEXPORT jint JNICALL Java_gesher_SurfaceTextureGlTest_nativeTagProducer(
+    JNIEnv* env, jclass clazz, jobject surface, jint dataspace, jint rgba, jboolean post) {
+  (void)clazz;
+  ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+  if (window == NULL) return -EINVAL;
+  int result = ANativeWindow_setBuffersDataSpace(window, dataspace);
+  if (result == 0 && post) {
+    result = ANativeWindow_setBuffersGeometry(window, 0, 0, WINDOW_FORMAT_RGBA_8888);
+    ANativeWindow_Buffer buffer;
+    if (result == 0) result = ANativeWindow_lock(window, &buffer, NULL);
+    if (result == 0) {
+      uint32_t* pixels = buffer.bits;
+      for (int y = 0; y < buffer.height; y++) {
+        for (int x = 0; x < buffer.width; x++) {
+          pixels[(size_t)y * buffer.stride + x] = (uint32_t)rgba;
+        }
+      }
+      result = ANativeWindow_unlockAndPost(window);
+    }
+  }
+  ANativeWindow_release(window);
+  return result;
+}
 
 static unsigned pack(const unsigned char* px) {
   return (unsigned)px[0] | (unsigned)px[1] << 8 | (unsigned)px[2] << 16 | (unsigned)px[3] << 24;
@@ -212,6 +241,49 @@ JNIEXPORT jint JNICALL Java_gesher_ImageReaderPrivateTest_nativeInspect(
   }
   (*env)->SetIntArrayRegion(env, out, 0, kPixels + probe_count * 3, o);
   return o[kStatus];
+}
+
+JNIEXPORT jboolean JNICALL Java_gesher_ImageReaderPrivateTest_nativeCheckJavaBuffer(
+    JNIEnv* env, jclass clazz, jobject java_buffer, jint width, jint height, jint format,
+    jlong usage, jlong id) {
+  (void)clazz;
+  AHardwareBuffer_Desc expected = {
+      .width = (uint32_t)width, .height = (uint32_t)height, .layers = 1,
+      .format = (uint32_t)format, .usage = (uint64_t)usage,
+  };
+  AHardwareBuffer* buffer = AHardwareBuffer_fromHardwareBuffer(env, java_buffer);
+  if (buffer == NULL || !AHardwareBuffer_isSupported(&expected)) return JNI_FALSE;
+  AHardwareBuffer_Desc actual;
+  AHardwareBuffer_describe(buffer, &actual);
+  uint64_t native_id = 0;
+  if (actual.width != expected.width || actual.height != expected.height ||
+      actual.layers != expected.layers || actual.format != expected.format ||
+      actual.usage != expected.usage || AHardwareBuffer_getId(buffer, &native_id) != 0 ||
+      native_id != (uint64_t)id) {
+    return JNI_FALSE;
+  }
+
+  jclass type = (*env)->GetObjectClass(env, java_buffer);
+  if (type == NULL) return JNI_FALSE;
+  jmethodID close = (*env)->GetMethodID(env, type, "close", "()V");
+  (*env)->DeleteLocalRef(env, type);
+  if (close == NULL) return JNI_FALSE;
+  AHardwareBuffer_acquire(buffer);
+  (*env)->CallVoidMethod(env, java_buffer, close);
+
+  int ok = 0;
+  void* bytes = NULL;
+  if (!(*env)->ExceptionCheck(env) && AHardwareBuffer_fromHardwareBuffer(env, java_buffer) == NULL &&
+      AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &bytes) == 0) {
+    ((unsigned char*)bytes)[0] = 0x6d;
+    if (AHardwareBuffer_unlock(buffer, NULL) == 0 &&
+        AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &bytes) == 0) {
+      ok = ((const unsigned char*)bytes)[0] == 0x6d;
+      ok = AHardwareBuffer_unlock(buffer, NULL) == 0 && ok;
+    }
+  }
+  AHardwareBuffer_release(buffer);
+  return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL Java_gesher_ImageReaderPrivateTest_nativeFenceFd(JNIEnv* env, jclass clazz) {

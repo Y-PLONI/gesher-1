@@ -21,7 +21,7 @@ def uleb(value):
     return bytes(result + bytes([value]))
 
 
-def classfile(name="sample/AChild", parent="sample/ZParent", members=(), interfaces=()):
+def classfile(name="sample/AChild", parent="sample/ZParent", members=(), interfaces=(), constants=None):
     cp = []
     def text(value):
         value = value.encode("utf-8")
@@ -36,12 +36,48 @@ def classfile(name="sample/AChild", parent="sample/ZParent", members=(), interfa
     fields, methods = [], []
     for kind, member, desc, flags in members:
         target = fields if kind == "field" else methods
-        target.append(struct.pack(">HHHH", flags, text(member), text(desc), 0))
+        name_index, desc_index = text(member), text(desc)
+        if member in (constants or {}):
+            tag, raw = constants[member]
+            if tag == 8:
+                raw = struct.pack(">H", text(raw))
+            cp.append(bytes([tag]) + raw)
+            value_index = len(cp)
+            if tag in (5, 6):
+                cp.append(b"")
+            target.append(struct.pack(">HHHHHIH", flags, name_index, desc_index, 1, text("ConstantValue"), 2, value_index))
+        else:
+            target.append(struct.pack(">HHHH", flags, name_index, desc_index, 0))
     return (b"\xca\xfe\xba\xbe" + struct.pack(">HHH", 0, 52, len(cp) + 1) + b"".join(cp)
             + struct.pack(">HHHH", 1, this, sup, len(parents))
             + b"".join(struct.pack(">H", value) for value in parents)
             + struct.pack(">H", len(fields)) + b"".join(fields)
             + struct.pack(">H", len(methods)) + b"".join(methods) + b"\x00\x00")
+
+
+class ClassConstantTests(unittest.TestCase):
+    def test_decodes_exposed_constants_using_declared_type(self):
+        exported = audit.PUBLIC | audit.STATIC | audit.FINAL
+        protected = audit.PROTECTED | audit.STATIC | audit.FINAL
+        private = audit.PRIVATE | audit.STATIC | audit.FINAL
+        data = classfile(members=(("field", "INT", "I", exported), ("field", "LONG", "J", protected),
+                                  ("field", "STR", "Ljava/lang/String;", exported),
+                                  ("field", "FLOAT", "F", exported), ("field", "DOUBLE", "D", exported),
+                                  ("field", "PRIVATE", "I", private), ("field", "DYNAMIC", "I", exported)),
+                         constants={"INT": (3, struct.pack(">i", -10)), "LONG": (5, struct.pack(">q", -(1 << 60))),
+                                    "STR": (8, "sample π"), "FLOAT": (4, bytes.fromhex("80000000")),
+                                    "DOUBLE": (6, bytes.fromhex("7ff8000000000001")), "PRIVATE": (3, bytes(4))})
+        self.assertEqual(audit.class_members(data).constant_values, {})
+        values = audit.class_members(data, include_constants=True).constant_values
+        self.assertEqual(values, {("field", "INT", "I"): -10, ("field", "LONG", "J"): str(-(1 << 60)),
+                                  ("field", "STR", "Ljava/lang/String;"): "sample π", ("field", "FLOAT", "F"): "0x80000000",
+                                  ("field", "DOUBLE", "D"): "0x7ff8000000000001"})
+
+    def test_rejects_constant_pool_tag_mismatch_in_measured_fields(self):
+        flags = audit.PUBLIC | audit.STATIC | audit.FINAL
+        data = classfile(members=(("field", "VALUE", "I", flags),), constants={"VALUE": (4, bytes(4))})
+        with self.assertRaisesRegex(audit.InvalidInput, "invalid_constant_value_pool_entry"):
+            audit.class_members(data, include_constants=True)
 
 
 def fix_dex(data):
@@ -281,6 +317,58 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual(result["status"], "unresolved_hierarchy")
         self.assertEqual(result["unresolved_parent_count"], 1)
 
+    def test_boot_ancestry_and_descriptor_types_cannot_use_child(self):
+        field = ("field", "f", "Lsample/Type;", 1)
+        boot = {"Boot": model("Boot", (field,), parent="ChildParent")}
+        available = dict(boot)
+        available.update({"Child": model("Child", parent="Boot"),
+                          "ChildParent": model("ChildParent", (("method", "m", "()V", 1),)),
+                          "sample.Type": model("sample.Type")})
+        resolver = audit.Resolver(available, boot)
+        self.assertEqual(resolver.lookup("Child", ("method", "m", "()V")), ([], True))
+        self.assertEqual(resolver.ancestry("Child"), ({"Child", "Boot"}, {"ChildParent"}))
+        result = audit.compare_member(available["Child"], audit.Member(*field), available,
+                                      resolver, {"Child"})
+        self.assertEqual(result["location"], "inherited")
+        self.assertEqual(result["descriptor_types_absent_from_defining_loader"], ["sample.Type"])
+
+    def test_child_only_declaring_class_keeps_defining_dex_and_boot_first_order(self):
+        present = (("method", "inherited", "()V", 1),)
+        shadowed = (("method", "shadowed", "()V", 1),)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk, boot, first, last = [root / name for name in
+                                      ("android.jar", "framework.jar", "library.jar", "later.jar")]
+            with zipfile.ZipFile(sdk, "w") as archive:
+                archive.writestr("sample/AChild.class", classfile(members=present + shadowed))
+            with zipfile.ZipFile(boot, "w") as archive:
+                archive.writestr("classes.dex", dex([("sample.ZParent", None, (), 1, present)]))
+            with zipfile.ZipFile(first, "w") as archive:
+                archive.writestr("classes.dex", dex([("sample.ZParent", None, (), 1, shadowed)]))
+                archive.writestr("classes2.dex", dex([("sample.AChild", "sample.ZParent", (), 1, ())]))
+            with zipfile.ZipFile(last, "w") as archive:
+                archive.writestr("classes.dex", dex([("sample.AChild", "sample.ZParent", (), 1, shadowed)]))
+            report, rows = audit.inventory(sdk, [boot], loader_jars=[first, last], loader_name="library")
+            inherited, blocked = rows
+            self.assertEqual(inherited["installed"], {"status": "declaring_class_absent"})
+            self.assertEqual(inherited["installed_child"]["status"], "exact_descriptor_present")
+            self.assertEqual(inherited["definition_sources"]["installed_child"], {
+                "declaring": {"source_id": "loader-01", "dex_entry": "classes2.dex"},
+                "resolved": [{"owner": "<non-sdk declaration>", "source_id": "boot-01", "dex_entry": "classes.dex"}]})
+            self.assertEqual(blocked["installed_child"]["status"], "absent_from_present_class")
+            self.assertEqual(blocked["definition_sources"]["installed_child"]["resolved"], [])
+            self.assertEqual(report["loader_profiles"]["installed_child"], {
+                "name": "library", "parent": "installed", "ordered_source_ids": ["loader-01", "loader-02"]})
+            self.assertEqual(report["comparisons"]["installed_child"]["duplicate_provider_groups"], [
+                {"selected_source_id": "boot-01", "skipped_source_id": "loader-01", "class_definitions": 1},
+                {"selected_source_id": "loader-01", "skipped_source_id": "loader-02", "class_definitions": 1}])
+
+    def test_child_profile_requires_name_and_ordered_inputs(self):
+        sdk, boot, library = Path("android.jar"), Path("framework.jar"), Path("library.jar")
+        for jars, name in (((), "library"), ([library], None), ([library], "../library"), ((), "")):
+            with self.subTest(jars=jars, name=name), self.assertRaisesRegex(audit.InvalidInput, "invalid_loader_profile"):
+                audit.inventory(sdk, [boot], loader_jars=jars, loader_name=name)
+
     def test_absent_class_separate_from_absent_member(self):
         cls = model("C")
         item = audit.Member("field","f","I",1)
@@ -341,6 +429,8 @@ class ResolutionTests(unittest.TestCase):
             report,rows = audit.inventory(sdk,[first,last],{"gesher-app.jar":candidate})
             self.assertEqual(rows[0]["candidate"]["status"],"absent_from_present_class")
             self.assertEqual(rows[0]["installed"],rows[0]["candidate"])
+            self.assertEqual(rows[0]["definition_sources"]["candidate"],
+                             rows[0]["definition_sources"]["installed"])
             groups = report["comparisons"]["candidate"]["duplicate_provider_groups"]
             self.assertEqual(groups,[{"selected_source_id":"boot-01","skipped_source_id":"candidate-02","class_definitions":1}])
 

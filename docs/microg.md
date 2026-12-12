@@ -97,16 +97,12 @@ To remove the three addon APK slots instead, stop the device and run the helper
 with `-Remove`. Both operations retain application and account data; neither is
 an account-data wipe. Clear any explicit `GESHER_MICROG_SPOOF` override before
 relying on the marker's disabled state. Without an installed real GMS package,
-Gesher retains its synthetic GMS/dummy-account compatibility path. Synthetic
-sign-in, token and push tests are separate from real microG/Google results.
-The synthetic package's data areas are where an installed package of that name
-has them (`$ANDROID_DATA/data/<package>`, `user_de/0/<package>`); Gesher never
-creates them. While they do not exist, another app's
-`createPackageContext(...).getSharedPreferences(...)` reads nothing and cannot
-commit, as with another package's private directory on Android, and nothing
-reaches `/data/data/...`, which on Windows is a folder at the root of the current
-drive. Data that a disabled microG left there is protected from other apps only
-as any installed package's data is (see ADR 0090).
+Gesher reports no Play services or Play Store package, no Google account and no
+token or push registration, as an Android device without them does (#335):
+client libraries see `SERVICE_MISSING`, `AccountManager.getAccountsByType`
+returns no `com.google` account and `getAuthToken` fails with
+`AuthenticatorException`. Sync settings apps stored for the Google account
+earlier versions reported (`user@gesher.local`) are removed at start.
 
 ## APK verification and certificate compatibility
 
@@ -587,11 +583,12 @@ measurements rather than claims about every later artifact.
 
 WebView provider creation is lazy so applications can disable WebView during
 Application initialization. The provider lock still arbitrates actual first use
-against disablement; suffix directories remain isolated and Windows aliases
-fail closed. The exact-launch CLI follows the retained process generation of
-the resolved activity, including named processes, instead of taking a sibling's
-result. The wire format distinguishes an unavailable result from a real
-MIN_VALUE exit; the existing native `-1` unknown-exit ambiguity remains.
+against disablement; suffix directories remain isolated, and a suffix that
+Windows would alias (case, a trailing dot) gets its own escaped directory. The
+exact-launch CLI follows the retained process generation of the resolved
+activity, including named processes, instead of taking a sibling's result.
+The wire format distinguishes an unavailable result from a real MIN_VALUE exit;
+the existing native `-1` unknown-exit ambiguity remains.
 
 A matching framework, application jar, native helpers and complete boot-image
 chain are required. The focused WebView and process tests loaded all five image
