@@ -1,242 +1,129 @@
-name: webview
+name: PR642 diagnostic only
 
-# android.webkit.WebView on Microsoft Edge WebView2 (docs/webview.md, ADR
-# 0041). The WebView2 probe (probes/webview: compat/webview's host without
-# Java) needs only llvm-mingw and the WebView2 SDK, so it builds in minutes;
-# with `apk`, the test app webapp.apk (tests/apps/webapp) is built too, from
-# the framework job's artifacts of the same run.
-#
-#   gh workflow run webview --ref <branch>
-#
-# ci.yml calls this workflow (apk: true) after its framework job; its
-# artifact "webview" (the probes, WebView2Loader.dll, webapp.apk) is
-# downloaded by the test and package jobs.
+# Temporary branch only. This registered path accepts one exact branch; it
+# supplies no canonical CI result and builds no replacement artifacts.
 on:
   push:
-    branches: ['wip/webview']
-    paths:
-      - 'compat/webview/**'
-      - 'probes/webview/**'
-      - 'cmake/webview2_sdk.cmake'
-      - '.github/workflows/webview.yml'
-  workflow_dispatch:
-  workflow_call:
-    inputs:
-      apk:
-        description: Build webapp.apk from the framework job's artifacts
-        type: boolean
-        default: false
-
-concurrency:
-  group: ${{ github.workflow }}-webview-${{ github.ref }}
-  cancel-in-progress: true
+    branches: [palmoni5/pr642-diagnostics-20261213]
 
 permissions:
   contents: read
   actions: read
 
-env:
-  LLVM_MINGW_TAG: "20261006"
-  LLVM_MINGW_NAME: llvm-mingw-20261006-ucrt-ubuntu-22.04-x86_64
+concurrency:
+  group: pr642-diagnostic-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      # The same toolchain cache as .github/actions/setup-build.
-      - name: Cache toolchain
-        id: toolchain
-        uses: actions/cache@v4
-        with:
-          path: ~/toolchain
-          key: ${{ env.LLVM_MINGW_NAME }}
-
-      - name: Fetch llvm-mingw
-        if: steps.toolchain.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/toolchain
-          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/$LLVM_MINGW_NAME.tar.xz" \
-            | tar -xJ -C ~/toolchain
-
-      - name: Install build tools
-        run: sudo apt-get install -y --no-install-recommends ninja-build
-
-      # Both loader variants; the static one is an experiment that may fail
-      # without failing the job (the step summary says how it went).
-      - name: Build the WebView2 probes
-        run: |
-          cmake -S probes/webview -B out-webview -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchain-llvm-mingw.cmake" \
-            -DLLVM_MINGW="$HOME/toolchain/$LLVM_MINGW_NAME" -DCMAKE_BUILD_TYPE=Release
-          set +e
-          ninja -C out-webview -k 0 > probe-build.log 2>&1
-          set -e
-          grep -E 'error|undefined|FAILED' probe-build.log | head -120 || true
-          {
-            echo "### WebView2 probes"
-            for exe in webview2_probe webview2_probe_dll; do
-              if [[ -f out-webview/$exe.exe ]]; then echo "- $exe.exe built"; else echo "- **$exe.exe failed**"; fi
-            done
-            echo
-            echo '```'
-            grep -E 'error|undefined symbol' probe-build.log | head -40 || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          test -f out-webview/webview2_probe_dll.exe
-
-      - name: Build native origin admission and its inert negative control
-        run: |
-          sdk_headers=(out-webview/webview2-sdk-*/build/native/include)
-          test "${#sdk_headers[@]}" -eq 1
-          python3 tools/test_webstorage_native_contracts.py \
-            --cxx "$HOME/toolchain/$LLVM_MINGW_NAME/bin/x86_64-w64-mingw32-clang++" \
-            --sdk-include "${sdk_headers[0]}" --output out-webview/webstorage_native_contracts.exe --no-run
-          python3 tools/test_webstorage_native_contracts.py \
-            --cxx "$HOME/toolchain/$LLVM_MINGW_NAME/bin/x86_64-w64-mingw32-clang++" \
-            --sdk-include "${sdk_headers[0]}" --output out-webview/webstorage_native_negative.exe --no-run --negative-control
-
-      - name: Build document script ordering and cancellation COM gate
-        run: |
-          sdk_headers=(out-webview/webview2-sdk-*/build/native/include)
-          test "${#sdk_headers[@]}" -eq 1
-          "$HOME/toolchain/$LLVM_MINGW_NAME/bin/x86_64-w64-mingw32-clang++" \
-            -std=c++20 -Wall -Werror -Wno-unused-parameter -UNDEBUG -static \
-            -I compat/webview -isystem compat/webview/include -isystem "${sdk_headers[0]}" \
-            tests/native/webview_document_script_test.cc compat/webview/webview2_loader.cc \
-            -lole32 -loleaut32 -luuid -lshlwapi -lurlmon -luser32 -lgdi32 -ladvapi32 -lbcrypt \
-            -o out-webview/webview_document_script_test.exe
-
-      - name: Collect the probes
-        run: |
-          mkdir -p dist-webview
-          cp out-webview/*.exe out-webview/WebView2Loader.dll dist-webview/
-          if [[ "${{ inputs.apk }}" != "true" ]]; then
-            cp -r out-webview/webview-auth-extension dist-webview/
-          fi
-          ls -la dist-webview
-
-      - name: Build agile content stream COM gate
-        run: |
-          "$HOME/toolchain/$LLVM_MINGW_NAME/bin/x86_64-w64-mingw32-clang++" \
-            -std=c++20 -Wall -Wextra -Werror -fno-exceptions -static \
-            tests/native/webview_owned_stream_test.cc -lole32 -luuid \
-            -o dist-webview/webview_owned_stream_test.exe
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Verify authentication worker lifecycle
-        run: node --test tests/webview/auth_worker.test.cjs
-
-      - uses: actions/setup-java@v4
-        if: inputs.apk
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Verify WebView darkening command ordering policy
-        if: inputs.apk
-        run: |
-          mkdir -p out-darkening-policy
-          javac -d out-darkening-policy app/java/com/gesher/app/webview/WebViewDarkening.java tests/webview-darkening/WebViewDarkeningTest.java
-          java -cp out-darkening-policy com.gesher.app.webview.WebViewDarkeningTest
-
-      - name: Verify WebView data directory names for every Android suffix
-        if: inputs.apk
-        run: |
-          mkdir -p out-data-directory-policy
-          javac -encoding UTF-8 -d out-data-directory-policy app/java/com/gesher/app/webview/WebViewDataDirectory.java tests/webview-data-directory/WebViewDataDirectoryTest.java
-          java -cp out-data-directory-policy com.gesher.app.webview.WebViewDataDirectoryTest
-
-      - name: Strict current framework-classes artifact
-        if: inputs.apk
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 tools/ci/artifact_receipt.py --name framework-classes --producer "framework" --producer-suffix --destination ci-suppliers/framework_classes
-          python3 tools/surface/assemble-artifacts.py --source ci-suppliers/framework_classes --destination fw-classes --ledger ci-owners-fw-classes.json --owner framework_classes
-
-      - name: Strict current framework artifact
-        if: inputs.apk
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 tools/ci/artifact_receipt.py --name framework --producer "framework" --producer-suffix --destination ci-suppliers/framework
-          python3 tools/surface/assemble-artifacts.py --source ci-suppliers/framework --destination fw --ledger ci-owners-fw.json --owner framework
-
-      - name: Build webapp.apk
-        if: inputs.apk
-        run: |
-          mkdir -p fw-classes/classes fw-classes/coremod
-          (cd fw-classes/classes && unzip -q ../framework-classes.zip)
-          (cd fw-classes/coremod && unzip -q ../coremod.zip)
-          tests/apps/webapp/build.sh dist-webview --framework-res fw/framework-res.apk \
-            --framework-classes fw-classes/classes --core-classes fw-classes/coremod
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: webview
-          path: dist-webview/
-
-      - name: Upload the build log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: webview-build-log
-          path: probe-build.log
-
-  # The probes alone, when this workflow runs on its own; ci.yml's test jobs
-  # run them with everything else (tests/windows/tracks/37-webview.ps1).
-  probe:
-    if: github.workflow == 'webview' && !cancelled()
-    needs: build
+  webview-diagnostic:
+    name: DIAGNOSTIC_ONLY WebView (${{ matrix.prefix }})
+    if: github.actor == 'palmoni5' && github.ref == 'refs/heads/palmoni5/pr642-diagnostics-20261213'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025]
-    runs-on: ${{ matrix.os }}
+        prefix: [baseline, current]
+    runs-on: windows-2022
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the diagnostic harness
+        uses: actions/checkout@v4
         with:
-          sparse-checkout: tests/windows/webview
+          ref: ${{ github.sha }}
+          path: diagnostic-harness
+          persist-credentials: false
+          sparse-checkout: |
+            tools/ci
+            tests/windows/webview
 
-      - uses: actions/download-artifact@v4
+      - name: Check out the unchanged original integration source
+        uses: actions/checkout@v4
         with:
-          name: webview
-          path: dist
+          ref: 1eca17f28418b420f9e667bfc1bead8418395723
+          path: source
+          fetch-depth: 2
+          persist-credentials: false
 
-      - name: WebView2 Runtime
-        shell: pwsh
-        run: pwsh -NoProfile -File tests/windows/webview/Runtime.ps1
-
-      - name: WebView2 probes
+      - name: Verify and assemble the exact historical supplier bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $code = 0
-          foreach ($exe in 'webview2_probe_dll', 'webview2_probe') {
-            if (-not (Test-Path "dist/$exe.exe")) { Write-Host "INFO  $exe.exe was not built"; continue }
-            Write-Host "== $exe"
-            $p = Start-Process "dist/$exe.exe" -NoNewWindow -PassThru -RedirectStandardOutput "$exe.log" -RedirectStandardError "$exe.err"
-            if (-not $p.WaitForExit(180000)) { $p.Kill($true); Write-Host "FAIL  $exe timed out"; $code = 1 }
-            Get-Content "$exe.log", "$exe.err" -ErrorAction SilentlyContinue | Out-Host
-            if ($p.ExitCode -ne 0) { Write-Host "FAIL  $exe exit $($p.ExitCode)"; $code = 1 }
-          }
-          exit $code
+          python diagnostic-harness/tools/ci/pr642_diagnostic_bundle.py --source-root source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Native WebView COM gates
+      - name: Run only the selected diagnostic WebView prefix
+        env:
+          GESHER_TRACE_TOAST_IDENTITY: '0'
+          GESHER_FONT_REGRESSION_SCOPE: functional-and-strict
         shell: pwsh
         run: |
-          foreach ($exe in 'webview_owned_stream_test', 'webview_document_script_test') {
-            if (-not (Test-Path "dist/$exe.exe")) { throw "$exe.exe is missing" }
-            $p = Start-Process "dist/$exe.exe" -NoNewWindow -PassThru
-            if (-not $p.WaitForExit(60000)) { $p.Kill($true); $p.WaitForExit(); throw "$exe timed out" }
-            if ($p.ExitCode -ne 0) { throw "$exe failed: $($p.ExitCode)" }
-          }
+          Write-Host 'DIAGNOSTIC_ONLY: this prefix does not qualify the PR or required gates'
+          $source = (Resolve-Path -LiteralPath source).Path
+          & ./diagnostic-harness/tools/ci/Invoke-Pr642WebViewDiagnostics.ps1 -SourceRoot $source -Prefix '${{ matrix.prefix }}'
+          exit $LASTEXITCODE
+
+      - name: Preserve diagnostic text and source identities
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr642-diagnostic-webview-${{ matrix.prefix }}-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            source/pr642-webview-${{ matrix.prefix }}/
+            source/pr642-source-proof.json
+            source/pr642-diagnostic-owners.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  native-diagnostic:
+    name: DIAGNOSTIC_ONLY Native (windows-2025)
+    if: github.actor == 'palmoni5' && github.ref == 'refs/heads/palmoni5/pr642-diagnostics-20261213'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Check out the diagnostic harness
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic-harness
+          persist-credentials: false
+          sparse-checkout: tools/ci
+
+      - name: Check out the unchanged original integration source
+        uses: actions/checkout@v4
+        with:
+          ref: 1eca17f28418b420f9e667bfc1bead8418395723
+          path: source
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify and assemble the exact historical supplier bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          python diagnostic-harness/tools/ci/pr642_diagnostic_bundle.py --source-root source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run the focused native diagnostic
+        shell: pwsh
+        run: |
+          Write-Host 'DIAGNOSTIC_ONLY: this observation does not qualify the PR or required gates'
+          $source = (Resolve-Path -LiteralPath source).Path
+          $runner = Join-Path $source 'tools/ci/Invoke-Pr642NativeDiagnostics.ps1'
+          if (Test-Path -LiteralPath $runner) { throw 'Diagnostic helper already exists in original source' }
+          Copy-Item -LiteralPath diagnostic-harness/tools/ci/Invoke-Pr642NativeDiagnostics.ps1 -Destination $runner
+          Set-Location -LiteralPath $source
+          & $runner -Dir (Join-Path $source 'dist') -EvidenceDirectory (Join-Path $source 'pr642-native') -ExpectedSourceSha '1eca17f28418b420f9e667bfc1bead8418395723'
+          exit $LASTEXITCODE
+
+      - name: Preserve diagnostic text and source identities
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr642-diagnostic-native-windows-2025-${{ github.run_id }}-a${{ github.run_attempt }}
+          path: |
+            source/pr642-native/
+            source/pr642-source-proof.json
+            source/pr642-diagnostic-owners.json
+          if-no-files-found: warn
+          retention-days: 7

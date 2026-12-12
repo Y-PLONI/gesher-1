@@ -28,7 +28,14 @@ public static class GesherWebTestServer {
   static readonly Dictionary<string, int> downloadRequests = new Dictionary<string, int>();
   static X509Certificate2 cert;
   public static volatile string Log = "";
+  static int authTraceSequence;
   static void Say(string s) { lock (typeof(GesherWebTestServer)) Log += s + "\n"; }
+
+  // Trace fixture phases without recording credentials or request bodies.
+  static void TraceAuth(int id, string method, string path, string phase, string detail) {
+    Say("TRACE auth-request=" + id + " at=" + DateTime.UtcNow.ToString("O")
+        + " method=" + method + " path=" + path + " phase=" + phase + " " + detail);
+  }
 
   public static string Start() {
     lock (downloadRequests) downloadRequests.Clear();
@@ -91,7 +98,10 @@ public static class GesherWebTestServer {
           if (string.IsNullOrEmpty(line)) return;
           string[] parts = line.Split(' ');
           string method = parts[0], path = parts.Length > 1 ? parts[1] : "/";
-          string auth = null; int length = 0;
+          int trace = path.StartsWith("/auth-download", StringComparison.Ordinal)
+              ? Interlocked.Increment(ref authTraceSequence) : 0;
+          if (trace != 0) TraceAuth(trace, method, path, "request-line", "");
+          string auth = null, expect = null, transferEncoding = null; int length = 0;
           string h;
           while (!string.IsNullOrEmpty(h = ReadLine(s))) {
             int colon = h.IndexOf(':');
@@ -99,9 +109,28 @@ public static class GesherWebTestServer {
             string name = h.Substring(0, colon).Trim().ToLowerInvariant(), value = h.Substring(colon + 1).Trim();
             if (name == "authorization") auth = value;
             if (name == "content-length") int.TryParse(value, out length);
+            if (name == "expect") expect = value;
+            if (name == "transfer-encoding") transferEncoding = value;
           }
+          if (trace != 0) TraceAuth(trace, method, path, "headers-complete",
+              "content-length=" + length + " expect=" + (expect ?? "<none>")
+              + " transfer-encoding=" + (transferEncoding ?? "<none>"));
           var body = new byte[length];
-          for (int read = 0; read < length;) { int n = s.Read(body, read, length - read); if (n <= 0) break; read += n; }
+          int read = 0, nextProgress = 1;
+          try {
+            for (; read < length;) {
+              int n = s.Read(body, read, length - read);
+              if (n <= 0) break;
+              read += n;
+              if (trace != 0 && read >= nextProgress) {
+                TraceAuth(trace, method, path, "body-progress", "received=" + read + " expected=" + length);
+                nextProgress = ((read / (1 << 20)) + 1) * (1 << 20);
+              }
+            }
+          } finally {
+            if (trace != 0) TraceAuth(trace, method, path, "body-end",
+                "received=" + read + " expected=" + length + " complete=" + (read == length));
+          }
           Say((tls ? "https " : "http ") + method + " " + path + (auth != null ? " (authorization)" : "") + (length > 0 ? (path == "/auth-download/largepost" ? " body_bytes " + length : " body " + Encoding.UTF8.GetString(body)) : ""));
           int status = 200; string extra = "", markup = ""; string title;
           string contentType = "text/html; charset=utf-8";
