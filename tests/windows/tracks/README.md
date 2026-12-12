@@ -1,13 +1,13 @@
-Checks of one line of work each, run by `run-tests.ps1` in its own scope
-(name order): `NN-<track>.ps1`, using `Check`, `RunDex`, `NoDrive`, `$Dir`,
+Checks of one line of work each, run by `run-tests.ps1` in its own scope:
+`NN-<track>.ps1`, using `Check`, `RunDex`, `NoDrive`, `$Dir`,
 `$root` and `$bcp` from there. Keeping them apart lets branches add checks
 without touching each other's lines.
 
 CI runs seven isolated shards on each of Windows 2022 and Windows 2025:
 
 - `native`: core libraries, POSIX, native libraries, processes, ARM64 and native networking.
-- `desktop`: graphics, fonts, input, windows, IME, RTL, locale, surfaces and process-helper controls.
-- `windowing`: ANGLE, popups, WebView, lifecycle and the windows3 and windows4 tracks.
+- `desktop`: graphics, fonts, surfaces and process-helper controls.
+- `windowing`: ANGLE, input, windows, popups, WebView, RTL, locale, lifecycle, the windows3 and windows4 tracks, and IME.
 - `services`: system services, shell, networking, device services, devices, Bluetooth, libcore I/O and the geocoder.
 - `contracts`: microG, web3, end-to-end, exec4, ptrace, browser, compatibility and system contract checks.
 - `media`: media, recording, native media formats, OpenSL, the muxer and NDK extractor and codec checks.
@@ -15,9 +15,14 @@ CI runs seven isolated shards on each of Windows 2022 and Windows 2025:
 
 `../test-shards.json` assigns every `.ps1` file in this directory to one owner.
 A new, missing or multiply assigned track fails preflight rather than silently
-losing coverage. Each shard preserves name order and runs the common VM/framework
-smoke checks. Tracks 30 and 32 also run in each shard to prepare the graphics
-helper and the actual system fonts. Shared process helpers are loaded from their
+losing coverage. Each shard runs the common VM/framework smoke checks and
+preserves name order except that `windowing` runs `35-ime.ps1` last. The IME
+track enables and activates a user-session input profile without restoring it
+and documents a possible ImeBroker stall on Windows Server 2022. Running
+it last isolates that input state from WebView and the other UI tracks while
+preserving the earlier `34-windows.ps1` prerequisite. Tracks 30 and 32 also run
+in each shard to prepare the graphics helper and the actual system fonts.
+Shared process helpers are loaded from their
 original function definitions without running their owner track's tests.
 
 ```powershell

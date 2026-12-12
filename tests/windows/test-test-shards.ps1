@@ -66,6 +66,19 @@ function Assert-TestShardMatrix($Contract, [string[]] $ExpectedShards) {
     }
   }
 }
+function Assert-WindowingTrackOrder([string[]] $Names) {
+  if (@($Names | Where-Object { $_ -eq '35-ime.ps1' }).Count -ne 1 -or
+      $Names[-1] -cne '35-ime.ps1') {
+    throw 'Windowing must run the session-changing IME track exactly once, last'
+  }
+  if (@($Names | Where-Object { $_ -eq '34-windows.ps1' }).Count -ne 1) {
+    throw 'Windowing IME requires the earlier windows track'
+  }
+  $earlier = @($Names | Where-Object { $_ -ne '35-ime.ps1' })
+  if (($earlier -join "`n") -cne (($earlier | Sort-Object) -join "`n")) {
+    throw 'Windowing must preserve name order before the final IME track'
+  }
+}
 Assert-TestShardMatrix $matrixContract $shards
 $runnerSet = (Get-Command (Join-Path $PSScriptRoot 'run-tests.ps1')).Parameters['Shard'].Attributes |
   Where-Object { $_ -is [Management.Automation.ValidateSetAttribute] }
@@ -74,7 +87,9 @@ $covered = @()
 foreach ($shard in $shards) {
   $plan = & $planner -Shard $shard
   $listed = @(& (Join-Path $PSHOME 'pwsh') -NoProfile -File "$PSScriptRoot/run-tests.ps1" unused -Shard $shard -ListTracks)
-  if ($LASTEXITCODE -ne 0 -or (Compare-Object $listed $plan.Tracks.Name)) { throw "Runner selection differs for $shard" }
+  if ($LASTEXITCODE -ne 0 -or $listed.Count -ne $plan.Tracks.Count -or
+      ($listed -join "`n") -cne ($plan.Tracks.Name -join "`n")) { throw "Runner selection or order differs for $shard" }
+  if ($shard -eq 'windowing') { Assert-WindowingTrackOrder $listed }
   $covered += $plan.Tracks.Name
   $availableFunctions = @{}
   foreach ($definition in $plan.Helpers) {
@@ -107,7 +122,8 @@ foreach ($shard in $shards) {
   }
   # These tracks consume runtime state, native types or evidence from earlier tracks.
   foreach ($pair in @(
-      @('30-graphics.ps1', '32-fonts.ps1'), @('34-windows.ps1', '49-locale.ps1'),
+      @('30-graphics.ps1', '32-fonts.ps1'), @('34-windows.ps1', '35-ime.ps1'),
+      @('34-windows.ps1', '49-locale.ps1'),
       @('34-windows.ps1', '81-locale2.ps1'), @('49-locale.ps1', '81-locale2.ps1'),
       @('52-surfaces.ps1', '80-surface-invalidation.ps1'), @('52-surfaces.ps1', '84-ci-processes.ps1'),
       @('41-native-activity.ps1', '47-arm64.ps1'), @('44-native2.ps1', '46-native3.ps1'),
@@ -140,6 +156,18 @@ function Reject([string] $Name, [scriptblock] $Action) {
   Write-Host "PASS  rejects $Name"
 }
 try {
+  $windowingNames = @((& $planner -Shard windowing).Tracks.Name)
+  Reject 'IME before later UI tracks' { Assert-WindowingTrackOrder @($windowingNames | Sort-Object) }
+  Reject 'missing IME track' { Assert-WindowingTrackOrder @($windowingNames | Where-Object { $_ -ne '35-ime.ps1' }) }
+  Reject 'duplicate IME track' { Assert-WindowingTrackOrder ($windowingNames + @('35-ime.ps1')) }
+  Reject 'missing IME prerequisite' { Assert-WindowingTrackOrder @($windowingNames | Where-Object { $_ -ne '34-windows.ps1' }) }
+  $reordered = @($windowingNames)
+  $inputIndex = $reordered.IndexOf('33-input.ps1')
+  $popupIndex = $reordered.IndexOf('36-popups.ps1')
+  $saved = $reordered[$inputIndex]
+  $reordered[$inputIndex] = $reordered[$popupIndex]
+  $reordered[$popupIndex] = $saved
+  Reject 'reordered earlier UI tracks' { Assert-WindowingTrackOrder $reordered }
   $changed = $contractJson | ConvertFrom-Json
   $changed.matrix = '[native]'
   Reject 'matrix bypasses the planner' { Assert-TestShardMatrix $changed $shards }
