@@ -67,6 +67,8 @@ public final class Services {
         final ActivityTaskManagerService atm;
         final ActivityManagerService am;
         final ClipboardService clipboard;
+        AccountManagerService accounts;
+        AppWidgetService widgets;
         final Map<String, IBinder> services;
 
         Created(PackageManagerService pm, ActivityTaskManagerService atm,
@@ -177,8 +179,9 @@ public final class Services {
                 new PowerManagerService(am)).asBinder());
         // DeviceIdleManager is also PowerExemptionManager's constructor dependency.
         // Register the real Binder stub in both in-process and system-server modes.
+        // Its user allowlist is the Control Center's battery optimization switch.
         services.put(Context.DEVICE_IDLE_CONTROLLER, StandIn.of(android.os.IDeviceIdleController.class,
-                new DeviceIdleController()).asBinder());
+                new DeviceIdleController(pm.powerAllowlist(), pm, am.callers())).asBinder());
         services.put(Context.THERMAL_SERVICE, StandIn.of(android.os.IThermalService.class,
                 new DeviceServices.ThermalService()).asBinder());
         services.put(Context.ALARM_SERVICE, StandIn.of(android.app.IAlarmManager.class,
@@ -192,9 +195,29 @@ public final class Services {
         services.put(Context.STATUS_BAR_SERVICE, StandIn.of(
                 com.android.internal.statusbar.IStatusBarService.class,
                 new StatusBarService(pm, atm)).asBinder());
+        // appwidget: App Widgets (docs/app-widgets.md, ADR 0098); hosts and widgets persist
+        // on the device, not in a single-process run.
+        AppWidgetService widgets = new AppWidgetService(pm,
+                AppWidgetService.serverEnvironment(am, atm, pm), persistentAccounts
+                        ? new java.io.File(android.os.Environment.getDataDirectory(), "system/appwidgets.xml")
+                        : null);
+        created.widgets = widgets;
+        pm.onPackageEvent(event -> {
+            android.net.Uri data = event.getData();
+            String name = data == null ? null : data.getSchemeSpecificPart();
+            if (name == null) return;
+            String action = event.getAction();
+            if (android.content.Intent.ACTION_PACKAGE_ADDED.equals(action)
+                    || android.content.Intent.ACTION_PACKAGE_CHANGED.equals(action)) {
+                widgets.packageChanged(name);
+            } else if (android.content.Intent.ACTION_PACKAGE_FULLY_REMOVED.equals(action)) {
+                widgets.packageRemoved(name);
+            }
+        });
+        atm.onActivityEnded(widgets::activityEnded);
+        am.setBoundWidgetPackages(widgets::hasBoundWidgets);
         services.put(Context.APPWIDGET_SERVICE, StandIn.of(
-                com.android.internal.appwidget.IAppWidgetService.class,
-                new DeviceServices.AppWidgetService()).asBinder());
+                com.android.internal.appwidget.IAppWidgetService.class, widgets).asBinder());
         // webviewupdate: the built-in WebView provider's package (WebView2, docs/webview.md).
         services.put(WebViewUpdateService.NAME, StandIn.of(android.webkit.IWebViewUpdateService.class,
                 new WebViewUpdateService(pm)).asBinder());
@@ -262,7 +285,7 @@ public final class Services {
         services.put(Context.COUNTRY_DETECTOR, StandIn.of(android.location.ICountryDetector.class,
                 new CountryDetectorService(WindowsCountry.create())).asBinder());
         services.put(com.gesher.net.IWindowsWifi.NAME,
-                new WifiService(am, atm, pm, () -> location.isLocationEnabledForUser(0)));
+                new WifiService(am, atm, pm, location::isLocationEnabled));
         // Bluetooth (docs/bluetooth.md): Windows' radio, its broadcasts and discovery. The
         // android.bluetooth classes run scans, GATT and sockets in the app's process.
         services.put(BluetoothManagerService.NAME, new BluetoothManagerService(am, pm));
@@ -301,10 +324,13 @@ public final class Services {
                         user(userId); return Configuration.GRAMMATICAL_GENDER_NOT_SPECIFIED;
                     }
                 }).asBinder());
-        // Accounts: a dummy Google account (microG / GMS compat) and apps' own, through
-        // their authenticators.
+        // Accounts: those an installed authenticator added (apps' own, microG's Google
+        // accounts), through their authenticators. Sync settings left for the Google
+        // account Gesher once reported without an authenticator are retired (#335).
         AccountManagerService accounts = new AccountManagerService(am, pm, persistentAccounts);
+        created.accounts = accounts;
         accounts.setSyncRetirement(sync::accountsRemoved);
+        accounts.retireSyntheticAccountResidue();
         services.put(Context.ACCOUNT_SERVICE, StandIn.of(android.accounts.IAccountManager.class,
                 accounts).asBinder());
         sync.start(accounts::syncableAccounts, accounts::canAccessAccount);
@@ -323,13 +349,15 @@ public final class Services {
         services.put(Context.STORAGE_STATS_SERVICE, StandIn.of(
                 android.app.usage.IStorageStatsManager.class,
                 new StorageStatsService(pm, atm::authenticatedPackageCodeForPid)).asBinder());
-        services.put(Context.DEVICE_POLICY_SERVICE, StandIn.of(
+        pm.deviceAdminPolicy().configure(atm::authenticatedPackageCodeForPid, persistentAccounts,
+                intent -> am.sendBroadcastFor(null, intent, null));
+        services.put(Context.DEVICE_POLICY_SERVICE, StandIn.ofStrictDefaults(
                 android.app.admin.IDevicePolicyManager.class,
-                new DeviceServices.DevicePolicyService()).asBinder());
+                pm.deviceAdminPolicy()).asBinder());
         // Telephony over the host's cellular modem, if Windows reported one at boot
         // (docs/telephony.md); without one, AOSP's no-phone answers.
         TelephonyService.Endpoints telephony = TelephonyService.create(pm, am,
-                () -> location.isLocationEnabledForUser(0));
+                location::isLocationEnabled);
         services.put(Context.TELEPHONY_SERVICE, StandIn.of(
                 com.android.internal.telephony.ITelephony.class, telephony.phone).asBinder());
         services.put("iphonesubinfo", StandIn.of(
@@ -372,6 +400,9 @@ public final class Services {
         services.put(Context.DOMAIN_VERIFICATION_SERVICE, StandIn.of(
                 android.content.pm.verify.domain.IDomainVerificationManager.class,
                 new DeviceServices.DomainVerificationService(pm)).asBinder());
+        // Load App Links state and verify installed packages' domains in the background. A
+        // standalone or fixture service set (transient package state) does not verify.
+        if (persistentAccounts) pm.domainVerifications().start();
         // Activity.requestPermissions asks it each permission's request state; without it
         // getSystemService(PermissionManager.class) is null and the request throws
         // NullPointerException (WhatsApp's phone number screen).
@@ -644,6 +675,14 @@ public final class Services {
             return path.canWrite() ? VolumeInfo.STATE_MOUNTED : VolumeInfo.STATE_MOUNTED_READ_ONLY;
         }
 
+        private static java.io.File canonicalFile(java.io.File path) {
+            try {
+                return path.getCanonicalFile();
+            } catch (java.io.IOException e) {
+                return path.getAbsoluteFile();
+            }
+        }
+
         @Override
         public DiskInfo[] getDisks() {
             // There are no Android-managed physical/adoptable disks. The framework
@@ -667,10 +706,13 @@ public final class Services {
         public VolumeInfo[] getVolumes(int flags) {
             // The two views refer to the same backing storage. Android also includes
             // a private internal volume even though it has no DiskInfo or fsUuid.
+            // StorageManager.getUuidForPath compares File.getCanonicalPath() against
+            // VolumeInfo.path, so canonicalize non-canonical ANDROID_DATA paths
+            // (such as Windows 8.3 short paths for non-ASCII profile directories).
             VolumeInfo internal = new VolumeInfo(VolumeInfo.ID_PRIVATE_INTERNAL,
                     VolumeInfo.TYPE_PRIVATE, null, null);
             internal.state = directoryState(mDataDirectory);
-            internal.path = mDataDirectory.getAbsolutePath();
+            internal.path = canonicalFile(mDataDirectory).getPath();
 
             VolumeInfo shared = new VolumeInfo(VolumeInfo.ID_EMULATED_INTERNAL + ";0",
                     VolumeInfo.TYPE_EMULATED, null, null);
@@ -680,9 +722,38 @@ public final class Services {
             shared.state = directoryState(sharedDirectory());
             // VolumeInfo appends the user ID in getPathForUser(); StorageVolume
             // below contains that final per-user path instead.
-            shared.path = mediaRoot().getAbsolutePath();
+            shared.path = canonicalFile(mediaRoot()).getPath();
             shared.internalPath = shared.path;
-            return new VolumeInfo[] {internal, shared};
+            PcStorageSettings pc = PcStorageSettings.load(mDataDirectory);
+            if (!pc.enabled()) {
+                return new VolumeInfo[] {internal, shared};
+            }
+            java.util.List<VolumeInfo> volumes = new java.util.ArrayList<>();
+            volumes.add(internal);
+            volumes.add(shared);
+            java.io.File userProfileDir = PcStorageSettings.userProfileDir();
+            if (userProfileDir != null && userProfileDir.isDirectory()) {
+                volumes.add(pcVolumeInfo("public:pc_user", "PC-USER", userProfileDir));
+            }
+            for (char drive : pc.drives()) {
+                java.io.File driveRoot = PcStorageSettings.driveRoot(drive);
+                if (driveRoot.isDirectory()) {
+                    volumes.add(pcVolumeInfo("public:pc_" + drive, "PC-" + drive, driveRoot));
+                }
+            }
+            return volumes.toArray(new VolumeInfo[0]);
+        }
+
+        private static VolumeInfo pcVolumeInfo(String id, String fsUuid, java.io.File backingDir) {
+            VolumeInfo volume = new VolumeInfo(id, VolumeInfo.TYPE_PUBLIC, null, null);
+            volume.fsUuid = fsUuid;
+            volume.mountUserId = 0;
+            volume.mountFlags = VolumeInfo.MOUNT_FLAG_VISIBLE_FOR_READ
+                    | VolumeInfo.MOUNT_FLAG_VISIBLE_FOR_WRITE;
+            volume.path = "/storage/" + fsUuid;
+            volume.internalPath = volume.path;
+            volume.state = directoryState(backingDir);
+            return volume;
         }
 
         @Override
@@ -779,13 +850,43 @@ public final class Services {
         @Override
         public StorageVolume[] getVolumeList(int userId, String callingPackage, int flags) {
             if (userId != 0) return new StorageVolume[0];
-            java.io.File path = sharedDirectory();
-            return new StorageVolume[] {new StorageVolume("emulated;" + userId, path, path,
+            java.io.File path = canonicalFile(sharedDirectory());
+            StorageVolume primary = new StorageVolume("emulated;" + userId, path, path,
                     "Internal shared storage", true /* primary */, false /* removable */,
                     true /* emulated */, false /* externallyManaged */,
                     false /* allowMassStorage */, 0 /* maxFileSize: no limit */,
                     android.os.UserHandle.of(userId), StorageManager.UUID_DEFAULT, null /* fsUuid */,
-                    VolumeInfo.getEnvironmentForState(directoryState(path)))};
+                    VolumeInfo.getEnvironmentForState(directoryState(path)));
+            PcStorageSettings pc = PcStorageSettings.load(mDataDirectory);
+            if (!pc.enabled()) {
+                return new StorageVolume[] {primary};
+            }
+            java.util.List<StorageVolume> volumes = new java.util.ArrayList<>();
+            volumes.add(primary);
+            java.io.File userProfileDir = PcStorageSettings.userProfileDir();
+            if (userProfileDir != null && userProfileDir.isDirectory()) {
+                volumes.add(pcStorageVolume(userId, "public:pc_user", "PC-USER",
+                        "PC User Files", userProfileDir));
+            }
+            for (char drive : pc.drives()) {
+                java.io.File driveRoot = PcStorageSettings.driveRoot(drive);
+                if (driveRoot.isDirectory()) {
+                    volumes.add(pcStorageVolume(userId, "public:pc_" + drive, "PC-" + drive,
+                            "PC Drive (" + drive + ":)", driveRoot));
+                }
+            }
+            return volumes.toArray(new StorageVolume[0]);
+        }
+
+        private static StorageVolume pcStorageVolume(int userId, String id, String fsUuid,
+                String description, java.io.File backingDir) {
+            java.io.File guestPath = new java.io.File("/storage/" + fsUuid);
+            return new StorageVolume(id, guestPath, guestPath, description,
+                    false /* primary */, true /* removable */, false /* emulated */,
+                    false /* externallyManaged */, false /* allowMassStorage */,
+                    0 /* maxFileSize: no limit */, android.os.UserHandle.of(userId),
+                    null /* uuid */, fsUuid,
+                    VolumeInfo.getEnvironmentForState(directoryState(backingDir)));
         }
 
         @Override

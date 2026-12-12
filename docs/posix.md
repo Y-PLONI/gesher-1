@@ -15,7 +15,7 @@ Phase 1 items closed by the posix track (branch `wip/posix`). Design:
 | /proc | `src/procfs.cc` | `/proc/self` (and `/proc/<own pid>`): `cmdline comm environ status stat statm maps mounts`, `fd/<n>` links, `map_files/<start>-<end>` links, `task/<tid>/{comm,stat,status}`, `exe`, `cwd`; `/proc/meminfo cpuinfo uptime mounts`. An fd open on a name stays a /proc file or directory (`fstat`, `fstatfs`, `readlink` of `/proc/self/fd/<n>`, `getdents64`, the `*at` calls) |
 | Time zones | `src/windows_zones.cc`, `gen_windows_zones.py`, `compat/libcore/collect-tzdata.sh` | `/etc/timezone` = Windows' zone as an IANA id (CLDR windowsZones from the pinned ICU, by the user's region), which libcore's `TimeZone.getDefault()` reads; the tzdata module's files from `system/timezone` in `dist/tzdata` and the installer (`ANDROID_TZDATA_ROOT`) |
 | inotify | `src/inotify.cc`, `<sys/inotify.h>` | over `ReadDirectoryChangesExW`, an fd that `poll`/`epoll` wait on; libopenjdk's `LinuxWatchService.c` (`WatchService`) and libandroid_runtime's FileObserver natives are linked in |
-| Processes | `src/process.cc`, `src/misc.cc` | `getppid`; `kill` to other processes (signal mailbox), `SIGKILL`/`SIGSTOP`/`SIGCONT` to any; `$GESHER_UID`; `getrlimit`/`setrlimit`/`prlimit`/`getrusage`; `prctl(PR_SET_NAME)` names the Windows thread too |
+| Processes | `src/process.cc`, `src/misc.cc` | `getppid`; `kill` to other processes (signal mailbox), `SIGKILL`/`SIGSTOP`/`SIGCONT` to any; `$GESHER_UID`; `getrlimit`/`setrlimit`/`prlimit`/`getrusage` ([resource-limits.md](resource-limits.md): enforced limits, reaped children's usage); `prctl(PR_SET_NAME)` names the Windows thread too |
 | Thread names | `src/pthread.cc`, `<pthread.h>` | `pthread_setname_np`/`pthread_getname_np` enforce the 15-byte limit and a 16-byte read buffer; the calling thread's name is its Windows description, including detached ART threads. Cross-thread host setters use winpthreads with a scoped UTF-8 caller locale. `/proc/self/task/<tid>/comm` truncates descriptions on a UTF-8 boundary. |
 | libcap | `src/libcap.cc` | `cap_get_proc`, `cap_set_proc`, ... with empty sets (ART's tests use them) |
 
@@ -219,6 +219,14 @@ closed three of this layer's leftovers:
   a 64-bit device has its linker; `/proc/self/maps` and `/proc/self/fd` name
   that file `/system/bin/linker64`, as `realpath` does; changes through that
   name fail with `EROFS`.
+  For other mapped files, a Windows directory containing whitespace is shown
+  through its existing 8.3 alias when Windows provides one without whitespace;
+  the library's original basename stays intact. This lets native symbol
+  resolvers that read the pathname with `%s` find the real file even under a
+  Windows profile containing a space (issue #649). `map_files` uses the same
+  pathname, which opens the same backing file. If directory aliases are
+  unavailable, the long name remains; whitespace-sensitive resolvers may still
+  fail on those volumes.
 - An fd open on a `/proc` (or `/sys`) name is a snapshot in an anonymous file
   that carries the name's Linux path (the extended attribute
   `GESHER.PROCFS`): `fstat` reports what `stat` of the name does (size 0,

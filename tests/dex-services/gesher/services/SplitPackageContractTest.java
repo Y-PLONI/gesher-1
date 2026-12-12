@@ -251,6 +251,8 @@ public final class SplitPackageContractTest {
                 .anyMatch(line -> line.startsWith(PACKAGE + "\t" + installedCode.getPath() + "\t")),
                 "Registry lost the canonical installed generation");
         ApplicationInfo ai = metadata(pm.get(PACKAGE));
+        require(archive.canWrite(), "Installing APKs modified the input archive permissions");
+        requireReadOnlyCode(ai);
         loadFeature(ai);
         Class<?> notifications = Class.forName("com.gesher.server.NotificationManagerService");
         Class<?> amType = Class.forName("com.gesher.server.ActivityManagerService");
@@ -279,11 +281,24 @@ public final class SplitPackageContractTest {
         result = (String[]) install.invoke(installer, baseOnly.getPath());
         require("unchanged".equals(result[1]), "Unchanged lone base discarded installed splits");
         metadata(pm.get(PACKAGE));
+        // An unchanged reinstall restores a read-only attribute that was lost since install.
+        require(new File(ai.sourceDir).setWritable(true), "Could not make the installed base writable");
+        result = (String[]) install.invoke(installer, archive.getPath());
+        require("unchanged".equals(result[1]), "Same archive did not use the unchanged path after the attribute was lost");
+        requireReadOnlyCode(metadata(pm.get(PACKAGE)));
+        // Reproduce an older installation without replacing the installed bytes.
+        require(new File(ai.sourceDir).setWritable(true), "Could not prepare a writable installed base");
+        for (String split : ai.splitSourceDirs) {
+            require(new File(split).setWritable(true), "Could not prepare a writable installed split: " + split);
+        }
         List<ApkPackage> reloaded = (List<ApkPackage>) method(installerType, "loadInstalled").invoke(null);
         require(reloaded.size() == 1, "Cluster vanished on registry reload");
         require(new File(reloaded.get(0).apkPath).getParentFile().equals(installedCode),
                 "Registry reload changed the canonical installed generation");
-        loadFeature(metadata(reloaded.get(0)));
+        ApplicationInfo reloadedInfo = metadata(reloaded.get(0));
+        requireReadOnlyCode(reloadedInfo);
+        loadFeature(reloadedInfo);
+        installedCodeRepair(data, installerType, installedCode, ai, installer, install, archive);
         File external = new File(data, "external"); external.mkdirs();
         File externalBase = new File(external, "base.apk"); Files.write(externalBase.toPath(), inputs.get("base"));
         Files.write(new File(external, "split_unrelated.apk").toPath(), inputs.get("foreign"));
@@ -324,7 +339,312 @@ public final class SplitPackageContractTest {
         looseCompanionFiltering(data, inputs);
         codeRootBoundary(data, installerType);
         inheritedSplitSessions(data, inputs);
+        standaloneRelaunch(data, inputs);
         System.out.println("SplitPackageContractTest all passed: " + checks + " checks");
+    }
+
+    /**
+     * A split-less standalone APK launched twice through install(path). The second launch
+     * finds its recorded source (same path, size and time), so the APK's bytes are not
+     * compared, but the installed code is checked against its recorded digest first: intact
+     * code is launched (its read-only attribute restored), code that cannot be read now is
+     * launched unverified and left as it is, and code that differs from its digest falls
+     * through to the full byte comparison, which installs it again from what it compares.
+     */
+    @SuppressWarnings("unchecked")
+    private static void standaloneRelaunch(File parent, Map<String, byte[]> inputs) throws Exception {
+        File data = new File(parent, "standalone-device");
+        File sources = new File(data, "source");
+        require(sources.mkdirs(), "Could not create the standalone fixture");
+        android.system.Os.setenv("ANDROID_DATA", data.getPath(), true);
+        File apk = new File(sources, "standalone.apk");
+        Files.write(apk.toPath(), inputs.get("base"));
+        PackageManagerService pm = new PackageManagerService(Collections.emptyList());
+        field(PackageManagerService.class, "mPackageEventSender").set(pm,
+                (Consumer<android.content.Intent>) event -> {});
+        Class<?> atmType = Class.forName("com.gesher.server.ActivityTaskManagerService");
+        Object atm = construct(atmType, new Class<?>[]{PackageManagerService.class}, pm);
+        Class<?> installerType = Class.forName("com.gesher.server.Installer");
+        Object installer = construct(installerType, new Class<?>[]{PackageManagerService.class, atmType, Map.class},
+                pm, atm, new LinkedHashMap<>());
+        Method install = method(installerType, "install", String.class);
+        String[] result = (String[]) install.invoke(installer, apk.getPath());
+        require("installed".equals(result[1]) && pm.get(PACKAGE).applicationInfo(0).splitNames == null,
+                "The split-less APK was not installed on its own");
+        File code = new File(result[2]);
+        File base = new File(code, "base.apk");
+        require(base.isFile() && !base.canWrite(), "The installed standalone base is writable");
+        Map<String, String[]> digests = (Map<String, String[]>) field(installerType, "mCodeDigests").get(installer);
+        String[] recorded = digests.get(PACKAGE);
+        require(recorded != null && recorded[0].equals(code.getName()) && recorded[1].matches("base\\.apk=[0-9a-f]{64}"),
+                "The standalone install recorded no code digest");
+        Field failure = field(installerType, "sTestCodeManifestFailure");
+
+        // The APK's bytes change but keep their size and time: only the recorded source can
+        // answer the second launch, and it reads nothing but the installed code.
+        long length = apk.length();
+        long time = apk.lastModified();
+        byte[] unparsable = new byte[(int) length];
+        Arrays.fill(unparsable, (byte) 0x5a);
+        Files.write(apk.toPath(), unparsable);
+        require(apk.setLastModified(time) && apk.length() == length && apk.lastModified() == time,
+                "Could not keep the source's size and time");
+
+        // Intact code that lost its read-only attribute: verified against its digest, launched,
+        // made read-only again; the recorded digest stays.
+        require(base.setWritable(true), "Could not make the installed base writable");
+        result = (String[]) install.invoke(installer, apk.getPath());
+        require("unchanged".equals(result[1]) && code.getPath().equals(result[2]),
+                "The second launch did not use the recorded source");
+        require(!base.canWrite(), "Verified standalone code was not made read-only again");
+        require(digests.get(PACKAGE) == recorded, "A verified launch replaced the recorded digest");
+
+        // Code that cannot be read now (IOException): logged, launched unverified, not marked.
+        require(base.setWritable(true), "Could not make the installed base writable");
+        failure.set(null, new IOException("sharing violation"));
+        try {
+            result = (String[]) install.invoke(installer, apk.getPath());
+        } finally {
+            failure.set(null, null);
+        }
+        require("unchanged".equals(result[1]) && code.getPath().equals(result[2]),
+                "A launch over unreadable standalone code did not continue");
+        require(base.canWrite(), "Unverified standalone code was marked read-only");
+        require(digests.get(PACKAGE) == recorded, "An unverified launch changed the recorded digest");
+
+        // Code that differs from its digest (SecurityException): the launch falls through to
+        // the full comparison, which reads the APK itself; the unparsable bytes fail it.
+        String[] corrupt = {code.getName(), "base.apk=" + "0".repeat(64)};
+        digests.put(PACKAGE, corrupt);
+        try {
+            install.invoke(installer, apk.getPath());
+            throw new AssertionError("Corrupted standalone code was launched without the byte comparison");
+        } catch (InvocationTargetException compared) {
+            require(!(compared.getCause() instanceof SecurityException
+                    && String.valueOf(compared.getCause().getMessage()).contains("INSTALLED_CODE_CORRUPT")),
+                    "The digest mismatch did not fall through to the byte comparison: " + compared.getCause());
+        }
+        require(base.canWrite() && digests.get(PACKAGE) == corrupt,
+                "A failed comparison marked or re-baselined the corrupted code");
+
+        // With the real APK (same size and time) the full comparison finds the same package
+        // and makes the installed code the new baseline.
+        Files.write(apk.toPath(), inputs.get("base"));
+        require(apk.setLastModified(time), "Could not restore the source's time");
+        result = (String[]) install.invoke(installer, apk.getPath());
+        require("unchanged".equals(result[1]), "The byte comparison did not accept the same APK");
+        String[] rebaselined = digests.get(PACKAGE);
+        require(rebaselined != corrupt && rebaselined[1].equals(recorded[1])
+                && rebaselined[0].equals(new File(result[2]).getName()),
+                "The byte comparison did not record the installed code's digest");
+        require(!new File(result[2], "base.apk").canWrite(), "Byte-compared standalone code is writable");
+    }
+
+    /**
+     * Installed code is repaired at every load, not once: a lost read-only attribute is
+     * restored, code with no recorded digest gets a baseline, and code whose recorded
+     * digest differs is reported corrupted and is neither loaded nor marked read-only.
+     */
+    @SuppressWarnings("unchecked")
+    private static void installedCodeRepair(File data, Class<?> installerType, File installedCode,
+            ApplicationInfo info, Object installer, Method install, File archive) throws Exception {
+        File registry = new File(data, "system/packages.list");
+        String good = Files.readString(registry.toPath());
+        String digestRow = "# code-digest\t" + PACKAGE + "\t" + installedCode.getName() + "\t";
+        require(good.contains(digestRow), "Install did not record a code digest");
+        require(!good.contains("# code-readonly"), "A one-time migration marker is still written");
+        Method load = method(installerType, "loadInstalled");
+
+        // The attribute is lost after the first load: the next load restores it.
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable again");
+        List<ApkPackage> reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Package vanished while repairing read-only code");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // Trust on first use: no recorded digest, so the current bytes become the baseline.
+        StringBuilder withoutDigests = new StringBuilder();
+        for (String line : good.split("\n", -1)) {
+            if (!line.startsWith("# code-digest\t")) withoutDigests.append(line).append('\n');
+        }
+        Files.writeString(registry.toPath(), withoutDigests.toString().replaceAll("\n+$", "\n"));
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Code without a digest was not adopted");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+        require(Files.readString(registry.toPath()).contains(digestRow),
+                "The baseline digest of adopted code was not recorded");
+
+        // A recorded digest that does not match is corrupted code: not loaded, not blessed.
+        String tampered = Files.readString(registry.toPath()).replaceAll(
+                "(?m)^(" + java.util.regex.Pattern.quote(digestRow) + ")base\\.apk=[0-9a-f]{64}",
+                "$1base.apk=" + "0".repeat(64));
+        require(!tampered.equals(Files.readString(registry.toPath())), "Could not tamper with the digest");
+        Files.writeString(registry.toPath(), tampered);
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.isEmpty(), "Code that differs from its recorded digest was loaded");
+        require(new File(info.sourceDir).canWrite(), "Corrupted code was marked read-only");
+        require(Files.readString(registry.toPath()).contains("base.apk=" + "0".repeat(64)),
+                "A mismatching digest was silently replaced");
+
+        // Back to the real digest: the package loads again and is read-only.
+        Files.writeString(registry.toPath(), good);
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Package did not recover once its digest matched");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // An APK added to, or missing from, the recorded set is corrupted code as well.
+        String[] changes = {
+                // recorded set lacks one APK: the directory has an extra one
+                "(?m)^(" + java.util.regex.Pattern.quote(digestRow) + "[^\n]*);[^;\n]+$",
+                // recorded set names an APK the directory does not have
+                "(?m)^(" + java.util.regex.Pattern.quote(digestRow) + "[^\n]*)$"};
+        String[] replacements = {"$1", "$1;split_ghost.apk=" + "0".repeat(64)};
+        for (int i = 0; i < changes.length; i++) {
+            String changed = good.replaceAll(changes[i], replacements[i]);
+            require(!changed.equals(good), "Could not change the recorded APK set (case " + i + ")");
+            Files.writeString(registry.toPath(), changed);
+            require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+            reloaded = (List<ApkPackage>) load.invoke(null);
+            require(reloaded.isEmpty(), "An APK set that differs from the recorded one was loaded (case " + i + ")");
+            require(new File(info.sourceDir).canWrite(), "Corrupted APK set was marked read-only (case " + i + ")");
+        }
+        Files.writeString(registry.toPath(), good);
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Package did not recover after the APK set matched");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // Code that cannot be read right now is kept and repaired at the next boot.
+        java.lang.reflect.Field failure = installerType.getDeclaredField("sTestCodeManifestFailure");
+        failure.setAccessible(true);
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        failure.set(null, new java.io.IOException("sharing violation"));
+        try {
+            reloaded = (List<ApkPackage>) load.invoke(null);
+        } finally {
+            failure.set(null, null);
+        }
+        require(reloaded.size() == 1, "A package whose code could not be read was dropped");
+        require(new File(info.sourceDir).canWrite(), "Unverified code was marked read-only");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "The package was not kept at the next boot");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        java.lang.reflect.Field digestsField = installer.getClass().getDeclaredField("mCodeDigests");
+        digestsField.setAccessible(true);
+        Map<String, String[]> digests = (Map<String, String[]>) digestsField.get(installer);
+        String zeros = "base.apk=" + "0".repeat(64);
+        Method explicitInstall = installerType.getDeclaredMethod("install", String.class, boolean.class);
+        explicitInstall.setAccessible(true);
+
+        // The same archive again over code that cannot be read now. This archive has splits,
+        // so recordedSource() does not apply and the bytes are compared in full; the code is
+        // unverified, so the existing digest stays and nothing is marked read-only.
+        String[] stale = {installedCode.getName(), zeros};
+        digests.put(PACKAGE, stale);
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        failure.set(null, new java.io.IOException("sharing violation"));
+        String[] launched;
+        try {
+            launched = (String[]) install.invoke(installer, archive.getPath());
+        } finally {
+            failure.set(null, null);
+        }
+        require("unchanged".equals(launched[1]), "A launch with unreadable code did not continue");
+        require(digests.get(PACKAGE) == stale, "An unreadable launch replaced or dropped the recorded digest");
+        require(new File(info.sourceDir).canWrite(), "An unverified launch marked the code read-only");
+
+        // With readable code that no longer matches, the full byte comparison of the archive
+        // (splits included) makes the installed code the baseline again.
+        launched = (String[]) install.invoke(installer, archive.getPath());
+        require("unchanged".equals(launched[1]), "A launch over corrupted code did not fall through to the byte comparison");
+        require(digests.get(PACKAGE) != stale && !digests.get(PACKAGE)[1].equals(zeros),
+                "The stale digest survived a byte-compared launch");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // Recovery by an explicit reinstall (bytes always compared) records a fresh digest.
+        digests.put(PACKAGE, new String[] {installedCode.getName(), zeros});
+        Files.writeString(registry.toPath(), Files.readString(registry.toPath()).replaceAll(
+                "(?m)^(" + java.util.regex.Pattern.quote(digestRow) + ")base\\.apk=[0-9a-f]{64}", "$1" + zeros));
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        String[] result = (String[]) explicitInstall.invoke(installer, archive.getPath(), true);
+        require("unchanged".equals(result[1]), "Reinstall of the same archive was not unchanged");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+        require(!digests.get(PACKAGE)[1].equals(zeros), "The reinstall kept the stale digest in memory");
+        String afterReinstall = Files.readString(registry.toPath());
+        require(afterReinstall.contains(digestRow) && !afterReinstall.contains(zeros),
+                "An unchanged reinstall did not record a fresh digest");
+        reloaded = (List<ApkPackage>) load.invoke(null);
+        require(reloaded.size() == 1, "Package did not load after the reinstall");
+
+        // A lone base over a package with splits does not compare the splits, so it must not
+        // re-baseline them: with a stale digest and a writable split it is refused.
+        File lone = new File(data, "lone-base-repair.apk");
+        Files.copy(new File(info.sourceDir).toPath(), lone.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        String[] loneStale = {installedCode.getName(), zeros};
+        digests.put(PACKAGE, loneStale);
+        String splitPath = info.splitSourceDirs[0];
+        require(new File(splitPath).setWritable(true), "Could not make a split writable");
+        try {
+            explicitInstall.invoke(installer, lone.getPath(), true);
+            throw new AssertionError("A lone base installed over unverified splits");
+        } catch (InvocationTargetException refused) {
+            require(refused.getCause() instanceof SecurityException
+                    && String.valueOf(refused.getCause().getMessage()).contains("INSTALLED_CODE_CORRUPT"),
+                    "The lone base failed for the wrong reason: " + refused.getCause());
+        }
+        require(digests.get(PACKAGE) == loneStale, "A lone base re-baselined splits it did not compare");
+        require(new File(splitPath).canWrite(), "A lone base marked unverified splits read-only");
+        // The full archive compares everything and recovers.
+        result = (String[]) explicitInstall.invoke(installer, archive.getPath(), true);
+        require("unchanged".equals(result[1]), "The full archive did not recover the package");
+        require(!digests.get(PACKAGE)[1].equals(zeros), "Recovery kept the stale digest");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+
+        // The recorded-source launch (only path, size and time matched) goes through the
+        // seven-argument unchanged() with bytesCompared=false: it keeps and verifies the
+        // existing digest instead of re-baselining. recordedSource() itself applies only to a
+        // package installed without splits, which this fixture is not, so unchanged() is
+        // called directly, as install() does for that launch.
+        Class<?> sourceType = Class.forName("com.gesher.server.PackageInstallSource");
+        Object entry = ((Map<?, ?>) field(installerType, "mEntries").get(installer)).get(PACKAGE);
+        Method launch = installerType.getDeclaredMethod("unchanged", String.class, String.class,
+                ApkPackage.class, entry.getClass(), sourceType, java.util.Collection.class, Runnable.class);
+        launch.setAccessible(true);
+        ApkPackage parsed = (ApkPackage) method(ApkPackage.class, "parseCodeDirectory", String.class)
+                .invoke(null, installedCode.getPath());
+        String[] pinned = {installedCode.getName(), zeros};
+        digests.put(PACKAGE, pinned);
+        require(new File(info.sourceDir).setWritable(true), "Could not make the base writable");
+        failure.set(null, new java.io.IOException("sharing violation"));
+        try {
+            String[] answer = (String[]) launch.invoke(installer, archive.getPath(), PACKAGE, parsed, entry, null, null, null);
+            require("unchanged".equals(answer[1]), "A recorded-source launch over unreadable code did not continue");
+        } finally {
+            failure.set(null, null);
+        }
+        require(digests.get(PACKAGE) == pinned, "An unreadable recorded-source launch changed the digest");
+        require(new File(info.sourceDir).canWrite(), "An unverified recorded-source launch marked the code read-only");
+        try {
+            launch.invoke(installer, archive.getPath(), PACKAGE, parsed, entry, null, null, null);
+            throw new AssertionError("A recorded-source launch accepted code that differs from its digest");
+        } catch (InvocationTargetException corrupted) {
+            require(corrupted.getCause() instanceof SecurityException
+                    && String.valueOf(corrupted.getCause().getMessage()).contains("INSTALLED_CODE_CORRUPT"),
+                    "The recorded-source launch failed for the wrong reason: " + corrupted.getCause());
+        }
+        require(digests.get(PACKAGE) == pinned, "A recorded-source launch re-baselined without comparing bytes");
+        require(new File(info.sourceDir).canWrite(), "Corrupted code was marked read-only by a launch");
+        result = (String[]) explicitInstall.invoke(installer, archive.getPath(), true);
+        require("unchanged".equals(result[1]), "The explicit reinstall did not recover the package");
+        requireReadOnlyCode(metadata(reloaded.get(0)));
+    }
+
+    private static void requireReadOnlyCode(ApplicationInfo info) {
+        require(!new File(info.sourceDir).canWrite(), "Published APK base is writable");
+        for (String path : info.splitSourceDirs) {
+            require(!new File(path).canWrite(), "Published APK split is writable: " + path);
+        }
     }
 
     private static void codeRootBoundary(File parent, Class<?> installerType) throws Exception {

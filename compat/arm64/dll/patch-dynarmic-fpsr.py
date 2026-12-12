@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Hash-check pinned x64 compiler and scalar ARM FZ status corrections,
 memory corrections (A64 fast dispatch table, code cache commit, constant
-pool clearing) and the exclusive monitor's scan of the processor ids in use.
+pool clearing), the exclusive monitor's scan of the processor ids in use and
+plain (unlocked) acquire loads.
 
 Only source rewriting/hashing runs locally. Compilation and all native
 execution belong to CI. Preserve the original dynarmic 0BSD source/license.
@@ -235,14 +236,18 @@ void A64EmitX64::FastDispatchTable::Clear() {
 """
 EMIT_REPLACEMENTS = [(EMIT_LOOKUP_OLD, EMIT_LOOKUP_NEW), (EMIT_CLEAR_OLD, EMIT_CLEAR_NEW)]
 
-# Each Jit's code cache also committed 16 MiB up front; dynarmic commits more
-# (1 MiB ahead) before compiling each block anyway, so commit 4 MiB to start.
+# Each Jit's code cache also committed 16 MiB up front (on top of the 2 MiB
+# constant pool); dynarmic commits more (1 MiB ahead) before compiling each
+# block anyway, but not while it emits the prelude, which Xbyak writes without
+# checking: about 845 KiB with Gesher's fastmem configuration (some 6,000
+# fastmem fallback thunks, whose encoding depends on the CPU's features). So
+# commit 2 MiB beyond the pool to start, over twice what the prelude takes.
 CODE = "src/dynarmic/backend/x64/block_of_code.cpp"
 CODE_SHA256 = "978bca9c0d112b602bc99f5a5762d17350615dd6d5a9c4220054b98f679ccfd5"
 CODE_MARKER = "Gesher memory: commit the code cache as it fills."
 CODE_OLD = "constexpr size_t PRELUDE_COMMIT_SIZE = 16 * 1024 * 1024;"
 CODE_NEW = """// Gesher memory: commit the code cache as it fills.
-constexpr size_t PRELUDE_COMMIT_SIZE = 4 * 1024 * 1024;"""
+constexpr size_t PRELUDE_COMMIT_SIZE = 2 * 1024 * 1024;"""
 # The constant pool (2 MiB of code space, before the prelude) was cleared by
 # AllocateFromCodeSpace although fresh committed pages are already zero: all
 # of it became resident. Before the prelude, code space is only ever handed
@@ -388,6 +393,31 @@ SYSTEM_MRS_NEW = """    case SystemRegisterEncoding::CNTPCT_EL0:
         // HACK"""
 SYSTEM_REPLACEMENTS = [(SYSTEM_ENUM_OLD, SYSTEM_ENUM_NEW), (SYSTEM_MRS_OLD, SYSTEM_MRS_NEW)]
 
+# A fastmem acquire load (LDAR, LDARH, LDARB, LDLAR) was a locked
+# read-modify-write that writes back what it read (`lock xadd [m], 0`). On
+# x86-TSO a plain load is already an acquire, and an ordered store is `xchg`
+# (a full barrier), so STLR followed by LDAR stays ordered (RCsc) with a plain
+# load as well: the C++11 x86 mapping of a sequentially consistent load. The
+# locked form wrote every acquire-loaded line: the line went exclusive to the
+# reading core (shared read-mostly data such as V8's maps bounced between
+# threads), and a load of a page the guest may only read (V8's read-only heap
+# and R-X code space, Dart's VM isolate, .rodata) faulted as a write, which the
+# translator's vectored handler completed (exception dispatch and VirtualQuery
+# calls for every such load). The 128-bit ordered load (only the inline
+# exclusive path, which Gesher does not use) keeps `lock cmpxchg16b`: a plain
+# 16-byte load is not guaranteed to be atomic.
+MEMORY = "src/dynarmic/backend/x64/emit_x64_memory.h"
+MEMORY_SHA256 = "7d7818e60bdca3ae24feeec12d16ae14df871221d4457dfccb2af4ecf83a7f70"
+MEMORY_MARKER = "Gesher: an ordered load below 128 bits is a plain load."
+MEMORY_OLD = """const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered) {
+    if (ordered) {"""
+MEMORY_NEW = """const void* EmitReadMemoryMov(BlockOfCode& code, int value_idx, const Xbyak::RegExp& addr, bool ordered) {
+    // Gesher: an ordered load below 128 bits is a plain load. x86-TSO loads
+    // are acquires and ordered stores are xchg, so LDAR keeps its RCsc order
+    // without a locked write (which faulted on read-only pages).
+    if (ordered && bitsize == 128) {"""
+MEMORY_REPLACEMENTS = [(MEMORY_OLD, MEMORY_NEW)]
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -410,6 +440,8 @@ def transform(data, relative=RELATIVE):
         marker, original_sha, replacements = MONITOR_MARKER, MONITOR_SHA256, MONITOR_REPLACEMENTS
     elif relative == SYSTEM:
         marker, original_sha, replacements = SYSTEM_MARKER, SYSTEM_SHA256, SYSTEM_REPLACEMENTS
+    elif relative == MEMORY:
+        marker, original_sha, replacements = MEMORY_MARKER, MEMORY_SHA256, MEMORY_REPLACEMENTS
     else:
         raise ValueError("unknown pinned source")
     text = data.decode("utf-8")
@@ -452,7 +484,8 @@ def main():
     for relative, original_sha in [(RELATIVE, ORIGINAL_SHA256), (EMITTER, EMITTER_SHA256),
                                    (DISPATCH, DISPATCH_SHA256), (CODE, CODE_SHA256),
                                    (EMIT, EMIT_SHA256), (MONITOR_H, MONITOR_H_SHA256),
-                                   (MONITOR, MONITOR_SHA256), (SYSTEM, SYSTEM_SHA256)]:
+                                   (MONITOR, MONITOR_SHA256), (SYSTEM, SYSTEM_SHA256),
+                                   (MEMORY, MEMORY_SHA256)]:
         path = Path(args.source_root) / relative
         data = path.read_bytes()
         patched = transform(data, relative)

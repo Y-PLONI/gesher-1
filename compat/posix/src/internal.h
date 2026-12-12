@@ -167,6 +167,12 @@ bool DescribeTemporaryFile(HANDLE file, unsigned* type, std::string* linux_path,
 // /proc/<pid>/map_files shows (mman.cc).
 bool MappedFileWritable(const void* address);
 
+// Whether the file view mmap made at `address` is MAP_PRIVATE (1) or
+// MAP_SHARED (0); -1 when no view of mmap's is there (mman.cc). A private
+// view that is not writable is mapped read-only, so its protection alone does
+// not tell; /proc/<pid>/maps shows it as "p", as Linux does.
+int MappedViewPrivate(const void* address);
+
 // Symbolic links on disk (links.cc): whether a handle opened with
 // FILE_FLAG_OPEN_REPARSE_POINT is a symbolic link or junction, and its target
 // as a Linux path (relative targets stay relative).
@@ -226,6 +232,11 @@ bool TransferSocket(int fd, uintptr_t* socket, uint64_t* metadata);
 // A new fd for `socket`, this process's own handle (taken over, closed on
 // failure), with the description `metadata` describes; -1 with errno.
 int AdoptSocket(uintptr_t socket, uint64_t metadata);
+// Closes `socket`, this process's own handle of a socket that arrived with
+// `metadata` but is discarded unreceived (SCM_RIGHTS without control data, a
+// closed receiver's queue), as its descriptor's close would: an AF_UNIX pair
+// end whose last handle this was releases what waits for it.
+void DiscardTransferredSocket(uintptr_t socket, uint64_t metadata);
 // dup/dup2/F_DUPFD: `to` is a memfd exactly when `from` is.
 void CopyMemfdRegistration(int from, int to);
 // fcntl F_GET_SEALS / F_ADD_SEALS: -1 with errno (EINVAL for another file).

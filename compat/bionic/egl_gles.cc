@@ -28,6 +28,14 @@
 //    eglGetConfigAttrib answers them, and EGL_NATIVE_VISUAL_ID as an Android
 //    HAL pixel format (what NDK code passes to ANativeWindow_setBuffersGeometry)
 //    instead of ANGLE's DXGI format;
+//  - eglInitialize / eglTerminate count references to the default display,
+//    as Android's libEGL does (egl_display_t::refs): at the last eglTerminate
+//    the contexts and surfaces made on it through these entry points (an
+//    app's .so, the Java bindings, hwui) are destroyed and, until the next
+//    eglInitialize, configs, contexts and surfaces are refused with
+//    EGL_NOT_INITIALIZED. ANGLE's display itself stays initialized: Gesher's
+//    own GPU work in the process (gpu_interop.cc, composition) shares it,
+//    where on Android it runs in another process;
 //  - eglGetProcAddress returns the System V thunk of the name;
 //  - callbacks the .so passes (glDebugMessageCallback(KHR),
 //    eglDebugMessageControlKHR, eglSetBlobCacheFuncsANDROID) are System V
@@ -77,6 +85,7 @@
 #include "egl_child_surface.h"  // surfaces track: windows without an HWND
 #include "egl_gles_version.h"   // the declared OpenGL ES version
 #include "egl_native_buffer.h"  // ADR 0089: native buffers and fences
+#include "window_surface_helper.h"
 
 #ifndef EGL_PLATFORM_ANGLE_ANGLE
 #define EGL_PLATFORM_ANGLE_ANGLE 0x3202
@@ -408,6 +417,158 @@ const DisplayChoice& DefaultChoice() {
 // Initialized here (an app's own eglInitialize then only reports the version).
 EGLDisplay DefaultDisplay() { return DefaultChoice().display; }
 
+bool IsDefaultDisplay(EGLDisplay dpy) {
+  return dpy != EGL_NO_DISPLAY && g_default_chosen.load(std::memory_order_acquire) &&
+         dpy == g_default.display;
+}
+
+// --- display references (Android's egl_display_t::refs) ------------------------------------------
+// Every eglInitialize through Gesher's entry points counts (for the default
+// display: an app's .so, the Java bindings, hwui); eglTerminate uncounts.
+// For the default display the last one destroys
+// the contexts and surfaces made on the display through Gesher's entry
+// points, as Android's terminate destroys the display's objects. ANGLE's
+// display is not terminated: Gesher's own GPU work shares it (gpu_interop.cc
+// takes it without an eglInitialize of its own), and its objects are not
+// among those counted here.
+
+enum class ObjectKind { kContext, kSurface };
+
+// The eglInitialize count of every display an app initialized through Gesher's
+// entry points, not only of the default display: the pass-through gives an app
+// the default display's ANGLE object before the default display is chosen (an
+// embedded Chromium asks for its ANGLE display first), and that initialization
+// counts once the same object becomes the default display.
+struct DefaultRefs {
+  std::mutex mutex;
+  std::unordered_map<EGLDisplay, int> refs;
+  std::unordered_map<void*, ObjectKind> objects;
+};
+
+DefaultRefs& Refs() {
+  static auto* refs = new DefaultRefs();
+  return *refs;
+}
+
+// hwui's eglDestroySurface (compat/hwui/gl/angle_gl.cc), which also gives back
+// its read-back surfaces; DestroySurface without hwui.
+using SurfaceDestroyer = EGLBoolean(EGLAPIENTRY*)(EGLDisplay, EGLSurface);
+std::atomic<SurfaceDestroyer> g_surface_destroyer{nullptr};
+
+EGLBoolean BIONIC_SYSV DestroySurface(EGLDisplay dpy, EGLSurface surface);
+
+void Track(EGLDisplay dpy, void* object, ObjectKind kind) {
+  if (object == nullptr || !IsDefaultDisplay(dpy)) return;
+  DefaultRefs& r = Refs();
+  std::lock_guard<std::mutex> lock(r.mutex);
+  r.objects[object] = kind;
+}
+
+void Untrack(EGLDisplay dpy, void* object) {
+  if (object == nullptr || !IsDefaultDisplay(dpy)) return;
+  DefaultRefs& r = Refs();
+  std::lock_guard<std::mutex> lock(r.mutex);
+  r.objects.erase(object);
+}
+
+// Leaves `error` as the calling thread's EGL error (ANGLE's host error hook).
+bool SetEglError(EGLint error) {
+  using Report = void(__stdcall*)(unsigned);
+  static auto report = reinterpret_cast<Report>(gesher_egl_proc("gesherAngleEglErrorV1"));
+  if (report == nullptr) return false;
+  report(static_cast<unsigned>(error));
+  return true;
+}
+
+// The default display without an eglInitialize in effect: the call is refused
+// with EGL_NOT_INITIALIZED, as Android's libEGL refuses it. (An ANGLE without
+// the error hook cannot leave that error; the call then goes on to ANGLE.)
+bool RefuseUninitialized(EGLDisplay dpy) {
+  if (!IsDefaultDisplay(dpy)) return false;
+  {
+    DefaultRefs& r = Refs();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    auto it = r.refs.find(dpy);
+    if (it != r.refs.end() && it->second > 0) return false;
+  }
+  return SetEglError(EGL_NOT_INITIALIZED);
+}
+
+EGLBoolean InitializeMs(EGLDisplay dpy, EGLint* major, EGLint* minor) {
+  if (!AngleAvailable()) return EGL_FALSE;
+  EGLBoolean ok = MS(eglInitialize)(dpy, major, minor);
+  if (ok == EGL_TRUE && dpy != EGL_NO_DISPLAY) {
+    DefaultRefs& r = Refs();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    r.refs[dpy]++;
+  }
+  return ok;
+}
+
+// The default display: one reference less; the last destroys the objects made
+// on it (a current context or surface is destroyed when it stops being
+// current, as eglTerminate leaves it). Terminating a display that is not
+// initialized succeeds, as on Android. Other displays and invalid handles are
+// ANGLE's.
+EGLBoolean TerminateMs(EGLDisplay dpy) {
+  if (IsDefaultDisplay(dpy)) {
+    std::unordered_map<void*, ObjectKind> objects;
+    {
+      DefaultRefs& r = Refs();
+      std::lock_guard<std::mutex> lock(r.mutex);
+      auto it = r.refs.find(dpy);
+      if (it != r.refs.end() && --it->second == 0) {
+        r.refs.erase(it);
+        objects.swap(r.objects);
+      }
+    }
+    SurfaceDestroyer destroy_surface = g_surface_destroyer.load(std::memory_order_acquire);
+    for (const auto& [object, kind] : objects) {
+      if (kind == ObjectKind::kContext) {
+        MS(eglDestroyContext)(dpy, object);
+      } else if (destroy_surface != nullptr) {
+        destroy_surface(dpy, object);
+      } else {
+        DestroySurface(dpy, object);
+      }
+    }
+    // Per EGL 1.5 §3.1, a successful EGL command sets the thread error to EGL_SUCCESS.
+    (void)MS(eglGetError)();
+    return EGL_TRUE;
+  }
+  if (!AngleAvailable()) return EGL_FALSE;
+  {
+    // Another display: counted as Android counts every display. While another
+    // initialization is in effect (one more of the app's, or hwui's once the
+    // same ANGLE object has become the default display), the terminate only
+    // uncounts, so it never ends an initialization someone else still uses.
+    DefaultRefs& r = Refs();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    auto it = r.refs.find(dpy);
+    if (it != r.refs.end() && it->second > 1) {
+      --it->second;
+      (void)MS(eglGetError)();
+      return EGL_TRUE;
+    }
+  }
+  EGLBoolean ok = MS(eglTerminate)(dpy);
+  if (ok == EGL_TRUE) {
+    // ANGLE terminated it: none of its initializations is in effect any more.
+    DefaultRefs& r = Refs();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    r.refs.erase(dpy);
+  }
+  return ok;
+}
+
+EGLBoolean BIONIC_SYSV InitializeSysv(EGLDisplay dpy, EGLint* major, EGLint* minor) {
+  return InitializeMs(dpy, major, minor);
+}
+
+EGLBoolean BIONIC_SYSV TerminateSysv(EGLDisplay dpy) {
+  return TerminateMs(dpy);
+}
+
 // The version the default display gives: the default display's, if this
 // process has one; otherwise the same choice made and its display terminated
 // again, so a process that only asks (the system server, at boot, with nothing
@@ -440,7 +601,41 @@ int GlEsVersion() {
 // ANGLE's own: it is asked for ES 3.9, which its validation refuses with
 // EGL_BAD_MATCH, so eglGetError reports it as for any refused context. Other
 // displays (an app's own ANGLE display through the pass-through) are ANGLE's.
+EGLContext CreateContextAngle(EGLDisplay dpy, EGLConfig config, EGLContext share,
+                              const EGLint* attribs);
+
 EGLContext CreateContextMs(EGLDisplay dpy, EGLConfig config, EGLContext share, const EGLint* attribs) {
+  if (RefuseUninitialized(dpy)) return EGL_NO_CONTEXT;
+  EGLContext context = CreateContextAngle(dpy, config, share, attribs);
+  Track(dpy, context, ObjectKind::kContext);
+  return context;
+}
+
+EGLBoolean DestroyContextMs(EGLDisplay dpy, EGLContext context) {
+  EGLBoolean ok = MS(eglDestroyContext)(dpy, context);
+  if (ok == EGL_TRUE) Untrack(dpy, context);
+  return ok;
+}
+
+EGLBoolean BIONIC_SYSV DestroyContext(EGLDisplay dpy, EGLContext context) {
+  return DestroyContextMs(dpy, context);
+}
+
+EGLSurface CreatePbufferSurfaceMs(EGLDisplay dpy, EGLConfig config, const EGLint* attribs) {
+  if (RefuseUninitialized(dpy)) return EGL_NO_SURFACE;
+  EGLSurface surface = MS(eglCreatePbufferSurface)(dpy, config, attribs);
+  Track(dpy, surface, ObjectKind::kSurface);
+  return surface;
+}
+
+EGLSurface BIONIC_SYSV CreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
+                                            const EGLint* attribs) {
+  return CreatePbufferSurfaceMs(dpy, config, attribs);
+}
+
+// The context, with the version cap below.
+EGLContext CreateContextAngle(EGLDisplay dpy, EGLConfig config, EGLContext share,
+                              const EGLint* attribs) {
   auto create = MS(eglCreateContext);
   if (dpy != EGL_NO_DISPLAY && g_default_chosen.load(std::memory_order_acquire) &&
       dpy == g_default.display) {
@@ -490,7 +685,17 @@ bool AndroidOnlyConfigAttrib(EGLint attribute) {
   return attribute == EGL_RECORDABLE_ANDROID || attribute == EGL_FRAMEBUFFER_TARGET_ANDROID;
 }
 
+EGLBoolean BIONIC_SYSV ChooseConfigChecked(EGLDisplay dpy, const EGLint* attribs,
+                                           EGLConfig* configs, EGLint config_size,
+                                           EGLint* num_config);
+
 EGLBoolean BIONIC_SYSV ChooseConfig(EGLDisplay dpy, const EGLint* attribs, EGLConfig* configs,
+                                    EGLint config_size, EGLint* num_config) {
+  if (RefuseUninitialized(dpy)) return EGL_FALSE;
+  return ChooseConfigChecked(dpy, attribs, configs, config_size, num_config);
+}
+
+EGLBoolean BIONIC_SYSV ChooseConfigChecked(EGLDisplay dpy, const EGLint* attribs, EGLConfig* configs,
                                     EGLint config_size, EGLint* num_config) {
   std::vector<EGLint> list;
   if (attribs != nullptr) {
@@ -514,6 +719,7 @@ constexpr EGLint kHalRgbaFp16 = 0x16;
 
 EGLBoolean BIONIC_SYSV GetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint attribute,
                                        EGLint* value) {
+  if (RefuseUninitialized(dpy)) return EGL_FALSE;
   auto get = MS(eglGetConfigAttrib);
   if (AndroidOnlyConfigAttrib(attribute)) {
     // Every ANGLE config can go to a window or an encoder surface.
@@ -544,61 +750,6 @@ EGLBoolean BIONIC_SYSV GetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLint 
 
 // --- window surfaces -----------------------------------------------------------------------------
 
-// While an EGL window surface is on a Gesher window, the window does not
-// paint its CPU back buffer (WM_PAINT would draw over the swap chain's
-// frames): the HWND is subclassed, from this thread (allowed within the
-// process), and restored when the last such surface goes.
-struct Takeover {
-  WNDPROC previous = nullptr;
-  int surfaces = 0;
-};
-std::mutex g_paint_mutex;
-std::unordered_map<HWND, Takeover>& Takeovers() {
-  static auto* map = new std::unordered_map<HWND, Takeover>();
-  return *map;
-}
-
-LRESULT CALLBACK GlWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-  WNDPROC previous = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(g_paint_mutex);
-    auto it = Takeovers().find(hwnd);
-    if (it != Takeovers().end()) previous = it->second.previous;
-  }
-  switch (msg) {
-    case WM_PAINT:
-      ValidateRect(hwnd, nullptr);  // the swap chain presents
-      return 0;
-    case WM_ERASEBKGND:
-      return 1;
-    default:
-      break;
-  }
-  return previous != nullptr ? CallWindowProcW(previous, hwnd, msg, wparam, lparam)
-                             : DefWindowProcW(hwnd, msg, wparam, lparam);
-}
-
-void TakeOverPainting(HWND hwnd) {
-  std::lock_guard<std::mutex> lock(g_paint_mutex);
-  Takeover& t = Takeovers()[hwnd];
-  if (t.surfaces++ == 0) {
-    t.previous = reinterpret_cast<WNDPROC>(
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&GlWindowProc)));
-  }
-}
-
-void GiveBackPainting(HWND hwnd) {
-  std::lock_guard<std::mutex> lock(g_paint_mutex);
-  auto it = Takeovers().find(hwnd);
-  if (it == Takeovers().end() || --it->second.surfaces > 0) return;
-  if (IsWindow(hwnd) && GetWindowLongPtrW(hwnd, GWLP_WNDPROC) ==
-                            reinterpret_cast<LONG_PTR>(&GlWindowProc)) {
-    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(it->second.previous));
-    InvalidateRect(hwnd, nullptr, FALSE);  // the back buffer shows again
-  }
-  Takeovers().erase(it);
-}
-
 struct WindowSurface {
   ANativeWindow* window;
   HWND hwnd;
@@ -611,8 +762,19 @@ std::unordered_map<EGLSurface, WindowSurface>& WindowSurfaces() {
 
 std::atomic<bool> g_said_not_gesher{false};
 
+EGLSurface CreateWindowSurfaceAngle(EGLDisplay dpy, EGLConfig config, void* native_window,
+                                    const EGLint* attribs);
+
 EGLSurface CreateWindowSurface(EGLDisplay dpy, EGLConfig config, void* native_window,
                                const EGLint* attribs) {
+  if (RefuseUninitialized(dpy)) return EGL_NO_SURFACE;
+  EGLSurface surface = CreateWindowSurfaceAngle(dpy, config, native_window, attribs);
+  Track(dpy, surface, ObjectKind::kSurface);
+  return surface;
+}
+
+EGLSurface CreateWindowSurfaceAngle(EGLDisplay dpy, EGLConfig config, void* native_window,
+                                    const EGLint* attribs) {
   auto create = MS(eglCreateWindowSurface);
   auto* window = static_cast<ANativeWindow*>(native_window);
   HWND hwnd = window != nullptr ? static_cast<HWND>(gesher_window_hwnd(window)) : nullptr;
@@ -684,6 +846,7 @@ EGLSurface BIONIC_SYSV CreatePlatformWindowSurfaceExt(EGLDisplay dpy, EGLConfig 
 
 EGLBoolean BIONIC_SYSV DestroySurface(EGLDisplay dpy, EGLSurface surface) {
   EGLBoolean ok = MS(eglDestroySurface)(dpy, surface);
+  if (ok == EGL_TRUE) Untrack(dpy, surface);
   // A child surface (surfaces track): its helper window goes, its ANativeWindow is released.
   if (ANativeWindow* child = ChildSurfaceWindow(surface)) {
     ChildSurfaceDestroyed(surface);
@@ -845,8 +1008,12 @@ const GlThunk kHandwritten[] = {
     {"eglGetDisplay", reinterpret_cast<void*>(&GetDisplay)},
     {"eglGetPlatformDisplay", reinterpret_cast<void*>(&GetPlatformDisplay)},
     {"eglGetPlatformDisplayEXT", reinterpret_cast<void*>(&GetPlatformDisplayExt)},
+    {"eglInitialize", reinterpret_cast<void*>(&InitializeSysv)},
+    {"eglTerminate", reinterpret_cast<void*>(&TerminateSysv)},
     {"eglChooseConfig", reinterpret_cast<void*>(&ChooseConfig)},
     {"eglCreateContext", reinterpret_cast<void*>(&CreateContext)},
+    {"eglDestroyContext", reinterpret_cast<void*>(&DestroyContext)},
+    {"eglCreatePbufferSurface", reinterpret_cast<void*>(&CreatePbufferSurface)},
     {"eglGetConfigAttrib", reinterpret_cast<void*>(&GetConfigAttrib)},
     {"eglCreateWindowSurface", reinterpret_cast<void*>(&CreateWindowSurfaceSysv)},
     {"eglCreatePlatformWindowSurface", reinterpret_cast<void*>(&CreatePlatformWindowSurface)},
@@ -912,9 +1079,42 @@ extern "C" void* gesher_egl_default_display(void) {
   return gesher::bionic::gl::DefaultDisplay();
 }
 
+extern "C" unsigned gesher_egl_initialize(void* display, int32_t* major, int32_t* minor) {
+  return gesher::bionic::gl::InitializeMs(display, major, minor);
+}
+
+extern "C" unsigned gesher_egl_terminate(void* display) {
+  return gesher::bionic::gl::TerminateMs(display);
+}
+
 extern "C" void* gesher_egl_create_context(void* display, void* config, void* share,
                                            const int32_t* attribs) {
   return gesher::bionic::gl::CreateContextMs(display, config, share, attribs);
+}
+
+extern "C" unsigned gesher_egl_destroy_context(void* display, void* context) {
+  return gesher::bionic::gl::DestroyContextMs(display, context);
+}
+
+extern "C" void* gesher_egl_create_pbuffer_surface(void* display, void* config,
+                                                   const int32_t* attribs) {
+  return gesher::bionic::gl::CreatePbufferSurfaceMs(display, config, attribs);
+}
+
+extern "C" void gesher_egl_track_surface(void* display, void* surface) {
+  namespace gl = gesher::bionic::gl;
+  gl::Track(display, surface, gl::ObjectKind::kSurface);
+}
+
+extern "C" void gesher_egl_untrack_surface(void* display, void* surface) {
+  gesher::bionic::gl::Untrack(display, surface);
+}
+
+extern "C" void gesher_egl_set_surface_destroyer(unsigned (*destroy)(void* display,
+                                                                    void* surface)) {
+  namespace gl = gesher::bionic::gl;
+  gl::g_surface_destroyer.store(reinterpret_cast<gl::SurfaceDestroyer>(destroy),
+                                std::memory_order_release);
 }
 
 extern "C" int gesher_egl_gles_version(void) {

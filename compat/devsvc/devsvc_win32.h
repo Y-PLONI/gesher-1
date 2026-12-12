@@ -57,6 +57,10 @@ uint32_t ClipboardSequence();
 bool ForegroundProcess(uint32_t* pid, uint64_t* created);
 // The server's Windows session: 0 unlocked, 1 locked, -1 unknown. Windows 10+.
 int SessionLockState();
+// True only after Windows reports this session locked, never just request submission.
+bool LockWorkstation();
+// Actual Win32 main-class role, captured during native registration; apps cannot lock.
+bool DeviceAdminServer();
 
 // --- alarms ----------------------------------------------------------------------------
 // Waits until the wall clock reaches `utc_ms` (milliseconds since 1970, a
@@ -178,6 +182,18 @@ DocumentSelection PickDocuments(int mode, const std::u16string& title,
 // False includes an unavailable/unverifiable target. Follows reparse points and
 // requires a resolved local volume and locally available data.
 bool IsLocalDocument(const std::u16string& path);
+
+// Modal Win32 preview dialog for adjusting zoom and pan of a selected camera image
+// (CameraSourceService / CameraImageSource).
+struct CameraImageFraming {
+  bool available = false;  // false: non-interactive desktop or decode failure -> caller uses default.
+  bool confirmed = false;  // true: user accepted; false (when available): user cancelled.
+  float scale = 1.0f;      // zoom relative to fit-to-frame (0.30..2.50 in UI; clamped 0.30..3.00).
+  float offset_x = 0.0f;   // horizontal pan in camera frame widths (-1.0..1.0).
+  float offset_y = 0.0f;   // vertical pan in camera frame heights (-1.0..1.0).
+};
+CameraImageFraming FrameCameraImage(const std::u16string& title, const std::u16string& path,
+    int frame_width, int frame_height, uint32_t owner_pid, bool (*active)(void*), void* context);
 
 }  // namespace devsvc
 }  // namespace gesher

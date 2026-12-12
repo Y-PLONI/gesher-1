@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -474,8 +475,10 @@ bool ReadEncodedValue(const uint8_t** p, uint8_t enc, uint64_t* out) {
   return true;
 }
 
-// The FDE pointer encoding ('R') of the CIE at `cie`, or -1.
-int CieFdeEncoding(const uint8_t* cie) {
+// The FDE pointer encoding ('R') of the CIE at `cie`, or -1; its LSDA
+// pointer encoding ('L', which implies 'z') in *lsda_enc, else -1.
+int CieFdeEncoding(const uint8_t* cie, int* lsda_enc = nullptr) {
+  if (lsda_enc) *lsda_enc = -1;
   const uint8_t* p = cie;
   uint32_t len32;
   std::memcpy(&len32, p, 4);
@@ -502,6 +505,7 @@ int CieFdeEncoding(const uint8_t* cie) {
       uint64_t dummy;
       if (!ReadEncodedValue(&p, penc, &dummy)) return -1;
     } else if (*a == 'L') {
+      if (lsda_enc) *lsda_enc = *p;
       ++p;
     } else if (*a == 'S' || *a == 'B' || *a == 'G') {
       // no data
@@ -512,11 +516,67 @@ int CieFdeEncoding(const uint8_t* cie) {
   return enc;
 }
 
+// A pointer in DWARF EH encoding `enc` at *p: absolute (a vaddr in the file,
+// returned at its loaded address) or relative to its own address. A zero
+// value is a null pointer in either (as the unwinder reads it).
+bool ReadEhPointer(const uint8_t** p, uint8_t enc, uintptr_t bias, uintptr_t* out) {
+  const uintptr_t field = reinterpret_cast<uintptr_t>(*p);
+  uint64_t value;
+  if ((enc & 0x80) != 0 || !ReadEncodedValue(p, enc, &value)) return false;
+  if (value == 0) {
+    *out = 0;
+    return true;
+  }
+  switch (enc & 0x70) {
+    case 0x00: *out = bias + static_cast<uintptr_t>(value); return true;
+    case 0x10: *out = field + static_cast<uintptr_t>(value); return true;
+    default: return false;
+  }
+}
+
+// The landing pads (vaddrs) of the LSDA of the FDE whose augmentation data
+// starts at `q` (its length, then the LSDA pointer in `lsda_enc`), for the
+// function at `pc`. Every read stays where `in_file` allows.
+template <typename InFile>
+void LandingPads(const uint8_t* q, uint8_t lsda_enc, uintptr_t pc, uintptr_t bias,
+                 const InFile& in_file, std::vector<uint64_t>* out) {
+  ReadUleb(&q);  // augmentation data length
+  uintptr_t lsda_addr;
+  if (!ReadEhPointer(&q, lsda_enc, bias, &lsda_addr) || lsda_addr == 0) return;
+  const auto* p = reinterpret_cast<const uint8_t*>(lsda_addr);
+  if (!in_file(p, 32)) return;
+  uintptr_t lp_start = pc;
+  const uint8_t lp_start_enc = *p++;
+  if (lp_start_enc != 0xFF && (!ReadEhPointer(&p, lp_start_enc, bias, &lp_start) || lp_start == 0))
+    return;
+  if (*p++ != 0xFF) ReadUleb(&p);  // type table encoding and offset
+  const uint8_t call_site_enc = *p++;
+  const uint64_t table_size = ReadUleb(&p);
+  if (call_site_enc == 0xFF || (call_site_enc & 0x70) != 0 || table_size > (1u << 24) ||
+      !in_file(p, static_cast<size_t>(table_size)))
+    return;
+  const uint8_t* end = p + table_size;
+  // A record is at most three 8-byte values and a ULEB of 10 bytes.
+  while (p < end && in_file(p, 34)) {
+    uint64_t start, length, pad;
+    if (!ReadEncodedValue(&p, call_site_enc, &start) ||
+        !ReadEncodedValue(&p, call_site_enc, &length) ||
+        !ReadEncodedValue(&p, call_site_enc, &pad))
+      return;
+    ReadUleb(&p);  // action
+    if (pad != 0) out->push_back(lp_start + pad - bias);
+  }
+}
+
 // Code regions from .eh_frame_hdr: each FDE's [pc_begin, pc_begin + range).
 // `readable` (vaddrs) is where the object's file bytes are mapped: a packed
 // object's table can point outside them, into pages that are not mapped yet.
+// With `landing_pads`, also the landing pads (vaddrs) of the call-site tables
+// of the FDEs' LSDAs (.gcc_except_table): code the unwinder enters, which no
+// direct branch reaches.
 bool RegionsFromEhFrameHdr(const uint8_t* hdr, uint8_t* load_bias,
-                           const std::vector<Region>& readable, std::vector<Region>* out) {
+                           const std::vector<Region>& readable, std::vector<Region>* out,
+                           std::vector<uint64_t>* landing_pads = nullptr) {
   const auto bias_value = reinterpret_cast<uintptr_t>(load_bias);
   auto in_file = [&](const uint8_t* p, size_t n) {
     const uintptr_t v = reinterpret_cast<uintptr_t>(p) - bias_value;
@@ -559,13 +619,17 @@ bool RegionsFromEhFrameHdr(const uint8_t* hdr, uint8_t* load_bias,
       q += 4;
     }
     if (!in_file(cie_field - cie_off, 32)) continue;
-    int enc = CieFdeEncoding(cie_field - cie_off);
+    int lsda_enc;
+    int enc = CieFdeEncoding(cie_field - cie_off, &lsda_enc);
     if (enc < 0) continue;
     uint64_t begin_raw, range;
     if (!ReadEncodedValue(&q, static_cast<uint8_t>(enc), &begin_raw)) continue;
     if (!ReadEncodedValue(&q, static_cast<uint8_t>(enc & 0x0F), &range)) continue;
     if (range == 0) continue;
     out->push_back({pc - bias, pc - bias + range});
+    if (landing_pads != nullptr && lsda_enc >= 0 && lsda_enc != 0xFF && in_file(q, 16)) {
+      LandingPads(q, static_cast<uint8_t>(lsda_enc), pc, bias, in_file, landing_pads);
+    }
   }
   return !out->empty();
 }
@@ -595,8 +659,9 @@ bool EndsBlock(const X86Insn& in) {
   return !in.vex && ((in.map == 0 &&
       (in.opcode == 0xC3 || in.opcode == 0xC2 || in.opcode == 0xCB || in.opcode == 0xCA ||
        in.opcode == 0xE9 || in.opcode == 0xEB || in.opcode == 0xCC ||
+       in.opcode == 0xCF || in.opcode == 0xF4 ||
        (in.opcode == 0xFF && (in.reg() & 7) >= 4 && (in.reg() & 7) <= 5))) ||
-      (in.map == 1 && in.opcode == 0x0B));
+      (in.map == 1 && (in.opcode == 0x0B || in.opcode == 0xB9 || in.opcode == 0xFF)));
 }
 
 bool IsSyscall(const uint8_t* site, const X86Insn& in) {
@@ -617,6 +682,7 @@ struct LazyObject {
   uintptr_t lo = 0, hi = 0;    // the reservation
   std::vector<Region> fdes;    // code ranges from .eh_frame_hdr (vaddrs)
   bool unpacking = false;      // self-unpacking: its file bytes are not its code
+  bool encrypted = false;      // ... encrypted in place (ciphertext where its code goes)
   bool anonymous = false;      // code a raw system call mapped outside every object
   uint64_t eh_frame_hdr = 0;   // vaddr of PT_GNU_EH_FRAME, if any
   bool eh_frame_hdr_read = false;  // read from memory after unpacking
@@ -1096,7 +1162,7 @@ std::vector<Region> ReadableRegions(const LazyObject* o) {
 // a pending page faulted at, along direct control flow, and from the starts of
 // the FDEs in that page once its code is regenerated. Decoding stays in the
 // object's pending and rewritten pages. With g_lazy_lock held exclusively.
-bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated,
+bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated, int prot,
                         std::map<uintptr_t, int>* restore) {
   auto& pending = Pending();
   // A packed object's .eh_frame_hdr may exist only once it is unpacked.
@@ -1111,12 +1177,19 @@ bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated,
     if (it != pending.end()) return it->second.object == o;
     return o->done.count(page) != 0;
   };
-  // FDEs describe a self-unpacking object's code only where it was unpacked.
+  // FDEs describe a self-unpacking object's code only where it was unpacked:
+  // in a page made executable again after the load. For code encrypted in
+  // place, also not writable: a page made writable and executable may still
+  // be decrypted into (the unpacker's own page, when its mprotect also covers
+  // the encrypted code there), and in it only what executes is code.
+  auto unpacked = [o](int page_prot, bool page_regenerated) {
+    return page_regenerated && (!o->encrypted || (page_prot & PROT_WRITE) == 0);
+  };
   auto fde_page = [&](uintptr_t page) {
     if (!walkable_page(page)) return false;
     if (!o->unpacking) return true;
     auto it = pending.find(page);
-    return it != pending.end() ? it->second.regenerated : true;
+    return it != pending.end() ? unpacked(it->second.prot, it->second.regenerated) : true;
   };
   auto limit = [&](uintptr_t address) {
     uintptr_t page = PageOf(address);
@@ -1125,7 +1198,7 @@ bool RewriteOnExecution(LazyObject* o, uintptr_t entry, bool regenerated,
   };
 
   std::vector<uintptr_t> roots{entry};
-  if (regenerated || !o->unpacking) {
+  if (!o->unpacking || unpacked(prot, regenerated)) {
     const uintptr_t page = PageOf(entry);
     for (const Region& r : o->fdes) {
       const uintptr_t start = o->bias + r.start, end = o->bias + r.end;
@@ -1189,7 +1262,7 @@ bool HandleExecuteFault(uintptr_t addr) {
   } else {
     const PendingPage p = it->second;
     std::map<uintptr_t, int> restore;
-    bool rewritten = RewriteOnExecution(p.object, addr, p.regenerated, &restore);
+    bool rewritten = RewriteOnExecution(p.object, addr, p.regenerated, p.prot, &restore);
     for (const auto& r : restore) {
       if (mprotect(reinterpret_cast<void*>(r.first), kPage, r.second) != 0) rewritten = false;
     }
@@ -1240,6 +1313,64 @@ bool HandleSyscallTrap(EXCEPTION_POINTERS* info) {
   (void)info;
   return false;
 #endif
+}
+
+// True if the code that `fdes` describe in the executable file bytes `exec` is
+// encrypted in place (issue #510: IBM Trusteer's libtaz keeps its .text and
+// .rodata encrypted at their own size, and a plaintext initializer in a small
+// section of its own decrypts them; the FDEs describe the plaintext). The
+// bytes FDEs cover are read as one stream in 4 KiB windows: compiled code has
+// 5.5 to 6.6 bits of entropy per byte in such a window, ciphertext 7.9 to 8
+// (4096 random bytes average 7.95). Encrypted if there are at least two
+// windows and at least half of them reach 7.5 bits per byte. At most
+// kMaxWindows evenly spaced windows are read (1 MiB for a large library).
+bool EncryptedInPlace(const std::vector<Region>& fdes, const std::vector<Region>& exec,
+                      const uint8_t* load_bias) {
+  constexpr uint64_t kWindow = 4096, kMaxWindows = 256;
+  constexpr double kRandomBits = 7.5;
+  std::vector<Region> covered;
+  for (const Region& r : fdes) {
+    for (const Region& e : exec) {
+      const uint64_t s = std::max(r.start, e.start), t = std::min(r.end, e.end);
+      if (s < t) covered.push_back({s, t});
+    }
+  }
+  std::sort(covered.begin(), covered.end(),
+            [](const Region& a, const Region& b) { return a.start < b.start; });
+  std::vector<Region> runs;
+  for (const Region& r : covered) {
+    if (!runs.empty() && r.start <= runs.back().end) {
+      runs.back().end = std::max(runs.back().end, r.end);
+    } else {
+      runs.push_back(r);
+    }
+  }
+  std::vector<uint64_t> offsets;  // where each run starts in the stream
+  uint64_t total = 0;
+  for (const Region& r : runs) {
+    offsets.push_back(total);
+    total += r.end - r.start;
+  }
+  const uint64_t windows = total / kWindow;
+  if (windows < 2) return false;
+  const uint64_t read = std::min(windows, kMaxWindows);
+  uint64_t random = 0;
+  for (uint64_t k = 0; k < read; ++k) {
+    uint64_t at = k * windows / read * kWindow;
+    size_t run = static_cast<size_t>(
+        std::upper_bound(offsets.begin(), offsets.end(), at) - offsets.begin() - 1);
+    uint32_t counts[256] = {};
+    for (uint64_t n = 0; n < kWindow; ++n, ++at) {
+      while (at >= offsets[run] + (runs[run].end - runs[run].start)) ++run;
+      ++counts[load_bias[runs[run].start + (at - offsets[run])]];
+    }
+    double bits = 0;
+    for (uint32_t c : counts) {
+      if (c != 0) bits -= c * std::log2(static_cast<double>(c) / kWindow);
+    }
+    if (bits / kWindow >= kRandomBits) ++random;
+  }
+  return random * 2 >= read;
 }
 
 }  // namespace
@@ -1340,16 +1471,17 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
   // instructions. Function symbols and direct control-flow edges supply roots
   // for decoding code without unwind metadata.
   std::vector<Region> regions, sections;
-  std::vector<uint64_t> roots;
+  std::vector<uint64_t> roots, landing_pads;
   if (eh_frame_hdr != nullptr &&
-      RegionsFromEhFrameHdr(eh_frame_hdr, load_bias, file_bytes, &regions))
+      RegionsFromEhFrameHdr(eh_frame_hdr, load_bias, file_bytes, &regions, &landing_pads))
     stats->used_fdes = true;
   object->fdes = regions;
 
   // A self-unpacking object: its unwind information describes code that is
-  // not in its executable file bytes (or is itself not in the file), or UPX
-  // packed it. Its file bytes there are compressed data: nothing is rewritten
-  // now; DeferUnpackedCode makes the code wait for its first execution.
+  // not in its executable file bytes (or is itself not in the file), UPX
+  // packed it, or the code its FDEs describe is encrypted in place. Its file
+  // bytes there are compressed or encrypted data: nothing is rewritten now;
+  // DeferUnpackedCode makes the code wait for its first execution.
   size_t outside = 0;
   for (const Region& r : regions) {
     bool in_exec = false;
@@ -1365,12 +1497,17 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
     const uint8_t* end = begin + phdr[i].p_filesz;
     upx = std::search(begin, end, kUpxInfo, kUpxInfo + sizeof(kUpxInfo) - 1) != end;
   }
-  if (eh_frame_hdr_outside || upx || (outside > 0 && outside * 4 >= regions.size())) {
+  const bool outside_code = outside > 0 && outside * 4 >= regions.size();
+  const bool encrypted = !eh_frame_hdr_outside && !upx && !outside_code &&
+                         EncryptedInPlace(regions, exec, load_bias);
+  if (eh_frame_hdr_outside || upx || outside_code || encrypted) {
     stats->self_unpacking = true;
     object->unpacking = true;
+    object->encrypted = encrypted;
     std::fprintf(stderr,
                  "gesher elf: %s unpacks its code at run time (%s); it is rewritten as it runs\n",
                  name, upx ? "UPX" : eh_frame_hdr_outside ? ".eh_frame_hdr outside its file bytes"
+                                   : encrypted            ? "code encrypted in place"
                                                           : "unwind information outside its code");
     // The whole reservation, for the handler's diagnostics and recovery.
     Rewriter rewriter(object, false, stats, error, executable_tls_size, object->lo, object->hi,
@@ -1404,8 +1541,9 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
   }
   if (sections.empty()) sections = exec;
   // Preserve the historical fallback for objects with no usable code metadata.
-  if (regions.empty() && roots.empty()) regions = sections;
-  // Clip to the executable segments, sort and merge.
+  const bool has_metadata = !regions.empty() || !roots.empty();
+  if (!has_metadata) regions = sections;
+  // Clip to the executable segments.
   std::vector<Region> code;
   for (const Region& r : regions) {
     for (const Region& e : exec) {
@@ -1413,16 +1551,21 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
       if (s < t) code.push_back({s, t});
     }
   }
-  std::sort(code.begin(), code.end(),
-            [](const Region& a, const Region& b) { return a.start < b.start; });
-  std::vector<Region> coverage;
-  for (const Region& r : code) {
-    if (!coverage.empty() && r.start <= coverage.back().end) {
-      coverage.back().end = std::max(coverage.back().end, r.end);
-    } else {
-      coverage.push_back(r);
+  auto coalesce = [](std::vector<Region>& in) {
+    std::sort(in.begin(), in.end(),
+              [](const Region& a, const Region& b) { return a.start < b.start; });
+    std::vector<Region> out;
+    for (const Region& r : in) {
+      if (!out.empty() && r.start <= out.back().end) {
+        out.back().end = std::max(out.back().end, r.end);
+      } else {
+        out.push_back(r);
+      }
     }
-  }
+    return out;
+  };
+  std::vector<Region> coverage;
+  if (!has_metadata) coverage = coalesce(code);
   auto covered = [&](uint64_t address) {
     auto at = std::upper_bound(coverage.begin(), coverage.end(), address,
         [](uint64_t value, const Region& r) { return value < r.start; });
@@ -1434,33 +1577,211 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
         return std::min(s.end, e.end);
     return address;
   };
+  // The instruction starts the walk decoded: one bit per byte of each
+  // executable segment (file bytes), so a large object (libxul.so, ~30 M
+  // instructions) costs an eighth of its code size rather than a tree node
+  // and a region per instruction.
+  struct StartBits {
+    uint64_t start, end;
+    std::vector<uint64_t> bits;
+  };
+  std::vector<StartBits> starts;
+  for (const Region& e : exec) starts.push_back({e.start, e.end, std::vector<uint64_t>((e.end - e.start + 63) / 64)});
+  auto start_bits = [&](uint64_t address) -> StartBits* {
+    for (StartBits& s : starts) if (address >= s.start && address < s.end) return &s;
+    return nullptr;
+  };
+  auto is_start = [&](uint64_t address) {
+    const StartBits* s = start_bits(address);
+    if (s == nullptr) return false;
+    const uint64_t i = address - s->start;
+    return (s->bits[i / 64] >> (i % 64) & 1) != 0;
+  };
+  // Marks `address` as an instruction start; false if it was one already.
+  auto mark_start = [&](uint64_t address) {
+    StartBits* s = start_bits(address);
+    if (s == nullptr) return false;
+    const uint64_t i = address - s->start, bit = uint64_t{1} << (i % 64);
+    if (s->bits[i / 64] & bit) return false;
+    s->bits[i / 64] |= bit;
+    return true;
+  };
+  auto unmark_start = [&](uint64_t address) {
+    StartBits* s = start_bits(address);
+    const uint64_t i = address - s->start;
+    s->bits[i / 64] &= ~(uint64_t{1} << (i % 64));
+  };
   auto branch = [&](uint64_t address, const X86Insn& in) {
     uint64_t target;
     if (!BranchTarget(load_bias + address, address, in, &target)) return;
-    if (!covered(target) && limit(target) > target) roots.push_back(target);
+    if (!covered(target) && !is_start(target) && limit(target) > target) roots.push_back(target);
   };
-  // Find references to uncovered code before any instruction bytes change.
-  for (const Region& r : coverage) {
-    for (uint64_t address = r.start; address < r.end;) {
-      X86Insn in;
-      if (!DecodeX86(load_bias + address, static_cast<size_t>(r.end - address), &in)) { ++address; continue; }
-      branch(address, in);
-      address += in.length;
+  std::vector<Region> fdes_by_start;
+  if (has_metadata) {
+    // Seed FDE starts (matching RewriteOnExecution) rather than linearly
+    // sweeping FDE ranges, which may contain inline jump tables or data.
+    for (const Region& r : code) roots.push_back(r.start);
+    fdes_by_start = code;
+    std::sort(fdes_by_start.begin(), fdes_by_start.end(),
+              [](const Region& a, const Region& b) { return a.start < b.start; });
+    // Landing pads, where they are inside some FDE's code.
+    for (uint64_t pad : landing_pads) {
+      auto at = std::upper_bound(fdes_by_start.begin(), fdes_by_start.end(), pad,
+          [](uint64_t value, const Region& r) { return value < r.start; });
+      if (at != fdes_by_start.begin() && pad < std::prev(at)->end) roots.push_back(pad);
     }
   }
-  std::vector<Region> merged = coverage;
-  std::set<uint64_t> visited;
-  for (size_t next = 0; next < roots.size(); next++) {
-    uint64_t address = roots[next], end = limit(address);
-    while (address < end && !covered(address) && visited.insert(address).second) {
-      X86Insn in;
-      if (!DecodeX86(load_bias + address, static_cast<size_t>(end - address), &in)) break;
-      merged.push_back({address, address + in.length});
-      branch(address, in);
-      if (EndsBlock(in)) break;
-      address += in.length;
+  // The code range a jump table's targets must stay in: the jump's FDE, or
+  // without one the executable section around it.
+  auto function_of = [&](uint64_t address) -> Region {
+    auto at = std::upper_bound(fdes_by_start.begin(), fdes_by_start.end(), address,
+        [](uint64_t value, const Region& r) { return value < r.start; });
+    if (at != fdes_by_start.begin() && address < std::prev(at)->end) return *std::prev(at);
+    for (const Region& s : sections) for (const Region& e : exec)
+      if (address >= std::max(s.start, e.start) && address < std::min(s.end, e.end))
+        return {std::max(s.start, e.start), std::min(s.end, e.end)};
+    return {address, address};
+  };
+  // Switch dispatch reaches its cases only through a table, which the
+  // linear sweep used to cover and direct edges do not. The PIC idiom that
+  // compilers emit is recognised in one straight-line run:
+  //   cmp $N, %idx; ja default        (or jae: N entries; jbe/jb to the run)
+  //   lea T(%rip), %base
+  //   movslq (%base,%idx,4), %r
+  //   add %base, %r; jmp *%r
+  // Only a table outside executable sections, inside the object's file
+  // bytes, with exactly the checked number of entries that all land in the
+  // jump's own function is followed; anything else is left alone.
+  constexpr uint64_t kMaxTableEntries = 1 << 16;
+  std::map<uint64_t, uint64_t> bound_at;  // root -> entries checked by a jbe/jb to it
+  // True if `table` holds exactly `entries` targets in the function of the
+  // indirect jump at `jump`; those are then queued as roots.
+  auto resolve_table = [&](uint64_t jump, uint64_t table, uint64_t entries) {
+    if (entries == 0 || entries > kMaxTableEntries || limit(table) > table) return false;
+    bool in_file = false;
+    for (const Region& r : file_bytes)
+      in_file |= table >= r.start && table <= r.end && entries * 4 <= r.end - table;
+    if (!in_file) return false;
+    const Region function = function_of(jump);
+    for (uint64_t i = 0; i < entries; ++i) {
+      int32_t entry;
+      std::memcpy(&entry, load_bias + table + i * 4, sizeof entry);
+      const uint64_t target = table + static_cast<int64_t>(entry);
+      if (target < function.start || target >= function.end || limit(target) <= target) return false;
     }
+    for (uint64_t i = 0; i < entries; ++i) {
+      int32_t entry;
+      std::memcpy(&entry, load_bias + table + i * 4, sizeof entry);
+      const uint64_t target = table + static_cast<int64_t>(entry);
+      if (!covered(target) && !is_start(target)) roots.push_back(target);
+    }
+    return true;
+  };
+  // A dispatch whose `lea` of the table was hoisted out of its run (a loop
+  // invariant): resolved once the walk is done with what it can reach, from
+  // the walked instructions of the same function.
+  struct Dispatch {
+    uint64_t jump, entries;
+    int base;
+  };
+  std::vector<Dispatch> pending_dispatch;
+  auto rip_lea = [&](const X86Insn& in, uint64_t address, const uint8_t* at, uint64_t* target) {
+    if (in.vex || in.map != 0 || in.opsize || in.opcode != 0x8D || !(in.rex & 8) ||
+        !in.rip_relative())
+      return false;
+    int32_t disp;
+    std::memcpy(&disp, at + in.disp_off, 4);
+    *target = address + in.length + static_cast<int64_t>(disp);
+    return true;
+  };
+  auto resolve_hoisted = [&](const Dispatch& d) {
+    const Region function = function_of(d.jump);
+    uint64_t table = 0;
+    int candidates = 0;
+    for (uint64_t address = function.start; address < function.end && candidates < 2; ++address) {
+      if (!is_start(address)) continue;
+      X86Insn in;
+      uint64_t target;
+      const uint8_t* at = load_bias + address;
+      if (!DecodeX86(at, static_cast<size_t>(function.end - address), &in) ||
+          !rip_lea(in, address, at, &target) || in.reg() != d.base || target == table)
+        continue;
+      table = target;
+      ++candidates;
+    }
+    return candidates == 1 && resolve_table(d.jump, table, d.entries);
+  };
+  // Decoding only: no byte changes until the walk is complete, so every
+  // branch is read from the original instructions.
+  for (size_t next = 0;;) {
+    for (; next < roots.size(); next++) {
+      // A run does not fall through the end of its function's FDE: what
+      // follows a final call to a noreturn function is not its code.
+      uint64_t address = roots[next], end = std::min(limit(address), function_of(address).end);
+      // The dispatch idiom's state within this straight-line run.
+      uint64_t entries = 0, compared = 0, table = 0;
+      bool after_compare = false;
+      int table_reg = -1, loaded_reg = -1, loaded_base = -1;
+      if (auto it = bound_at.find(address); it != bound_at.end()) entries = it->second;
+      while (address < end && !covered(address) && mark_start(address)) {
+        X86Insn in;
+        if (!DecodeX86(load_bias + address, static_cast<size_t>(end - address), &in)) {
+          unmark_start(address);  // not an instruction the rewrite pass may decode
+          break;
+        }
+        branch(address, in);
+        const uint8_t* at = load_bias + address;
+        const bool plain = !in.vex && in.map == 0 && !in.opsize && !in.fs && !in.gs;
+        const bool jcc8 = !in.vex && in.map == 0 && in.opcode >= 0x70 && in.opcode <= 0x7F;
+        const bool jcc32 = !in.vex && in.map == 1 && in.opcode >= 0x80 && in.opcode <= 0x8F;
+        const int cc = jcc8 ? in.opcode - 0x70 : jcc32 ? in.opcode - 0x80 : -1;
+        if (after_compare && cc >= 0) {
+          // ja/jae fall through to the dispatch; jbe/jb branch to it.
+          const uint64_t n = (cc == 0x7 || cc == 0x6) ? compared + 1 : compared;
+          if (cc == 0x7 || cc == 0x3) entries = n;
+          uint64_t target;
+          if ((cc == 0x6 || cc == 0x2) && BranchTarget(at, address, in, &target)) bound_at[target] = n;
+        }
+        after_compare = false;
+        uint64_t lea_target;
+        if (plain && in.has_modrm && in.mod() == 3 && ((in.modrm >> 3) & 7) == 7 &&
+            (in.opcode == 0x83 || in.opcode == 0x81)) {
+          int32_t imm = 0;
+          if (in.imm_size == 1) imm = static_cast<int8_t>(at[in.length - 1]);
+          else std::memcpy(&imm, at + in.length - 4, 4);
+          if (imm >= 0) { compared = static_cast<uint64_t>(imm); after_compare = true; }
+        } else if (plain && in.opcode == 0x3D && in.imm_size == 4) {
+          int32_t imm;
+          std::memcpy(&imm, at + in.length - 4, 4);
+          if (imm >= 0) { compared = static_cast<uint64_t>(imm); after_compare = true; }
+        } else if (plain && rip_lea(in, address, at, &lea_target)) {
+          table = lea_target;
+          table_reg = in.reg();
+          loaded_reg = -1;
+        } else if (plain && in.opcode == 0x63 && (in.rex & 8) && in.has_mem() && in.base() >= 0 &&
+                   in.index() >= 0 && in.index() != in.base() && in.scale() == 4 &&
+                   in.disp_size == 0) {
+          loaded_reg = in.reg();
+          loaded_base = in.base();
+        } else if (plain && in.opcode == 0xFF && in.mod() == 3 && ((in.modrm >> 3) & 7) == 4) {
+          const int jump_reg = (in.modrm & 7) | ((in.rex & 1) ? 8 : 0);
+          if (loaded_reg >= 0 && jump_reg == loaded_reg && entries != 0) {
+            if (loaded_base == table_reg) resolve_table(address, table, entries);
+            else pending_dispatch.push_back({address, entries, loaded_base});
+          }
+        }
+        if (EndsBlock(in)) break;
+        address += in.length;
+      }
+    }
+    // Hoisted tables, until they add no further code.
+    std::vector<Dispatch> unresolved;
+    for (const Dispatch& d : pending_dispatch)
+      if (!resolve_hoisted(d)) unresolved.push_back(d);
+    pending_dispatch.swap(unresolved);
+    if (next == roots.size()) break;
   }
+  std::vector<uint64_t>().swap(roots);
 
   // The object's whole executable span, for stub placement and diagnostics.
   uintptr_t span_lo = UINTPTR_MAX, span_hi = 0;
@@ -1475,7 +1796,7 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
     code_segments.emplace_back(PageOf(bias + e.start), PageOf(bias + e.end + kPage - 1));
   }
   rewriter.SetLoadTimeCode(std::move(code_segments));
-  for (const Region& r : merged) {
+  for (const Region& r : coverage) {
     uint8_t* p = load_bias + r.start;
     uint8_t* end = load_bias + r.end;
     while (p < end) {
@@ -1489,6 +1810,34 @@ bool RewriteFsAccesses(const char* name, const uint8_t* file, size_t file_size,
       uint8_t* site = p;
       p += in.length;
       if (!rewriter.Rewrite(site, in)) return false;
+    }
+  }
+  // Exactly the instructions the walk decoded, in address order. Starts are
+  // never re-derived by a linear decode of a merged span: a jump into the
+  // middle of an instruction (an anti-disassembly idiom) leaves both
+  // decodings, and a linear pass would keep only the first. A start inside
+  // an instruction whose bytes were just changed no longer has its original
+  // bytes and is left as it is.
+  uint64_t changed_end = 0, limit_lo = 1, limit_hi = 0;
+  for (const StartBits& s : starts) {
+    for (size_t word = 0; word < s.bits.size(); ++word) {
+      for (uint64_t w = s.bits[word]; w != 0; w &= w - 1) {
+        const uint64_t address = s.start + word * 64 + static_cast<uint64_t>(__builtin_ctzll(w));
+        if (address < changed_end) continue;
+        if (address < limit_lo || address >= limit_hi) {
+          limit_lo = address;
+          limit_hi = limit(address);
+        }
+        uint8_t* site = load_bias + address;
+        X86Insn in;
+        if (address >= limit_hi ||
+            !DecodeX86(site, static_cast<size_t>(limit_hi - address), &in)) continue;
+        stats->bytes_decoded += in.length;
+        uint8_t before[16];
+        std::memcpy(before, site, in.length);
+        if (!rewriter.Rewrite(site, in)) return false;
+        if (std::memcmp(before, site, in.length) != 0) changed_end = address + in.length;
+      }
     }
   }
 
@@ -1820,8 +2169,33 @@ LazyObject* NewCodeObjectLocked(uintptr_t lo, uintptr_t hi) {
 
 }  // namespace
 
+namespace {
+
+std::atomic<CodeWriteWatch> g_code_write_watch{nullptr};
+std::atomic<uintptr_t> g_code_write_lo{0}, g_code_write_hi{0};
+
+// The watched range's watch, if [start, start + len) overlaps it.
+void NotifyCodeWrite(uintptr_t start, size_t len) {
+  const CodeWriteWatch watch = g_code_write_watch.load(std::memory_order_acquire);
+  if (watch == nullptr || len == 0) return;
+  const uintptr_t lo = g_code_write_lo.load(std::memory_order_relaxed);
+  const uintptr_t hi = g_code_write_hi.load(std::memory_order_relaxed);
+  const uintptr_t end = len > UINTPTR_MAX - start ? UINTPTR_MAX : start + len;
+  if (start < hi && end > lo) watch();
+}
+
+}  // namespace
+
+void WatchCodeWrites(uintptr_t lo, uintptr_t hi, CodeWriteWatch watch) {
+  g_code_write_watch.store(nullptr, std::memory_order_release);
+  g_code_write_lo.store(lo, std::memory_order_relaxed);
+  g_code_write_hi.store(hi, std::memory_order_relaxed);
+  g_code_write_watch.store(watch, std::memory_order_release);
+}
+
 int ProtectLoadedMemory(void* addr, size_t len, int prot, bool raw_syscall) {
   const auto start = reinterpret_cast<uintptr_t>(addr);
+  if ((prot & PROT_WRITE) != 0) NotifyCodeWrite(start, len);
   if (len == 0 || (start & (kPage - 1)) != 0) return mprotect(addr, len, prot);
   if (len > UINTPTR_MAX - start || start + len > UINTPTR_MAX - (kPage - 1)) {
     errno = EINVAL;
@@ -1903,6 +2277,7 @@ void* MapLoadedMemoryImpl(void* addr, size_t len, int prot, int flags, int fd, i
 void* MapLoadedMemory(void* addr, size_t len, int prot, int flags, int fd, int64_t offset,
                       bool raw_syscall) {
   const bool replace = (flags & MAP_FIXED) != 0 && (flags & MAP_FIXED_NOREPLACE) == 0;
+  if (replace) NotifyCodeWrite(reinterpret_cast<uintptr_t>(addr), len);
   bool forgotten = false;
   if (replace && (flags & MAP_ANONYMOUS) != 0 && !BasicInvalidMapping(addr, len, flags, fd, offset) &&
       gesher_mmap_fixed_replaces(addr, (len + kPage - 1) & ~(kPage - 1)) != 0) {

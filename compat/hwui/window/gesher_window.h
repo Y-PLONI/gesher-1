@@ -29,6 +29,7 @@ namespace gesher {
 
 class InputPane;
 class LayeredBitmap;
+class TouchpadPinch;
 using InputPaneFactory = void* (*)();
 
 struct WindowEvent {
@@ -36,7 +37,7 @@ struct WindowEvent {
     kMouseDown = 1,  // x, y, button
     kMouseUp = 2,    // x, y, button
     kMouseMove = 3,  // x, y, buttons held (button)
-    kWheel = 4,      // x, y, delta (in notches, + is away from the user)
+    kWheel = 4,      // x, y, delta (in notches, + is away from the user; a touchpad's are fractional)
     kKeyDown = 5,    // key (Windows virtual-key code), scan, repeat
     kKeyUp = 6,      // key, scan
     kChar = 7,       // ch (UTF-16 code unit)
@@ -68,6 +69,12 @@ struct WindowEvent {
     // ADR 0088: the user chose item `button` of the window menu's task list
     // (SetTaskMenu).
     kTaskMenu = 31,
+    // Touchpad pinch-to-zoom (docs/input.md): DirectManipulation viewport
+    // scale gestures around (x, y) in client pixels; delta is the incremental
+    // scale factor (> 0, 1.0 = no change) for kPinchUpdate.
+    kPinchBegin = 32,   // x, y
+    kPinchUpdate = 33,  // x, y, delta (scale factor > 0)
+    kPinchEnd = 34,     // x, y
   };
   int32_t type = 0;
   float x = 0, y = 0;
@@ -263,6 +270,10 @@ class Window {
   // to the window (top-level windows), and stops it.
   void AdviseInputPane();
   void UnadviseInputPane();
+  // The window's thread: DirectManipulation Precision Touchpad two-finger
+  // scroll (kWheel) and pinch-to-zoom capture.
+  void AttachTouchpadPinch();
+  void DetachTouchpadPinch();
   // The touch keyboard is at this screen rectangle (empty: hidden): queues a
   // kInputPane event when the part of the client area it covers changed.
   void OnInputPane(int left, int top, int right, int bottom);
@@ -316,6 +327,7 @@ class Window {
   // screen (left, top, right, bottom; empty: hidden) and the rows of the
   // client area it covered when that was last reported.
   std::unique_ptr<InputPane> input_pane_;
+  std::unique_ptr<TouchpadPinch> touchpad_pinch_;
   InputPaneFactory input_pane_factory_ = nullptr;  // native COM test source only
   int input_pane_screen_[4] = {0, 0, 0, 0};
   int input_pane_top_ = -2, input_pane_bottom_ = -2;
@@ -340,6 +352,7 @@ class Window {
   Window* gesture_target_ = nullptr;  // where the pointer gesture under way goes
   bool gesture_active_ = false;
   bool gesture_routed_ = false;  // the gesture goes to gesture_target_ (dropped if gone)
+  bool gesture_pinch_ = false;
   int gesture_touches_ = 0;
   std::atomic<bool> translucent_{false};
   std::atomic<bool> layered_{false};  // WS_EX_LAYERED set (the window's thread)

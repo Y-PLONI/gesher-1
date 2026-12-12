@@ -296,6 +296,13 @@ public final class PackageServiceQueriesTest {
                 + Integer.toHexString(PackageManagerService.glEsVersion()) + ", webview "
                 + webView + ", hardware " + Arrays.toString(hardware));
 
+        // App Widgets: AppWidgetService and Gesher Widgets (docs/app-widgets.md).
+        boolean widgetsListed = false;
+        for (FeatureInfo feature : list) {
+            widgetsListed |= PackageManager.FEATURE_APP_WIDGETS.equals(feature.name);
+        }
+        require(widgetsListed && service.hasSystemFeature(PackageManager.FEATURE_APP_WIDGETS, 0),
+                "App Widgets are implemented but not declared");
         // Never claimed: no backend implements them (docs/system-features.md).
         for (String absent : new String[] {
                 PackageManager.FEATURE_OPENGLES_EXTENSION_PACK,

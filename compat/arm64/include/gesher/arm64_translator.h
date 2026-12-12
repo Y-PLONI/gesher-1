@@ -10,7 +10,8 @@
 //  - Host -> guest. `host_entry(fn)` gives a System V x86-64 stub that enters
 //    the guest: the System V argument registers and stack become AAPCS64
 //    ones, the guest runs on its own stack until it returns to a marker
-//    address, and X0/X1/V0 become RAX/RDX/XMM0. Host code may also call a
+//    address, and X0/X1/V0/V1 become RAX/RDX/XMM0/XMM1 (V registers whole:
+//    a binary128 long double or a vector is 128 bits). Host code may also call a
 //    guest function pointer directly (pthread start routines, qsort
 //    comparators, NativeActivity callbacks...): that faults with DEP on the
 //    non-executable guest page, and the translator's vectored exception
@@ -79,7 +80,8 @@ struct gesher_arm64_api {
 
   // Guest TLS (variant I, TPIDR_EL0). Registers a PT_TLS module and gives
   // its offset from the thread pointer, the same in every thread; -1 if the
-  // static TLS area is full. After relocation, tls_prepare initializes only
+  // layout is invalid/full or backing storage cannot be committed. After
+  // relocation, tls_prepare initializes only
   // the loader owner's blocks. Publication initializes other threads while
   // retaining any mutations made by that owner's IFUNC calls.
   int64_t (*tls_register)(size_t total_size, size_t align);

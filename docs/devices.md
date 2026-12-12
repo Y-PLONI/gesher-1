@@ -160,9 +160,19 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   is a BitTube's fd; events are dispatched on the Looper's thread
   (`dispatchSensorEvent`, `dispatchFlushCompleteEvent`). No direct channels,
   no data injection, no dynamic sensors.
+- NDK sensor inventory and ordinary Looper event queues use the same sources,
+  handles and boot-time event timestamps as the Java path. Native accelerometer,
+  gyroscope and magnetic-field sampling requests use at least a 5 ms interval.
+  Elevated-rate access with `HIGH_SAMPLING_RATE_SENSORS` needs a permission-verified
+  native path. Native direct channels and additional-info events are unavailable.
 
 ## Cameras
 
+- NDK Camera2 (`compat/devices/camera_ndk.cc`) provides `ACameraManager_*`
+  enumeration and `ACameraDevice` open/close over the same Camera2 service.
+  Camera characteristics, capture requests and sessions are not implemented,
+  so `dlopen("libcamera2ndk.so")` stays unavailable and an app that probes the
+  library keeps using Java Camera2.
 - `media.camera` (`CameraService`, cameraserver's ICameraService) runs in the
   app's own process: `Services.installInProcess` (single process) and
   `GesherAppProcess` (each app process of the Gesher device) put it into the
@@ -300,11 +310,17 @@ Tests: `tools/test_captioning_contracts.py`, `tests/captioning/caption_windows_t
   `data`. It requests ordinary runtime CAMERA consent before starting camera work;
   refusal returns `RESULT_CANCELED`. `com.gesher.camera.extra.AUTO_CAPTURE_MS`
   takes it by itself after permission admission (tests).
-- This opening check is one part of [#56/C07](https://github.com/gesher-runtime/gesher/issues/56).
-  It does not complete active-session revocation, AppOps data-delivery ownership,
-  proxy-attribution chains, foreground/privacy policy or hardware qualification.
-  [Admission validation and its boundaries](research/camera-permission-admission-2026-11-22.md)
-  describe the focused evidence.
+- Camera2 checks the authenticated package's effective camera AppOps mode before
+  assigning the device. It starts one operation when opening the capture source
+  and ends it on failure, close, eviction or revocation. A mode or foreground
+  change that removes access disconnects the owner with `ERROR_CAMERA_DISABLED`.
+  The capture worker closes any source it owns when an in-flight read returns.
+  [Android 16 camera service](https://android.googlesource.com/platform/frameworks/av/+/refs/heads/android16-release/services/camera/libcameraservice/CameraService.cpp)
+- [#56/C07](https://github.com/gesher-runtime/gesher/issues/56) also tracks
+  ongoing Legacy Camera enforcement, trusted proxy attribution, sensor privacy
+  and target-runtime validation. The
+  [original admission report](research/camera-permission-admission-2026-11-22.md)
+  records the initial permission and UID validation.
 - Not there: reprocessing, offline sessions, extensions, torch, high-speed
   sessions, multi-resolution readers, ImageReader surfaces used by other
   producers than the camera (MediaCodec...), preview into SurfaceView or
@@ -323,7 +339,20 @@ photograph a document such as a cheque. The Control Center's Camera card has
   (`CameraImageSource.DEVICE_ID`), a fixed-focus rear camera whose frames are an
   image the user selects with the Windows file picker when an app starts using
   it (offered at 2592x1944, 1920x1080, 1280x960, 1280x720 and 640x480; the image
-  is scaled into the configured size with its shape kept, on black). Opening one
+  is scaled into the configured size with its shape kept, on black). After picking
+  an image file, a native preview dialog lets the user adjust zoom (including
+  zooming out below 100% to add black margins for apps with viewfinder guides such
+  as cheque deposit) and drag to reposition before the image is sent to the app.
+  The image cannot be dragged out of the frame: zoomed in it pans until its edge
+  meets the frame's, zoomed out until it touches the frame's edge. The framing is
+  chosen in the preview's frame; a frame of another size (a legacy picture at its
+  picture-size, another Camera2 stream) shows the same image point at its centre
+  with all of the previewed view inside it, so a different aspect ratio adds view
+  on one side rather than losing what the user framed. Only the part of the image
+  inside the frame is decoded (a region decode, at the coarsest sample with an
+  image pixel per frame pixel), so zooming in costs no more memory than the fitted
+  image; a BMP or GIF without region decoding is decoded whole at that sample.
+  Opening one
   of the PC's cameras asks first: "Use the PC camera" or "Choose an image from
   the PC". Without the setting nothing changes. The image is shown as Windows
   shows the file (its EXIF orientation applied), and has nothing to focus: an

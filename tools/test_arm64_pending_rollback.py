@@ -41,11 +41,12 @@ def main() -> None:
         "@REGISTRY@": section(source, "struct CodeRegion {", "// --- guest TLS"),
         "@TLS@": section(source, "constexpr size_t kTcbSize =", "// --- the exclusive monitor"),
         "@ENTRIES@": section(source, "std::mutex g_entry_mutex;", "// --- acquire loads"),
-        "@RETIRE@": section(source, "void ApiRemoveCode(", "uint64_t ApiCall("),
+        "@RETIRE@": section(source, "void ApiAddCode(", "uint64_t ApiCall("),
         "@CLASSIFY@": section(source, "bool InGuestCode(uintptr_t addr) {", "uint32_t GuestFpcr()"),
         "@BINDINGS@": section(source, "void AddVaListFunction(const void* fn, int index) {", "bool InTranslatorCode("),
         "@PROTECTION@": section(source, "void GuestProtectionChanged(const void* start,", "void* EmitGuestCode("),
-        "@COUNTERS@": section(source, "struct Counter {", "class Env final"),
+        "@COUNTERS@": section(source, "// --- per-thread counters", "// VirtualQuery for the translator"),
+        "@ENV_GLOBALS@": section(source, "std::mutex g_envs_mutex;", "class Env final"),
         "@ATTACH@": section(source, "  void Attach() {", "  // The thread is exiting."),
         "@ICACHE@": section(source, "  void InstructionCacheOperationRaised(", "  void CallSVC(std::uint32_t swi) override {"),
         "@CALLSVC@": section(source, "  void CallSVC(std::uint32_t swi) override {", "  void ExceptionRaised("),
@@ -57,11 +58,16 @@ def main() -> None:
             raise ValueError(f"ARM64 pending rollback fixture marker changed: {marker}")
         template = template.replace(marker, production)
         print(marker + " production SHA256 " + hashlib.sha256(production.encode()).hexdigest(), flush=True)
-    # Reuse the same test contract for both implementations, changing only
-    # test call names; no production allocator/rollback body is rewritten.
+    # Reuse the same assertions for both implementations. Only fixture call
+    # names and its six live-block storage seams change: the translated owner
+    # can decommit pages, so it needs mappings rather than stack arrays.
+    # No production allocator/rollback body is rewritten.
     native_test = (ROOT / "tests/native/arm64_native_rollback_host.cc.in").read_text(encoding="utf-8")
     tls_test = section(native_test, "void TestTls() {", "}  // namespace fixture")
     tls_test = tls_test.replace("NativeTls", "ApiTls").replace("native ARM64 rollback", "ARM64 pending rollback")
+    if tls_test.count("std::array<uint8_t, kTlsBlockSize>") != 6:
+        raise ValueError("ARM64 shared TLS storage boundary changed")
+    tls_test = tls_test.replace("std::array<uint8_t, kTlsBlockSize>", "TlsTestBlock")
     if template.count("@TLS_TEST@") != 1:
         raise ValueError("ARM64 shared TLS test marker changed")
     template = template.replace("@TLS_TEST@", tls_test)

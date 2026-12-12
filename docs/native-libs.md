@@ -52,9 +52,13 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   - applies relocations — `R_X86_64_RELATIVE`/`RELATIVE64`, `RELR`,
     `GLOB_DAT`, `JUMP_SLOT`, `64`, `IRELATIVE`, and the TLS relocations
     `DTPMOD64`/`DTPOFF64`/`TPOFF64`;
-  - resolves `DT_NEEDED` against already-loaded objects, the APK's extracted
-    `lib/x86_64` (search paths), or the bionic shim (which provides the
-    standard libraries' symbols without a real `.so`);
+  - resolves `DT_NEEDED` against already-loaded objects, the executable's
+    `LD_LIBRARY_PATH`, the requesting object's `DT_RUNPATH`, the configured
+    library directories and the bionic shim. A file-backed object expands
+    `$ORIGIN` to its canonical parent directory. Both supported guest ABIs
+    expand `$LIB` to `lib64`. Each object's RUNPATH applies to its own
+    dependencies. Class-loader namespaces and paths inside ZIP archives
+    remain separate gaps;
   - runs `DT_INIT`/`DT_INIT_ARRAY`, and finds exports (`JNI_OnLoad`, `Java_*`)
     by GNU/SysV hash for the JNI layer.
 
@@ -104,6 +108,15 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   the stand-in, `patches/art/0802` and `0803`). `GESHER_ART_SHIM=0` turns it
   off.
 
+- **The ART symbol layer for ART-hooking frameworks**
+  ([0098](decisions/0098-art-symbol-layer.md)). Every app process that loads
+  x86-64 code gets the x86-64 stand-in `libart.so` (which also serves the
+  packers above): LSPatch's and LSPosed's LSPlant, Pine or SandHook find it in
+  `/proc/self/maps`, call the ART functions it exports (each does what ART's
+  does, on Gesher's ART) and hook its hookable ones inline; once loaded code
+  patches it, ART calls those through it (`patches/art/0805`), so the hooks
+  run as on a device. `/proc/self/maps` shows private file mappings as `p`.
+
 - **The ELF loader as `/system/bin/linker64`**
   ([0096](decisions/0096-elf-loader-as-system-linker64.md)). The loader is
   the process's dynamic linker, so it has Android's name for one:
@@ -122,9 +135,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **360 Jiagu shells pick their library by the device's ABI**
   ([0095](decisions/0095-jiagu-shell-abi-selection.md)). The stub copies
   `libjgcge_x86.so`/`libjgcge_x64.so` from the APK's assets when
-  `Build.CPU_ABI` (and its other probes) say x86, as on Gesher and any x86-64
-  device with ARM translation. An app protected without Jiagu's x86 support
-  has no such assets and fails there, as it would on such a device.
+  `Build.CPU_ABI` (and its other probes) say x86. An app that ships only
+  `arm64-v8a` native libraries sees `arm64-v8a` as its ABI on Gesher (0095),
+  so the stub takes its arm64 library, which runs through translation.
 
 - **The bionic shim** (`compat/bionic/`, CMake target `gesher_bionic`,
   `gesher/bionic_shim.h`): the libc/libm/libdl/liblog/pthread symbols an app
@@ -211,9 +224,8 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     load, under the loader's lock, so no other load (into the same
     reservation or not) runs in between. Only the named library goes there;
     its dependencies load anywhere.
-  - A library loaded into a reservation is never unloaded: `dlclose` returns
-    0 and keeps it loaded, as it does every library in gesher (bionic would
-    unload it at its last reference). The caller may still unmap its
+  - A library loaded into a reservation remains resident after `dlclose`
+    releases its reference. The caller may still unmap its
     reservation after `dlclose`, or map over it, as the contract allows: once
     such a `munmap` or anonymous `MAP_FIXED` `mmap` through the shim is
     certain to take place (valid arguments, and for `MAP_FIXED` a range of one
@@ -262,7 +274,11 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     `WaitOnAddress` futexes on 32-bit words inside the bionic-sized objects,
     honouring bionic's static initializers (recursive/error-check type in
     bits 14-15 of the mutex's first word): attrs, create/join/detach/exit,
-    mutexes (normal/recursive/error-check, timed), condition variables
+    mutexes (normal/recursive/error-check, timed; bionic's own layout, the
+    lock state in the first word and the owner's tid in the second, and wakes
+    that also reach futex system calls on the word, since a library with its
+    own copy of bionic's mutex code, such as Appdome's loader, may lock a
+    mutex it then passes to `pthread_cond_wait`), condition variables
     (timed, monotonic), rwlocks, once, keys with destructors at thread exit,
     `__cxa_thread_atexit_impl`. On a thread the shim did not start (ART's,
     or a Windows thread host code calls back on), the first key set arms a
@@ -345,8 +361,8 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     `ALooper_addFd`'s System V callback is wrapped in a `LooperCallback` that
     sets the thread up for loaded code; `ALooper_pollOnce`/`pollAll`/`wake`/
     `removeFd`/`acquire`/`release`;
-  - `ASensorManager_*`/`ASensorEventQueue_*`/`ASensor_*`: a device with no
-    sensors (an empty list, queues that never deliver);
+  - `ASensorManager_*`/`ASensorEventQueue_*`/`ASensor_*`: the Windows sensor inventory and sampled events shared with Java
+    (docs/devices.md). Direct channels are unavailable;
   - `ATrace_*`: no-ops, `isEnabled` false;
   - `AStorageManager_*`: mounting OBBs is not supported (the callback gets
     `AOBB_STATE_ERROR_INTERNAL` from another thread, as the platform's comes
@@ -362,6 +378,28 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
 - **Graphics** ([0023](decisions/0023-native-libs-ndk-graphics.md),
   `compat/bionic/ndk_graphics.cmake`: the OBJECT library
   `gesher_ndk_graphics`, linked into dalvikvm and `gl_window_test`):
+  - `vulkan_core.cc` and `vulkan_wsi.cc` expose Vulkan 1.0 and WSI
+    (`VK_KHR_surface`, `VK_KHR_android_surface`, `VK_KHR_swapchain`) through
+    typed guest ABI thunks to the Windows system Vulkan loader. A real Windows
+    ICD owns the instances, devices, queues, surfaces, swapchains and memory.
+    A missing loader returns `VK_ERROR_INCOMPATIBLE_DRIVER` at instance
+    creation. When the host loader supports `VK_KHR_surface` and
+    `VK_KHR_win32_surface`, `VK_KHR_android_surface` translates
+    `ANativeWindow` surfaces to Win32 surfaces (taking over painting on
+    `Win32Surface` windows, or using a hidden helper window with staging-buffer
+    readback into `ANativeWindow_lock`/`ANativeWindow_unlockAndPost` for child
+    `ANativeWindow`s). A child surface offers only the host's 8-bit RGBA/BGRA
+    formats that readback can post. As on Android, its swapchain may take any
+    extent from 1x1 up to the device's `maxImageDimension2D` (`currentExtent` is
+    the window's size): the swapchain sets the window's buffers to its extent,
+    which the consumer scales, and to RGBA_8888 when their format is not a
+    4-byte one, and the last swapchain of a window gives the buffers back their
+    own size. A frame that does not reach the window is reported as
+    `VK_ERROR_SURFACE_LOST_KHR`. Zero layers are exposed and only the default
+    allocator is supported; external memory and synchronization, custom allocation
+    callbacks and framework `android.hardware.vulkan.*` feature flags remain
+    outside this implementation. See
+    [the focused contract](../tests/native/vulkan-core/README.md).
   - `libandroid_window.cc`: `ANativeWindow_acquire`/`release`/`getWidth`/
     `getHeight`/`getFormat`/`setBuffersGeometry`/`lock`/`unlockAndPost`/
     `setBuffersTransform`/`setBuffersDataSpace`/`getBuffersDataSpace`/
@@ -402,6 +440,14 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     to the window until `eglDestroySurface`. Android-only config attributes
     are dropped/answered, `EGL_NATIVE_VISUAL_ID` is a HAL pixel format,
     callbacks get Microsoft-ABI trampolines.
+    `eglInitialize`/`eglTerminate` on the default display are counted as
+    Android's libEGL counts them (an app's libraries, the Java bindings and
+    hwui share the display): an `eglTerminate` gives back only its caller's
+    reference; the last one destroys the contexts and surfaces made on the
+    display through these entry points, and until the next `eglInitialize`
+    configs, contexts and surfaces are refused with `EGL_NOT_INITIALIZED`.
+    ANGLE's display itself stays initialized, since Gesher's own GPU work in
+    the process shares it (on Android that runs in another process).
   - **Presenting when GL owns the HWND**: the Gesher window paints its CPU
     back buffer on `WM_PAINT`; while an EGL window surface is on it,
     `egl_gles.cc` subclasses the HWND so `WM_PAINT` only validates (the
@@ -427,13 +473,12 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
     window manager grants no input channels to layers). Checked by
     `tests/native/surface_control_test.c` through
     `surface_control_host_test.exe`. `hardware_buffer_java.cc` adds
-    `AHardwareBuffer_fromHardwareBuffer` for the HardwareBuffers of an
-    `ImageReader`'s images (the Java HardwareBuffers of
-    `compat/media/surface/reader_surface.cc`, [media.md](media.md)): the
-    image's pooled RGBA8 AHardwareBuffer (`gesher/rgba_buffers.h`, in
-    `hardware_buffer.cc`), checked by `tests/native/reader_buffer_test.c`; it
-    also registers `android.hardware.SyncFence`'s natives over the native
-    fences.
+    `AHardwareBuffer_fromHardwareBuffer` for Java allocations and
+    `ImageReader`'s pooled RGBA8 buffers ([media.md](media.md)). The caller
+    borrows the same native storage. Keeping it beyond Java close requires
+    `AHardwareBuffer_acquire`. `tests/native/reader_buffer_test.c` exercises
+    both sources. This file also registers `android.hardware.SyncFence`'s
+    natives over the native fences.
 
 - **NativeActivity** ([0032](decisions/0032-native-libs-native-activity.md),
   `compat/bionic/native_activity.cmake`: the OBJECT library
@@ -466,8 +511,9 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   - `choreographer.cc`: `AChoreographer_getInstance` (per thread, on its
     Looper), `postFrameCallback`/`64`/`Delayed`/`Delayed64`,
     `postVsyncCallback` and `AChoreographerFrameCallbackData_*`, the refresh
-    rate callbacks; a 60 Hz vsync clock, callbacks run from the thread's
-    Looper when it is polled.
+    rate callbacks; the vsync of the monitor showing the app's window
+    (`display_timing.cc`: the DXGI output's vertical blank at the rate
+    Windows reports), callbacks run from the thread's Looper when it is polled.
 
 - **Unresolved data imports** no longer fail a load: the loader binds each to
   its own slot in a reserved, inaccessible region and prints "data '...' is
@@ -485,13 +531,71 @@ AInputQueue, AChoreographer). It builds in steps, each verified in CI
   per-thread proxy. The `.so` only sees proxy `JNIEnv`/`JavaVM` objects whose
   System V tables forward to ART's Microsoft-ABI ones; variadic and `va_list`
   calls are turned into `jvalue` arrays by the method's parameter types.
-  DT_NEEDED libraries are looked up next to the library (an APK's
-  `libc++_shared.so`).
+  The APK's extracted library directory is a default DT_NEEDED search path.
 
 - **gesher-app** copies the APK's `lib/x86_64/*.so` into
   `ApplicationInfo.nativeLibraryDir` before launching
   (`app/java/com/gesher/app/NativeLibs.java`), which the app's class loader
   searches for `System.loadLibrary`.
+
+- **Libraries stored in an APK** (`compat/bionic/zip_library.cc`, issue
+  #695). bionic's linker opens a path with `!/` as a zip file and an entry
+  in it (`linker.cpp` `open_library_in_zipfile`): LSPatch's patched APKs call
+  `System.load("<data>/app/<pkg>-1/base.apk!/assets/lspatch/so/x86_64/liblspatch.so")`,
+  and an app that keeps `extractNativeLibs="false"` has such paths in its
+  library search path on a device. gesher-base's `dlopen` (what
+  `System.load` reaches) hands such a path to the JNI bridge, and the bionic
+  shim's `dlopen`/`android_dlopen_ext` (an app library's own) handle it the
+  same way, with bionic's rules:
+  - the path is normalized as bionic's `normalize_path` does (`//`, `/./`,
+    `<dir>/..`; it must be absolute: `/...`, or on Windows `D:/...`); the
+    zip is the part before the first `!/`, the entry what follows it;
+  - a normalized path of 512 bytes or more, a zip that is missing or not a
+    zip, a missing entry, a compressed (not `STORED`) entry, or one whose
+    data does not start at a multiple of 4096 in the file (`zipalign -p`
+    aligns them) is not loaded: then the path is opened as a file, and when
+    there is none the error is bionic's `dlopen failed: library "<path>"
+    not found`, with the path as given;
+  - the library is mapped from the zip itself (`gesher::elf::LoadFileRange`),
+    through the descriptor its entry was read from, as bionic does: each
+    segment is a private view of the APK at the entry's offset plus the
+    segment's (copied only where a segment cannot be a view, as for any
+    file), within the entry's bytes;
+  - it is named, and `dladdr`/`dl_iterate_phdr` report it, as the zip's
+    realpath (of its open descriptor) + `!/` + the entry; a second load of
+    that path returns the same handle. That path string is what identifies
+    it: bionic matches the file's device, inode and offset instead, so two
+    names of one APK (hard links) would load two copies here. An APK path
+    never returns a library of the same base name
+    loaded from a directory. The other way round, `gesher::elf::Load` (the
+    JNI bridge's, `System.load` of a file) never returns the APK's library
+    for its base name or soname; the bionic shim's `dlopen` of a path still
+    returns any loaded library whose soname or base name matches first, as it
+    does for every path (this loader's one-object-per-name rule). Without a
+    `DT_SONAME` no bare name finds it (bionic gives API 23+ apps' libraries
+    none);
+  - its `DT_NEEDED` libraries are looked up in the app's library
+    directories (its extracted `lib/<abi>`, as bionic's namespace search
+    path has it), never in the zip, whose "directory" is never noted as a
+    library directory: a `zip!/dir` on a search path is not searched (an app
+    whose `lib/<abi>` were not extracted would need it; Gesher extracts them);
+  - `RTLD_NOLOAD` (gesher-base's and the shim's `dlopen`) returns the library
+    only when it is loaded, else fails with bionic's `library "<path>" wasn't
+    loaded and RTLD_NOLOAD prevented it` (`not found` when the path names no
+    usable entry); for other ELF paths `RTLD_NOLOAD` is still not honoured.
+    `android_dlopen_ext` with `ANDROID_DLEXT_FORCE_LOAD` of one already
+    loaded fails with `android_dlopen_ext: extended flags 0x40 are not
+    supported`, as for any path (this loader cannot load a second copy),
+    and with `RTLD_NOLOAD` too it fails with the `RTLD_NOLOAD` text, as
+    bionic, which then does not look for a loaded library;
+  - the stand-in libart.so of ART-hooking packers (`LoadArtShimFor`, ADR
+    0086) is not provided for a library stored in an APK: it is chosen by
+    reading the library's file, which such a path does not name.
+  Gesher still extracts `lib/<abi>/*.so` at install, so `System.loadLibrary`
+  keeps finding them there. `tests/native/apk_zip_dlopen_test.cc` checks
+  these rules on APKs it writes around `apk_zip_lib.so`, and `gesher.ApkZipTest`
+  (`tests/native/java`) `System.load`s such a path through ART and the JNI
+  bridge.
 
 ## Steps and status
 
@@ -751,8 +855,9 @@ see "After that" for what is left._
   GAINED_FOCUS, and on the main thread onContentRectChanged (0, 0, 400, 800)
   and onNativeWindowRedrawNeeded; EGL 1.5 on ANGLE, a 400x800 window surface,
   glReadPixels 40,000 green / 280,000 blue / 0 other, `eglSwapBuffers`; the
-  refresh rate callback (16,666,667 ns), a vsync callback with one frame
-  timeline, 30 `postFrameCallback64` frames with increasing times; the window
+  refresh rate callback (the period of the monitor Windows reports), a vsync
+  callback with three consistent frame timelines, 30 `postFrameCallback64`
+  frames with increasing times no closer than a refresh period; the window
   read back with `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` (40,000
   green, 280,000 blue, the triangle centred); a posted WM_LBUTTONDOWN/UP at
   (100, 150) reaches the library as AMotionEvent DOWN/UP at (100, 150)
@@ -807,7 +912,60 @@ see "After that" for what is left._
   `dlsym` results
   other than `JNI_OnLoad`/`JNI_OnUnload`/`Java_*` are raw System V
   addresses. No linker namespaces: all app libraries share one global scope.
-  `dlclose` (class loader unloading) runs fini functions but never unmaps.
+- **`dlclose` unloads at the last reference** (N06, issue #738), as bionic's
+  `soinfo_unload` does. Every handle that `dlopen`, `android_dlopen_ext`,
+  ART's `System.loadLibrary` (through the host `dlopen`) and `RTLD_NOLOAD`
+  return holds a reference (an already loaded library is found by the
+  identity of its file); `dlclose` releases one (`elf::Close`), and a
+  `dlclose` of a handle with none left fails with `dlerror`. When nothing
+  keeps a load group any more, its finalizers run (each library's
+  `DT_FINI_ARRAY` in reverse, then `DT_FINI`, libraries in reverse order of
+  initialization, all before any of them is withdrawn), it leaves `dlsym`,
+  `dl_iterate_phdr` (`dlpi_subs` counts it), `dladdr` and the arm64
+  translator's code ranges, the JNI entry stubs made for its functions are
+  forgotten, and its pages are unmapped. The next `dlopen` maps it afresh:
+  its constructors run again over fresh `.data`/`.bss`, which is what an
+  engine that unloads and reloads its libraries in one process (Unity's
+  `libmain.so` reloading `libunity.so`/`libil2cpp.so`) needs. What keeps a
+  library loaded:
+  - another open reference to it or to any library of its load group (bionic
+    counts references on the group's root);
+  - a live library whose `DT_NEEDED` names it, or whose relocations bound to
+    it, also through gesher's global-scope fallback (bionic counts only
+    `DT_NEEDED`; keeping the bound library is the safer choice here);
+  - `RTLD_NODELETE` or `DF_1_NODELETE`, and the main executable. `RTLD_GLOBAL`
+    alone does not keep a library, as in bionic;
+  - a pending `thread_local` destructor (`__cxa_thread_atexit_impl`) of the
+    library, until it ran, and an NDK camera or sensor callback (lifetime
+    pins); a library whose finalizer registers one is still finalized but
+    stays mapped until the destructor ran;
+  - an `atexit`/`__cxa_atexit(…, NULL)` registration of its code, or
+    `pthread_atfork` handlers registered without a dso: those run for the
+    life of the process, so the library stays loaded for good. Entries with
+    the library's `__dso_handle` do not keep it: its own finalizer's
+    `__cxa_finalize(dso)` runs its `__cxa_atexit` entries and then
+    unregisters its `pthread_atfork` handlers (the NDK's `pthread_atfork`
+    passes the dso), as bionic's `__unregister_atfork`, waiting for a fork
+    that is running handlers; a fork after the unload runs none of them;
+  - `PT_TLS`: a library with thread-locals is not unloaded yet (its TLS
+    module stays registered), and a library in a caller's reservation (see
+    `android_dlopen_ext` above).
+  A `dl_iterate_phdr` callback running for a library keeps its pages mapped
+  until it returns. A `dlopen` from a finalizer of a library being unloaded
+  does not return that library; a `dlopen` from another thread is serialized
+  with the unload under the loader's lock and then loads a fresh copy. In a
+  forked child, libraries another thread was finalizing at the fork stay
+  loaded and are never finalized again. Each `dlclose` with
+  `GESHER_TRACE_DL` set names the libraries it unloads or keeps and why
+  (open references, a pin, nodelete, TLS, a reserved mapping, `DT_NEEDED`,
+  relocation-dependent), and each `dlopen` its flags. Full ART class-loader
+  unloading does not exist (ART never closes its handles), and libraries
+  with `PT_TLS` are not retired yet. Tested by `tests/native/dlext_test.c`
+  (x86-64 and arm64-v8a: reload, `RTLD_GLOBAL`, `RTLD_NODELETE`,
+  `RTLD_NOLOAD`, an open racing a close), `tools/test_elf_finalizers.py`
+  (the production collection, pins, the open's wait and the forked child)
+  and `tools/test_jni_stub_retirement.py`; `tests/native/elf-close-lifecycle`
+  is the standalone Android/Linux oracle.
 - **libc++**: every import of the NDK's `libc++_shared.so` now resolves.
   Locales other than C/UTF-8 do not exist (collation and `strftime_l` are the
   C locale's). Symbolic links: `symlink` fails with `EPERM` and `readlink`
@@ -839,17 +997,19 @@ see "After that" for what is left._
   `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGTRAP`) do not reach the `.so`'s handlers
   (a crash reporter's): Windows exceptions in loaded code go to ART's fault
   handling and the loader's diagnostics; the handler gets no machine context
-  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `sigaltstack` is only
-  recorded; `kill` of other processes is `ESRCH`. A `SIG_DFL` that would
+  (`ucontext` is zeroed); `alarm`/`setitimer` timers; `kill` of other
+  processes is `ESRCH`. `sigaltstack` follows Linux (`SS_ONSTACK` while in
+  use, `EPERM` for a change then, `SS_DISABLE`, `SS_AUTODISARM`,
+  `MINSIGSTKSZ`/`ENOMEM`), and an `SA_ONSTACK` handler runs on the supplied
+  stack: an x86-64 handler on a switched stack, a translated ARM64 handler
+  with its guest stack pointer there (`gesher/signal_stack.h`). A `SIG_DFL` that would
   terminate does (`abort()` for the core-dumping signals).
 - **libandroid stand-ins**: sensors (none), tracing (off), performance hints
   (unsupported; `APerformanceHint_getManager` returns `nullptr`, sessions
   fail cleanly), OBB mounting (unsupported; scanning works),
-  AChoreographer's vsync (a 60 Hz clock, not the display's). Not provided at
+  (AChoreographer follows the real display: see `choreographer.cc` above). Not provided at
   all (they bind to the aborting stubs):
-  `ASurfaceTexture_*`, `AHardwareBuffer_toHardwareBuffer` (the only Java
-  HardwareBuffers are ImageReader images' buffers, which
-  `AHardwareBuffer_fromHardwareBuffer` imports), `ASurfaceTransaction_fromJava`,
+  `ASurfaceTexture_*`, `AHardwareBuffer_toHardwareBuffer`, `ASurfaceTransaction_fromJava`,
   `ASurfaceTransaction_setLuts`, `AThermal_*`,
   `ASharedMemory_dupFromJava`, `android_getaddrinfofornetwork` & co.
   AInputReceivers are refused (null): no input channels for layers.

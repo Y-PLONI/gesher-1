@@ -31,9 +31,10 @@ on a device. Work happens on branch `wip/input`; ADR 0027 has the decisions.
   no evdev). Not built: MotionPredictor (TFLite), InputFlags, the cxx bridge.
 - **InputChannel over gesher-base**: `openInputChannelPair` makes a
   `socketpair(AF_UNIX, SOCK_SEQPACKET)`, which gesher-base
-  (`compat/posix/src/socket.cc`) makes a connected loopback UDP pair:
-  message boundaries and order are kept; a full buffer drops instead of
-  blocking, and a closed peer is no hangup (the connection bounds what is
+  (`compat/posix/src/socket.cc`) makes a loopback TCP connection carrying
+  framed records (roadmap N44): records keep their boundaries and order, a
+  full peer blocks the publisher or fails it with `EAGAIN`, and a closed
+  peer is end of file and a hangup (the connection still bounds what is
   unfinished, below).
 - **The framework's natives** (`input_jni`): core/jni's
   `android_view_InputChannel`, `_InputEventReceiver`, `_InputEventSender`,
@@ -54,6 +55,36 @@ on a device. Work happens on branch `wip/input`; ADR 0027 has the decisions.
     SCROLL with `AXIS_VSCROLL` (notches, + away from the user) and
     `AXIS_HSCROLL` (+ right, WM_MOUSEHWHEEL). A move at the same place is
     dropped.
+  - Precision Touchpad two-finger scroll and pinch-to-zoom
+    (`compat/hwui/window/touchpad_pinch.{h,cc}`, `touchpad_gesture.h`,
+    `compat/input/translate.cc`): Windows DirectManipulation owns
+    `PT_TOUCHPAD` contacts (`DM_POINTERHITTEST`; touchscreen and pen contacts
+    continue via `WM_POINTER*`). A contact DirectManipulation owns gets no
+    `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` from Windows (#778: a zoom-only viewport
+    swallowed two-finger scrolling), so the viewport pans as well as zooms
+    (translation X/Y with rails and inertia, scaling) over content
+    `TouchpadPinch::kContentMargin` pixels larger than it on each side, recentered
+    when a manipulation ends. Each manipulation is measured from the last
+    transform seen (the centered one after a recentering), so the
+    recentering's own manipulation moves nothing, and new fingers during
+    inertia start a new one. A pan with no scale change, inertia included, is
+    the wheel scroll Windows gave before: `kWheel` at the cursor in fractional
+    notches of Android's scroll factor (64dp at `GESHER_DISPLAY`'s density, so
+    content follows the fingers), `SCROLL` with `AXIS_VSCROLL`/`AXIS_HSCROLL`
+    and the held modifiers. A scale change makes the manipulation a pinch:
+    its pan is never a scroll, and it produces `kPinchBegin`/`kPinchUpdate`/`kPinchEnd`,
+    translated to a 2-finger `SOURCE_MOUSE` `MotionEvent` stream centered on the
+    cursor with `MotionClassification::PINCH`, `ToolType::FINGER`, and
+    `AXIS_GESTURE_PINCH_SCALE_FACTOR` (never coalesced so incremental scale
+    factors are preserved). Focus loss during a pinch cancels it
+    (`ACTION_CANCEL`), and also in a popup the pinch was routed to
+    (`kMouseCancel`), ending the routed gesture so later input follows the
+    current route. Ctrl+wheel (`WM_MOUSEWHEEL` with `MK_CONTROL`, from a
+    mouse or a non-Precision touchpad driver) stays an `ACTION_SCROLL` with
+    `META_CTRL_ON`, as Android delivers it: a wheel notch is not turned into a
+    synthetic pinch, which would replace the application's own Ctrl+scroll (a
+    discrete pinch's priming and scaling MOVEs are also batched into one event
+    by InputConsumer, so ScaleGestureDetector would not apply its scale).
   - Touch (`SOURCE_TOUCHSCREEN`, device 2, tool FINGER) from WM_POINTER*
     for `PT_TOUCH` (a pointer Windows does not know, as in a posted message,
     is taken as a finger); pen is `SOURCE_STYLUS|SOURCE_TOUCHSCREEN`, device
@@ -298,7 +329,17 @@ ci run 40038368343 (commit 40d5053), windows-2022 and windows-2025, from
   back with libinput's InputConsumer as HOVER_ENTER, DOWN, BUTTON_PRESS,
   MOVE, BUTTON_RELEASE, UP, SCROLL and KEYCODE_A (scan 30, repeat 0 then 1);
   injected touch as DOWN/MOVE/UP on SOURCE_TOUCHSCREEN; every finished
-  signal read by the connection; injected shift+A with META_SHIFT_ON.
+  signal read by the connection; injected shift+A with META_SHIFT_ON; and
+  (`probes/input/touchpad_probe.cc`) a real DirectManipulation viewport on a
+  real HWND: centered at attach; the viewport moved for real, its own queued
+  DirectManipulation callbacks reaching the production handler, is wheel
+  notches and is recentered, and the recentering's own manipulation scrolls
+  nothing; fingers resting past the update timer still scroll; through the
+  handler's status and content calls, a pan with inertia is wheel notches,
+  a zoom is pinch begin/updates/end, new fingers during a pinch's inertia
+  scroll, Cancel. A physical Precision Touchpad is not
+  available to CI; `tools/test_touchpad_pinch_contracts.py` runs the gesture
+  logic (`touchpad_gesture.h`) on the host.
 - `PASS  dalvikvm: input: Win32 window messages to a Java InputEventReceiver
   (MotionEvent, KeyEvent, Generic.kcm)` (`tests/dex-graphics/gesher/InputTest.java`,
   framework.jar and gesher-app.jar), with its own checks:
@@ -376,11 +417,9 @@ holds no state of the window session's, so it is usable from there as is.
   cannot type still reach the focused view as `ACTION_MULTIPLE` KeyEvents.
 - One process: an InputChannel's fd cannot cross processes yet (gesher-base
   does not duplicate sockets into another process).
-- SOCK_SEQPACKET as UDP: no hangup on close; a full buffer drops (bounded by
-  `max_in_flight`).
 - Not built: MotionPredictor, InputFlags, the Rust InputVerifier,
   InputQueue (NativeActivity's input), InputDevice natives
-  (`android_view_InputDevice` is not registered), touchpad gestures,
+  (`android_view_InputDevice` is not registered), non-pinch touchpad gestures,
   pointer capture, drag events, `WM_POINTER` for the mouse
   (EnableMouseInPointer is off).
 - Event ids are a counter per connection; no HMAC (`INVALID_HMAC`), so

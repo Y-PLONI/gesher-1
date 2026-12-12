@@ -27,7 +27,9 @@
 //    interrupt x86-64 code or other blocking calls, which take it at their
 //    next delivery point. A handler of translated code leaves the
 //    interrupted code's FPCR/FPSR as they were, as sigreturn does.
-//  - sigwait/sigwaitinfo/sigtimedwait take pending signals.
+//  - sigwait/sigwaitinfo/sigtimedwait take pending signals. A handler for an
+//    unblocked signal outside the set interrupts sigwaitinfo/sigtimedwait;
+//    Android's sigwait retries.
 //  - Ordinary kill() of another process uses gesher-base's existing mailbox.
 //    Remote RT kill and queued-value sends return ENOSYS before that bitmap
 //    transport. Ordinary external signals and SIGCHLD are pending if every
@@ -40,15 +42,22 @@
 //  - Not done: synchronous signals from faults (SIGSEGV, SIGBUS, SIGFPE,
 //    SIGILL, SIGTRAP) are not delivered to the .so's handlers: Windows
 //    exceptions in loaded code go to ART's handling and the loader's
-//    diagnostics; alarm/setitimer timers. An active SA_ONSTACK delivery returns
-//    ENOSYS without consuming a pending record; synchronous sigwait remains
-//    available regardless of that unused flag. SA_SIGINFO handlers get the
-//    record's siginfo and a ucontext with the thread's actual registers at the
-//    delivery point (BionicUcontext below); an ARM64 handler run by the
-//    x86-64 translator gets Bionic's arm64 ucontext with the guest registers
-//    there (A64Ucontext, from gesher_arm64.dll). On a thread with no guest
-//    code under way, such a delivery returns ENOSYS like SA_ONSTACK and the
-//    signal stays pending.
+//    diagnostics. A plain SIGALRM handler (alarm/setitimer) runs on the
+//    shim's signal thread: it does not interrupt another thread blocked in
+//    read or poll with EINTR. An SA_ONSTACK handler runs on the thread's
+//    alternate signal stack (sigaltstack), as Linux builds its frame there:
+//    a host handler's own stack pointer is switched (gesher_call_on_stack), and
+//    an ARM64 handler run by the x86-64 translator runs with its guest stack
+//    pointer there (gesher_arm64_signal_stack). "On the alternate stack"
+//    (SS_ONSTACK, EPERM for a change, a nested signal staying there, leaving
+//    it by siglongjmp) follows the interrupted code's stack pointer, the
+//    guest's for translated code (gesher/signal_stack.h). SA_SIGINFO handlers
+//    get the record's siginfo and a ucontext with the thread's actual
+//    registers at the delivery point (BionicUcontext below); an ARM64 handler
+//    run by the x86-64 translator gets Bionic's arm64 ucontext with the guest
+//    registers there (A64Ucontext, from gesher_arm64.dll). On a thread with
+//    no guest code under way, such a delivery returns ENOSYS and the signal
+//    stays pending.
 //  - SIGRTMIN is bionic's: 32 + __SIGRT_RESERVED (10) = 42; SIGRTMAX is 64.
 
 #include "shim_internal.h"
@@ -59,9 +68,12 @@
 #include <gesher/fork.h>
 #include <gesher/futex_interrupt.h>
 #include <gesher/pending_signals.h>
+#include <gesher/robust_futex.h>
+#include <gesher/signal_stack.h>
 #include <unistd.h>
 #include <gesher/clocks.h>
 #include <gesher/resume.h>
+#include <gesher/tid.h>
 
 #include <windows.h>
 
@@ -75,6 +87,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <unordered_map>
@@ -98,7 +111,8 @@ constexpr uint32_t kSaResethand = 0x80000000u;
 constexpr int kSaRestart = 0x10000000;
 constexpr int kSigBlock = 0, kSigUnblock = 1, kSigSetmask = 2;
 constexpr int kSigkill = 9, kSigstop = 19, kSigabrt = 6;
-constexpr int kSiUser = 0, kSiQueue = -1, kSiTkill = -6;
+constexpr int kSigalrm = 14;
+constexpr int kSiUser = 0, kSiQueue = -1, kSiTkill = -6, kSiKernel = 128;
 
 // bionic's LP64 struct sigaction.
 struct BionicSigaction {
@@ -230,7 +244,8 @@ struct ThreadState {
   uint32_t tid = 0;  // gettid(): the Windows thread ID, unique while the thread lives
   ~ThreadState() { if (lifetime != nullptr) CloseHandle(lifetime); }
   std::atomic<bool> any_pending{false};
-  BionicStack alt_stack{nullptr, 2 /* SS_DISABLE */, 0};
+  // Only this thread reads or changes it (sigaltstack, delivery).
+  gesher::signals::AltStack alt_stack;
   // Signals this thread takes while it waits (sigsuspend, pause, sigwait, a
   // sleep); 0 when it does not wait. Under State::mutex.
   uint64_t waiting_for = 0;
@@ -246,6 +261,11 @@ struct ThreadState {
 
 struct State {
   std::mutex mutex;
+  // ITIMER_REAL and the process-pending SIGALRM share this lock.
+  PTP_TIMER real_timer = nullptr;
+  int64_t real_deadline = 0;
+  int64_t real_interval = 0;
+  bool real_armed = false;
   std::condition_variable sent;
   BionicSigaction actions[kNsig] = {};
   gesher::signals::Pending<BionicSiginfo> process_pending;
@@ -375,9 +395,16 @@ void PrintGuestState() {
 // kernel interrupts a thread running user code; 0 if it runs none.
 // `gesher_arm64_guest_fp(restore, state)` saves (0) or restores (1) the FPCR
 // and FPSR of that guest code, which Linux restores at sigreturn.
+// `gesher_arm64_guest_sp(sp)` reports the stack pointer of the guest code
+// that called into the host on this thread (0: none), and
+// `gesher_arm64_signal_stack(enter, low, high, saved)` runs the next guest
+// code entered on this thread on the alternate stack [low, high) (enter 1)
+// or puts back what `saved` kept (enter 0): SA_ONSTACK for a guest handler.
 using GuestContextFn = int (*)(void* sigcontext);
 using GuestInterruptFn = int (*)(uint32_t tid);
 using GuestFpFn = int (*)(int restore, uint32_t* state);
+using GuestSpFn = int (*)(uint64_t* sp);
+using GuestSignalStackFn = int (*)(int enter, uint64_t low, uint64_t high, uint64_t* saved);
 // An export of the loaded translator, looked up once (a missing one too: an
 // older DLL); nullptr while no translator is loaded.
 template <typename Fn>
@@ -401,6 +428,8 @@ Fn TranslatorExport(TranslatorExportCache<Fn>* cache, const char* name) {
 TranslatorExportCache<GuestContextFn> g_guest_context;
 TranslatorExportCache<GuestInterruptFn> g_guest_interrupt;
 TranslatorExportCache<GuestFpFn> g_guest_fp;
+TranslatorExportCache<GuestSpFn> g_guest_sp;
+TranslatorExportCache<GuestSignalStackFn> g_guest_signal_stack;
 
 bool IsGuestHandler(const BionicSigaction& act) {
   return act.handler != kSigDfl && act.handler != kSigIgn &&
@@ -418,9 +447,35 @@ void InterruptGuestThread(uint32_t tid) {
   GuestInterruptFn fn = TranslatorExport(&g_guest_interrupt, "gesher_arm64_interrupt_thread");
   if (fn != nullptr) fn(tid);
 }
+bool GuestSp(uint64_t* sp) {
+  GuestSpFn fn = TranslatorExport(&g_guest_sp, "gesher_arm64_guest_sp");
+  return fn != nullptr && fn(sp) != 0;
+}
 #else
 void InterruptGuestThread(uint32_t) {}
 #endif
+
+// Whether this thread runs on its alternate signal stack: its own stack
+// pointer, or the translated guest code's that called into the host.
+bool OnAltStack(const gesher::signals::AltStack& alt) {
+  if (alt.On(reinterpret_cast<uintptr_t>(__builtin_frame_address(0)))) return true;
+#if defined(__x86_64__)
+  uint64_t guest_sp = 0;
+  if (GuestSp(&guest_sp) && alt.On(guest_sp)) return true;
+#endif
+  return false;
+}
+
+// MINSIGSTKSZ of the calling code's ABI: arm64's 5120 for a native ARM64
+// build or translated ARM64 code, x86-64's 2048 otherwise.
+size_t MinSigstksz() {
+#if defined(__x86_64__)
+  uint64_t guest_sp = 0;
+  return GuestSp(&guest_sp) ? 5120 : 2048;
+#else
+  return 5120;
+#endif
+}
 
 [[noreturn]] void Terminate(int sig) {
   std::fprintf(stderr, "gesher bionic: signal %d (SIG%s) with its default action: terminating\n",
@@ -428,12 +483,20 @@ void InterruptGuestThread(uint32_t) {}
   if (DefaultDumpsCore(sig)) PrintGuestState();
   // A forked child ends as Linux ends a process a signal kills: no stdio
   // flush (its buffers are copies of the parent's), no exit work, and an exit
-  // code its parent reads as that signal (ADR 0092).
-  if (gesher::InForkedChild()) TerminateProcess(GetCurrentProcess(), gesher::ForkSignalExitCode(sig));
-  std::fflush(stdout);
-  std::fflush(stderr);
+  // code its parent reads as that signal (ADR 0092). Elsewhere stdio is
+  // flushed while the other threads still run: after the walk below one of
+  // them, stopped for good, could hold a stream's lock.
+  const bool forked = gesher::InForkedChild();
+  if (!forked) {
+    std::fflush(stdout);
+    std::fflush(stderr);
+  }
+  const DWORD status = forked ? gesher::ForkSignalExitCode(sig) : gesher::SignalExitCode(sig);
+  // The kernel walks every thread's robust futex list as the signal ends it.
+  gesher::RobustListProcessExit(status);
+  if (forked) TerminateProcess(GetCurrentProcess(), status);
   if (DefaultDumpsCore(sig) && !gesher::UsesForkExitCodes()) std::abort();
-  ExitProcess(gesher::SignalExitCode(sig));
+  ExitProcess(status);
 }
 
 // Queueing and synchronous sigwait do not request a handler frame. Validate
@@ -451,8 +514,11 @@ bool ActionSupported(ThreadState* self, int sig, const BionicSigaction& act) {
       !GuestContextAvailable()) {
     return false;
   }
+#else
+  (void)self;
 #endif
-  return (act.sa_flags & kSaOnstack) == 0 || (self->alt_stack.ss_flags & 2) != 0;
+  // SA_ONSTACK is delivered on the alternate stack (Dispatch).
+  return true;
 }
 
 // Claim the disposition together with the pending record under the state
@@ -466,6 +532,44 @@ bool ClaimActionLocked(ThreadState* self, int sig, BionicSigaction* act) {
     S().actions[sig] = {};
   }
   return true;
+}
+
+// A host handler's frame and call. On the alternate stack it runs there
+// (gesher_call_on_stack), with its siginfo and ucontext, as Linux builds the
+// frame; the machine context is the one captured where the thread took the
+// signal.
+struct HostFrame {
+  ThreadState* self;
+  int sig;
+  const BionicSiginfo* info;
+  const BionicSigaction* act;
+  uint64_t handler_mask;
+  uint64_t return_mask;
+  const BionicStack* uc_stack;  // in: the saved alternate stack
+  BionicStack* applied_stack;   // out: the frame's uc_stack after the handler
+#if defined(__x86_64__) || defined(__aarch64__)
+  const CONTEXT* context;  // SA_SIGINFO only
+#endif
+};
+
+void RunHostHandler(void* raw) {
+  HostFrame& f = *static_cast<HostFrame*>(raw);
+  const BionicSigaction& act = *f.act;
+  if ((act.sa_flags & kSaSiginfo) != 0) {
+    BionicUcontext frame{};
+    BionicUcontext* uc = &frame;
+    uc->uc_stack = *f.uc_stack;
+    uc->uc_sigmask = f.return_mask;
+    FillMachineContext(*f.context, uc);
+    BionicSiginfo copy = *f.info;
+    f.self->mask = f.handler_mask;
+    reinterpret_cast<void(BIONIC_SYSV*)(int, BionicSiginfo*, void*)>(act.handler)(f.sig, &copy, uc);
+    *f.applied_stack = uc->uc_stack;
+  } else {
+    f.self->mask = f.handler_mask;
+    reinterpret_cast<void(BIONIC_SYSV*)(int)>(act.handler)(f.sig);
+    *f.applied_stack = *f.uc_stack;
+  }
 }
 
 // `return_mask` is the mask the thread goes back to after the handler (for
@@ -485,52 +589,80 @@ void Dispatch(ThreadState* self, int sig, const BionicSiginfo& info, const Bioni
   if ((act.sa_flags & kSaRestart) == 0) t_handler_no_restart = true;
   const bool restart_ran = t_handler_ran, restart_no_restart = t_handler_no_restart;
   uint64_t saved = self->mask;
+  const uint64_t handler_mask =
+      saved | act.sa_mask | ((act.sa_flags & kSaNodefer) != 0 ? 0 : Bit(sig));
+  const uint64_t uc_sigmask = return_mask != nullptr ? *return_mask : saved;
+  // Where the frame goes (gesher/signal_stack.h): the alternate stack for
+  // SA_ONSTACK unless the interrupted code already runs on it; its uc_stack
+  // is the stack as it was (SS_AUTODISARM disarms it meanwhile).
+  gesher_signal_stack_fixup();
+  const bool on = OnAltStack(self->alt_stack);
+  const uintptr_t top = self->alt_stack.DeliveryTop((act.sa_flags & kSaOnstack) != 0, on);
+  gesher::signals::SavedAltStack saved_stack;
+  BionicStack uc_stack{};
+  saved_stack.Save(&self->alt_stack, &uc_stack);
+  BionicStack applied_stack = uc_stack;
 #if defined(__x86_64__)
   // The interrupted guest code gets its FPCR/FPSR back, whatever the handler
   // set (fesetround...), as sigreturn restores them on Linux.
   uint32_t guest_fp[2];
   const bool guest = IsGuestHandler(act);
   const bool guest_fp_saved = guest && GuestFp(0, guest_fp);
-  if ((act.sa_flags & kSaSiginfo) != 0 && guest) {
-    // The claim checked that this thread has guest registers to report.
-    A64Ucontext frame{};
-    {
-      std::lock_guard<std::mutex> lock(S().mutex);
-      frame.uc_stack = self->alt_stack;
+  if (guest) {
+    // The guest handler's own frames go on the alternate stack: the
+    // translator enters it with its stack pointer there.
+    uint64_t translator_saved[3];
+    GuestSignalStackFn signal_stack =
+        top != 0 ? TranslatorExport(&g_guest_signal_stack, "gesher_arm64_signal_stack") : nullptr;
+    const bool switched =
+        signal_stack != nullptr &&
+        signal_stack(1, saved_stack.stack.sp, top, translator_saved) != 0;
+    if ((act.sa_flags & kSaSiginfo) != 0) {
+      // The claim checked that this thread has guest registers to report.
+      A64Ucontext frame{};
+      frame.uc_stack = uc_stack;
+      frame.uc_sigmask = uc_sigmask;
+      GuestContextFn fill = TranslatorExport(&g_guest_context, "gesher_arm64_guest_context");
+      if (fill != nullptr) fill(&frame.fault_address);
+      BionicSiginfo copy = info;
+      self->mask = handler_mask;
+      reinterpret_cast<void(BIONIC_SYSV*)(int, BionicSiginfo*, void*)>(act.handler)(sig, &copy,
+                                                                                      &frame);
+      applied_stack = frame.uc_stack;
+    } else {
+      self->mask = handler_mask;
+      reinterpret_cast<void(BIONIC_SYSV*)(int)>(act.handler)(sig);
     }
-    frame.uc_sigmask = return_mask != nullptr ? *return_mask : saved;
-    GuestContextFn fill = TranslatorExport(&g_guest_context, "gesher_arm64_guest_context");
-    if (fill != nullptr) fill(&frame.fault_address);
-    BionicSiginfo copy = info;
-    self->mask |= act.sa_mask | ((act.sa_flags & kSaNodefer) != 0 ? 0 : Bit(sig));
-    reinterpret_cast<void(BIONIC_SYSV*)(int, BionicSiginfo*, void*)>(act.handler)(sig, &copy,
-                                                                                    &frame);
+    if (switched) signal_stack(0, 0, 0, translator_saved);
     self->mask = saved;
+    saved_stack.Restore(&self->alt_stack,
+                        switched ? self->alt_stack.On(top - 1) : OnAltStack(self->alt_stack),
+                        &applied_stack,
+                        MinSigstksz());
     t_handler_ran = restart_ran;
     t_handler_no_restart = restart_no_restart;
     if (guest_fp_saved) GuestFp(1, guest_fp);
     return;
   }
 #endif
+  HostFrame frame{self, sig, &info, &act, handler_mask, uc_sigmask, &uc_stack, &applied_stack,
+                  nullptr};
+  CONTEXT context;
   if ((act.sa_flags & kSaSiginfo) != 0) {
-    CONTEXT context;
     RtlCaptureContext(&context);
-    BionicUcontext frame{};
-    BionicUcontext* uc = &frame;
-    {
-      std::lock_guard<std::mutex> lock(S().mutex);
-      uc->uc_stack = self->alt_stack;
-    }
-    uc->uc_sigmask = return_mask != nullptr ? *return_mask : saved;
-    FillMachineContext(context, uc);
-    BionicSiginfo copy = info;
-    self->mask |= act.sa_mask | ((act.sa_flags & kSaNodefer) != 0 ? 0 : Bit(sig));
-    reinterpret_cast<void(BIONIC_SYSV*)(int, BionicSiginfo*, void*)>(act.handler)(sig, &copy, uc);
+    frame.context = &context;
+  }
+  if (top != 0) {
+    gesher_call_on_stack(reinterpret_cast<void*>(saved_stack.stack.sp), reinterpret_cast<void*>(top),
+                         RunHostHandler, &frame);
   } else {
-    self->mask |= act.sa_mask | ((act.sa_flags & kSaNodefer) != 0 ? 0 : Bit(sig));
-    reinterpret_cast<void(BIONIC_SYSV*)(int)>(act.handler)(sig);
+    RunHostHandler(&frame);
   }
   self->mask = saved;
+  saved_stack.Restore(&self->alt_stack,
+                      top != 0 ? self->alt_stack.On(top - 1) : OnAltStack(self->alt_stack),
+                      &applied_stack,
+                      MinSigstksz());
   t_handler_ran = restart_ran;
   t_handler_no_restart = restart_no_restart;
 #if defined(__x86_64__)
@@ -548,30 +680,49 @@ int Run(ThreadState* self, int sig, const BionicSiginfo& info) {
   return 0;
 }
 
+void RearmRealTimerLocked();
+
+void PopProcessPending(int sig, BionicSiginfo* info) {
+  Pop(S().process_pending, sig, info);
+  // Linux forwards the next period at dequeue. While SIGALRM is blocked,
+  // one pending record represents any missed periods without extra wakes.
+  if (sig == kSigalrm) RearmRealTimerLocked();
+}
+
 // Takes one pending signal this thread does not block (its own first, then
 // the process's). Returns 0 if there is none.
 // A pending signal whose action this thread cannot run now stays pending (and
 // makes the result -ENOSYS once nothing else is deliverable); it does not hold
 // back the higher-numbered signals behind it.
-int TakeDeliverable(ThreadState* self, BionicSiginfo* info, BionicSigaction* act) {
-  std::lock_guard<std::mutex> lock(S().mutex);
+int TakeDeliverableLocked(ThreadState* self, uint64_t unblocked, BionicSiginfo* info,
+                          BionicSigaction* act) {
   bool unsupported = false;
-  for (int sig = 1; sig < kNsig; ++sig) {
-    if ((self->mask & Bit(sig)) != 0) continue;
-    if ((self->pending.Mask() & Bit(sig)) != 0) {
+  uint64_t own = self->pending.Mask() & unblocked;
+  uint64_t shared = S().process_pending.Mask() & unblocked;
+  while (own != 0 || shared != 0) {
+    const bool thread_directed = own != 0;
+    uint64_t& eligible = thread_directed ? own : shared;
+    const int sig = gesher::signals::NextPendingSignal(eligible);
+    eligible &= ~Bit(sig);
+    if (thread_directed) {
       if (!ClaimActionLocked(self, sig, act)) { unsupported = true; continue; }
       Pop(self->pending, sig, info);
       self->any_pending.store(self->pending.Mask() != 0, std::memory_order_relaxed);
       return sig;
     }
-    if ((S().process_pending.Mask() & Bit(sig)) != 0) {
+    if (!thread_directed) {
       if (!ClaimActionLocked(self, sig, act)) { unsupported = true; continue; }
-      Pop(S().process_pending, sig, info);
+      PopProcessPending(sig, info);
       return sig;
     }
   }
   self->any_pending.store(self->pending.Mask() != 0, std::memory_order_relaxed);
   return unsupported ? -kENOSYS : 0;
+}
+
+int TakeDeliverable(ThreadState* self, BionicSiginfo* info, BionicSigaction* act) {
+  std::lock_guard<std::mutex> lock(S().mutex);
+  return TakeDeliverableLocked(self, ~self->mask.load(std::memory_order_relaxed), info, act);
 }
 
 std::atomic<bool> g_process_pending{false};
@@ -839,17 +990,18 @@ int BIONIC_SYSV PthreadKill(uint64_t thread, int sig) {
 // transport is process-directed) and is ENOSYS, as remote RT kill is.
 int SendToThread(int tgid, int tid, int sig) {
   const DWORD self_pid = GetCurrentProcessId();
-  if (static_cast<DWORD>(tid) == GetCurrentThreadId()) {
+  const DWORD win_tid = gesher::WinTidFromLinuxTid(tid);
+  if (win_tid == 0) return errno = kESRCH, -1;
+  if (win_tid == GetCurrentThreadId()) {
     if (tgid != 0 && static_cast<DWORD>(tgid) != self_pid) return errno = kESRCH, -1;
     if (sig != 0 && !Valid(sig)) return errno = kEINVAL, -1;
     return SendFromSelf(sig, kSiTkill, 0, false);
   }
-  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
-                             static_cast<DWORD>(tid));
+  HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, win_tid);
   if (thread == nullptr) {
     // A thread this process may not open belongs to another process.
     if (GetLastError() != ERROR_ACCESS_DENIED) return errno = kESRCH, -1;
-    thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(tid));
+    thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, win_tid);
     if (thread == nullptr) return errno = kEPERM, -1;
   }
   DWORD exit_code = 0;
@@ -873,7 +1025,7 @@ int SendToThread(int tgid, int tid, int sig) {
     CloseHandle(thread);
     return 0;
   }
-  int error = SendToOtherThread(static_cast<uint32_t>(tid), thread, sig);
+  int error = SendToOtherThread(static_cast<uint32_t>(win_tid), thread, sig);
   return error == 0 ? 0 : (errno = error, -1);
 }
 
@@ -904,10 +1056,17 @@ int TakeWaiting(ThreadState* self, uint64_t want, BionicSiginfo* info,
                 const std::chrono::steady_clock::time_point* deadline,
                 BionicSigaction* act = nullptr) {
   std::unique_lock<std::mutex> lock(S().mutex);
+  // Unblocked signals whose action this thread could not run when it looked
+  // (an SA_ONSTACK handler with an alternate stack, a translated SA_SIGINFO
+  // handler without guest code under way, a default stop). They stay pending
+  // for a delivery point that can run them and no longer end this wait.
+  uint64_t refused = 0;
   for (;;) {
-    for (int sig = 1; sig < kNsig; ++sig) {
-      if ((want & Bit(sig)) == 0) continue;
-      if ((self->pending.Mask() & Bit(sig)) != 0) {
+    const uint64_t own = self->pending.Mask() & want;
+    const uint64_t shared = S().process_pending.Mask() & want;
+    if (own != 0 || shared != 0) {
+      const int sig = gesher::signals::NextPendingSignal(own != 0 ? own : shared);
+      if (own != 0) {
         if (act != nullptr && !ClaimActionLocked(self, sig, act)) {
           self->waiting_for = 0;
           return -kENOSYS;
@@ -917,23 +1076,48 @@ int TakeWaiting(ThreadState* self, uint64_t want, BionicSiginfo* info,
         self->waiting_for = 0;
         return sig;
       }
-      if ((S().process_pending.Mask() & Bit(sig)) != 0) {
+      if (shared != 0) {
         if (act != nullptr && !ClaimActionLocked(self, sig, act)) {
           self->waiting_for = 0;
           return -kENOSYS;
         }
-        Pop(S().process_pending, sig, info);
+        PopProcessPending(sig, info);
         self->waiting_for = 0;
         return sig;
       }
     }
-    self->waiting_for = want;
-    if (deadline == nullptr) {
-      S().sent.wait(lock);
-    } else if (S().sent.wait_until(lock, *deadline) == std::cv_status::timeout) {
+    if (deadline != nullptr && std::chrono::steady_clock::now() >= *deadline) {
       self->waiting_for = 0;
       return 0;
     }
+    // An ordinary signal which this thread did not block can interrupt a
+    // sigwait, while a selected record takes priority. Claim the action and
+    // record together, then release the lock before invoking the handler.
+    uint64_t unblocked =
+        act == nullptr ? ~self->mask.load(std::memory_order_relaxed) & ~refused : 0;
+    if (((self->pending.Mask() | S().process_pending.Mask()) & unblocked) != 0) {
+      BionicSiginfo interruption;
+      BionicSigaction handler;
+      const int sig = TakeDeliverableLocked(self, unblocked, &interruption, &handler);
+      if (sig < 0) {
+        // Nothing was taken: every record pending in that set was refused.
+        refused |= (self->pending.Mask() | S().process_pending.Mask()) & unblocked;
+        unblocked &= ~refused;
+      }
+      if (sig > 0) {
+        g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_relaxed);
+        if (handler.handler == kSigIgn || (handler.handler == kSigDfl && DefaultIgnores(sig))) {
+          continue;
+        }
+        self->waiting_for = 0;
+        lock.unlock();
+        Dispatch(self, sig, interruption, handler);
+        return -kEINTR;
+      }
+    }
+    self->waiting_for = want | unblocked;
+    if (deadline == nullptr) S().sent.wait(lock);
+    else S().sent.wait_until(lock, *deadline);
   }
 }
 
@@ -949,7 +1133,11 @@ int BIONIC_SYSV Sigwait(const uint64_t* set, int* sig) {
   if (set == nullptr) return kEFAULT;
   ThreadState* self = Self();
   if (self == nullptr) return kEAGAIN;
-  int s = TakeWaiting(self, WaitSet(*set), nullptr, nullptr);
+  int s;
+  do {
+    s = TakeWaiting(self, WaitSet(*set), nullptr, nullptr);
+  } while (s == -kEINTR);
+  if (s < 0) return -s;
   *sig = s;
   return 0;
 }
@@ -957,7 +1145,8 @@ int BIONIC_SYSV Sigwaitinfo(const uint64_t* set, BionicSiginfo* info) {
   if (set == nullptr) return errno = kEFAULT, -1;
   ThreadState* self = Self();
   if (self == nullptr) return errno = kEAGAIN, -1;
-  return TakeWaiting(self, WaitSet(*set), info, nullptr);
+  int sig = TakeWaiting(self, WaitSet(*set), info, nullptr);
+  return sig < 0 ? (errno = -sig, -1) : sig;
 }
 int BIONIC_SYSV Sigtimedwait(const uint64_t* set, BionicSiginfo* info, const LinuxTimespec* ts) {
   if (set == nullptr) return errno = kEFAULT, -1;
@@ -968,7 +1157,8 @@ int BIONIC_SYSV Sigtimedwait(const uint64_t* set, BionicSiginfo* info, const Lin
   ThreadState* self = Self();
   if (self == nullptr) return errno = kEAGAIN, -1;
   int sig = TakeWaiting(self, WaitSet(*set), info, &deadline);
-  return sig != 0 ? sig : (errno = kEAGAIN, -1);
+  if (sig > 0) return sig;
+  return errno = sig < 0 ? -sig : kEAGAIN, -1;
 }
 
 // sigsuspend: with `mask` in place, waits for a signal it lets through, runs
@@ -1003,12 +1193,21 @@ int BIONIC_SYSV Pause() {
   return Sigsuspend(&mask);
 }
 
+// Linux's contract (gesher/signal_stack.h): SS_ONSTACK while the caller runs
+// on the stack and EPERM for a change then, SS_DISABLE, EINVAL for other
+// flags, ENOMEM below MINSIGSTKSZ; the old value is written on success.
 int BIONIC_SYSV Sigaltstack(const BionicStack* ss, BionicStack* old) {
   ThreadState* self = Self();
   if (self == nullptr) return errno = kEAGAIN, -1;
-  std::lock_guard<std::mutex> lock(S().mutex);
-  if (old != nullptr) *old = self->alt_stack;
-  if (ss != nullptr) self->alt_stack = *ss;
+  gesher_signal_stack_fixup();
+  const bool on = OnAltStack(self->alt_stack);
+  BionicStack previous{};
+  self->alt_stack.Report(on, &previous);
+  if (ss != nullptr) {
+    const int error = self->alt_stack.Set(on, *ss, MinSigstksz());
+    if (error != 0) return errno = error, -1;
+  }
+  if (old != nullptr) *old = previous;
   return 0;
 }
 
@@ -1042,7 +1241,181 @@ void BIONIC_SYSV Psignal(int sig, const char* s) {
   Terminate(kSigabrt);
 }
 
-unsigned BIONIC_SYSV Alarm(unsigned) { return 0; }
+// --- process interval timer ------------------------------------------------------
+
+struct AlarmTimeval {
+  int64_t sec;
+  int64_t usec;
+};
+struct AlarmItimerval {
+  AlarmTimeval interval;
+  AlarmTimeval value;
+};
+static_assert(sizeof(AlarmItimerval) == 32);  // Bionic LP64 itimerval, both ABIs
+
+constexpr int64_t kAlarmNanos = 1000000000;
+constexpr int64_t kAlarmMax = std::numeric_limits<int64_t>::max();
+
+bool ValidAlarmTime(AlarmTimeval value) {
+  return value.sec >= 0 && value.usec >= 0 && value.usec < 1000000;
+}
+
+int64_t AlarmNanos(AlarmTimeval value) {
+  const auto nanos = static_cast<__int128>(value.sec) * kAlarmNanos + value.usec * 1000;
+  return static_cast<int64_t>(std::min(nanos, static_cast<__int128>(kAlarmMax)));
+}
+
+AlarmTimeval AlarmTime(int64_t nanos) {
+  return {nanos / kAlarmNanos, nanos % kAlarmNanos / 1000};
+}
+
+AlarmItimerval SnapshotRealTimerLocked(int64_t now) {
+  const auto& state = S();
+  // Keep a positive remaining value until a due expiration actually commits.
+  const int64_t left = state.real_armed ? std::max<int64_t>(1000, state.real_deadline - now) : 0;
+  return {AlarmTime(state.real_interval), AlarmTime(left)};
+}
+
+void ArmRealTimerLocked(int64_t now) {
+  const int64_t left = std::max<int64_t>(1, S().real_deadline - now);
+  const int64_t ticks = left / 100 + (left % 100 != 0);
+  const uint64_t relative = static_cast<uint64_t>(-ticks);
+  FILETIME due{static_cast<DWORD>(relative), static_cast<DWORD>(relative >> 32)};
+  SetThreadpoolTimer(S().real_timer, &due, 0, 0);
+}
+
+void RearmRealTimerLocked() {
+  auto& state = S();
+  if (state.real_armed || state.real_interval == 0) return;
+  const auto now = gesher::MonotonicNanos();
+  // Skip missed periods while preserving the original phase. A delayed
+  // callback or signal consumer must never generate a burst of old alarms.
+  const int64_t elapsed = std::max<int64_t>(0, now - state.real_deadline);
+  const int64_t remaining = state.real_interval - elapsed % state.real_interval;
+  if (now == kAlarmMax) return;
+  state.real_deadline = now + std::min(remaining, kAlarmMax - now);
+  state.real_armed = true;
+  ArmRealTimerLocked(now);
+}
+
+enum class AlarmDelivery { Ignore, Pending, Worker };
+
+AlarmDelivery AlarmDeliveryLocked() {
+  bool have_thread = false, unblocked = false, waiter = false;
+  for (const auto& entry : S().threads) {
+    ThreadState* thread = entry.second;
+    if (thread->internal || WaitForSingleObject(thread->lifetime, 0) != WAIT_TIMEOUT) continue;
+    have_thread = true;
+    unblocked |= (thread->mask & Bit(kSigalrm)) == 0;
+    waiter |= (thread->waiting_for & Bit(kSigalrm)) != 0;
+  }
+  // An explicit waiter or a fully blocked signal must be able to collect the
+  // record, including when its default action would terminate the process.
+  if (have_thread && !unblocked) return AlarmDelivery::Pending;
+  const BionicSigaction& action = S().actions[kSigalrm];
+  if (action.handler == kSigIgn) return AlarmDelivery::Ignore;
+  if (waiter || (action.sa_flags & (kSaSiginfo | kSaOnstack)) != 0) {
+    return AlarmDelivery::Pending;
+  }
+  return AlarmDelivery::Worker;
+}
+
+void WakeAlarmWorker();
+
+void CALLBACK RealTimerExpired(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER) {
+  bool wake_worker;
+  {
+    std::lock_guard<std::mutex> lock(S().mutex);
+    auto& state = S();
+    if (!state.real_armed) return;
+    const auto now = gesher::MonotonicNanos();
+    // A callback queued just before replacement may see the new deadline.
+    if (now < state.real_deadline) {
+      ArmRealTimerLocked(now);
+      return;
+    }
+    state.real_armed = false;
+    const auto delivery = AlarmDeliveryLocked();
+    if (delivery == AlarmDelivery::Ignore) return;
+    BionicSiginfo info{};
+    info.signo = kSigalrm;
+    info.code = kSiKernel;
+    state.process_pending.Push(kSigalrm, info.code, info);
+    g_process_pending.store(true, std::memory_order_release);
+    state.sent.notify_all();
+    wake_worker = delivery == AlarmDelivery::Worker;
+  }
+  // The existing worker takes its queue lock before attempting signal-state
+  // recovery. Do not submit while holding the signal-state lock.
+  if (wake_worker) WakeAlarmWorker();
+}
+
+int BIONIC_SYSV Getitimer(int which, AlarmItimerval* value) {
+  if (which < 0 || which > 2) return errno = kEINVAL, -1;
+  if (value == nullptr) return errno = kEFAULT, -1;
+  if (which != 0) return errno = kENOSYS, -1;  // CPU-time timers
+  std::lock_guard<std::mutex> lock(S().mutex);
+  *value = SnapshotRealTimerLocked(gesher::MonotonicNanos());
+  return 0;
+}
+
+int BIONIC_SYSV Setitimer(int which, const AlarmItimerval* value, AlarmItimerval* old) {
+  if (which < 0 || which > 2) return errno = kEINVAL, -1;
+  // Linux accepts a null replacement as disarm. Read first for aliased
+  // arguments and do not write the previous value if validation fails.
+  const AlarmItimerval requested = value != nullptr ? *value : AlarmItimerval{};
+  if (!ValidAlarmTime(requested.value) || !ValidAlarmTime(requested.interval))
+    return errno = kEINVAL, -1;
+  if (which != 0) return errno = kENOSYS, -1;
+  const int64_t duration = AlarmNanos(requested.value);
+  if (duration != 0 && gesher::InForkedChild()) return errno = kENOSYS, -1;
+
+  std::lock_guard<std::mutex> lock(S().mutex);
+  auto& state = S();
+  if (duration != 0 && state.real_timer == nullptr) {
+    state.real_timer = CreateThreadpoolTimer(RealTimerExpired, nullptr, nullptr);
+    if (state.real_timer == nullptr) return errno = kEAGAIN, -1;
+    // The process-wide timer owner lives until process exit, like S().
+  }
+  const auto now = gesher::MonotonicNanos();
+  if (old != nullptr) *old = SnapshotRealTimerLocked(now);
+  state.real_armed = duration != 0;
+  if (!state.real_armed) {
+    state.real_deadline = 0;
+    state.real_interval = 0;
+    if (state.real_timer != nullptr) SetThreadpoolTimer(state.real_timer, nullptr, 0, 0);
+  } else {
+    state.real_deadline = now + std::min(duration, kAlarmMax - now);
+    state.real_interval = AlarmNanos(requested.interval);
+    ArmRealTimerLocked(now);
+  }
+  return 0;
+}
+
+int64_t BIONIC_SYSV AlarmSyscall(unsigned seconds) {
+  const AlarmItimerval requested{{}, {seconds, 0}};
+  AlarmItimerval old{};
+  if (Setitimer(0, &requested, &old) != 0) return -1;
+  // Linux rounds a positive subsecond timer up to one, otherwise to the
+  // nearest second. Saturation matters if setitimer armed a larger value.
+  const auto remaining = old.value.sec +
+      (old.value.usec >= 500000 || (old.value.sec == 0 && old.value.usec > 0));
+  return std::min<int64_t>(remaining, std::numeric_limits<unsigned>::max());
+}
+
+unsigned BIONIC_SYSV Alarm(unsigned seconds) {
+  const int64_t result = AlarmSyscall(seconds);
+  if (result < 0) {
+    // alarm() has no error return: 0 here also means "no earlier alarm". Say
+    // once that this one was not armed, so a silent watchdog can be diagnosed.
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) {
+      std::fprintf(stderr, "gesher signal: alarm(%u) was not armed (errno %d)\n", seconds, errno);
+    }
+    return 0;
+  }
+  return static_cast<unsigned>(result);
+}
 
 // sys_siglist / sys_signame (bionic exports both, 65 entries).
 const char* g_sys_siglist[kNsig];
@@ -1068,6 +1441,7 @@ struct Queued {
 };
 std::vector<Queued>* g_queue = nullptr;  // under g_queue_mutex
 bool g_signal_thread_started = false;
+bool g_alarm_worker_wake = false;
 
 // Under g_queue_mutex. If a native worker cannot be created/registered, its
 // already accepted ordinary external signals remain available at application
@@ -1078,6 +1452,7 @@ void RequeueExternalSignalsLocked() {
     S().process_pending.Push(queued.sig, queued.info.code, queued.info);
   g_queue->clear();
   g_signal_thread_started = false;
+  g_alarm_worker_wake = false;
   g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_release);
   S().sent.notify_all();
 }
@@ -1097,11 +1472,30 @@ DWORD WINAPI SignalThread(void*) {
     Queued q;
     {
       std::unique_lock<std::mutex> lock(g_queue_mutex);
-      g_queue_cv.wait(lock, [] { return !g_queue->empty(); });
-      q = g_queue->front();
-      g_queue->erase(g_queue->begin());
+      g_queue_cv.wait(lock, [] { return !g_queue->empty() || g_alarm_worker_wake; });
+      if (g_queue->empty()) {
+        g_alarm_worker_wake = false;
+        q = {};
+      } else {
+        q = g_queue->front();
+        g_queue->erase(g_queue->begin());
+      }
     }
     self->mask = 0;
+    if (q.sig == 0) {
+      BionicSiginfo info;
+      BionicSigaction action;
+      {
+        std::lock_guard<std::mutex> lock(S().mutex);
+        if ((S().process_pending.Mask() & Bit(kSigalrm)) == 0 ||
+            AlarmDeliveryLocked() != AlarmDelivery::Worker ||
+            !ClaimActionLocked(self, kSigalrm, &action)) continue;
+        PopProcessPending(kSigalrm, &info);
+        g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_release);
+      }
+      Dispatch(self, kSigalrm, info, action);
+      continue;
+    }
     if (Run(self, q.sig, q.info) != 0) {
       // A concurrent disposition change may now require an unsupported
       // frame. Preserve this external record for synchronous waiting.
@@ -1113,10 +1507,7 @@ DWORD WINAPI SignalThread(void*) {
   }
 }
 
-void RunOnSignalThread(int sig, const BionicSiginfo& info) {
-  std::lock_guard<std::mutex> lock(g_queue_mutex);
-  if (g_queue == nullptr) g_queue = new std::vector<Queued>();
-  g_queue->push_back({sig, info});
+void WakeSignalThreadLocked() {
   if (!g_signal_thread_started) {
     HANDLE t = CreateThread(nullptr, 1u << 20, SignalThread, nullptr, 0, nullptr);
     if (t == nullptr) {
@@ -1127,6 +1518,20 @@ void RunOnSignalThread(int sig, const BionicSiginfo& info) {
     g_signal_thread_started = true;
   }
   g_queue_cv.notify_all();
+}
+
+void RunOnSignalThread(int sig, const BionicSiginfo& info) {
+  std::lock_guard<std::mutex> lock(g_queue_mutex);
+  if (g_queue == nullptr) g_queue = new std::vector<Queued>();
+  g_queue->push_back({sig, info});
+  WakeSignalThreadLocked();
+}
+
+void WakeAlarmWorker() {
+  std::lock_guard<std::mutex> lock(g_queue_mutex);
+  if (g_queue == nullptr) g_queue = new std::vector<Queued>();
+  g_alarm_worker_wake = true;
+  WakeSignalThreadLocked();
 }
 
 [[noreturn]] void TerminateBySignal(int sig) {
@@ -1281,6 +1686,11 @@ void SignalForkChild() {
   g_process_pending.store(false, std::memory_order_relaxed);
   if (g_queue != nullptr) g_queue->clear();
   g_signal_thread_started = false;
+  g_alarm_worker_wake = false;
+  S().real_timer = nullptr;  // The parent's thread pool does not run in the child.
+  S().real_deadline = 0;
+  S().real_interval = 0;
+  S().real_armed = false;
 }
 
 bool SignalsAuthoritative() { return g_authoritative.load(); }
@@ -1297,10 +1707,58 @@ void InstallSignalHook(bool authoritative) {
   gesher_signal_hook = &GesherBaseHook;
 }
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+namespace {
+// A wait shorter than a millisecond, on this thread's high-resolution waitable
+// timer (Windows 10 1803 and later): it sleeps, where a zero-millisecond
+// condition-variable wait returns at once. Without such a timer, the thread
+// gives up the rest of its time slice instead.
+//
+// The timer belongs to the process that created it. A forked child
+// (RtlCloneUserProcess) copies this thread-local value but not the handle,
+// which is not inheritable: the same number may later name another object of
+// the child's (another thread's timer), so the child creates its own and
+// leaves the copied number alone. The wait is bounded too: the timer is due in
+// under a millisecond.
+void SleepBelowMillisecond(std::chrono::steady_clock::duration left) {
+  struct Timer {
+    HANDLE handle = nullptr;
+    DWORD process = 0;
+    bool closed = false;  // after this thread's destructor (a later thread-exit callback)
+    ~Timer() {
+      if (handle != nullptr && process == GetCurrentProcessId()) CloseHandle(handle);
+      handle = nullptr;
+      closed = true;
+    }
+  };
+  thread_local Timer timer;
+  const DWORD self = GetCurrentProcessId();
+  if (!timer.closed && (timer.handle == nullptr || timer.process != self)) {
+    timer.handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+    timer.process = self;
+  }
+  const int64_t hundreds =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(left).count() / 100;
+  LARGE_INTEGER due;
+  due.QuadPart = -std::max<int64_t>(hundreds, 1);  // relative, in 100 ns units
+  if (timer.handle != nullptr && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+    WaitForSingleObject(timer.handle, 2);
+  } else {
+    SwitchToThread();
+  }
+}
+}  // namespace
+
 namespace {
 bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
                           void (*observe)(void*), void* context, int* error,
-                          int64_t boottime_deadline = -1) {
+                          int64_t boottime_deadline = -1,
+                          const std::atomic<uint64_t>* generation = nullptr,
+                          uint64_t observed = 0) {
   if (error != nullptr) *error = 0;
   ThreadState* self = Self();
   if (self == nullptr) {
@@ -1357,7 +1815,7 @@ bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
             if ((self->pending.Mask() & Bit(sig)) != 0) {
               Pop(self->pending, sig, &interrupted_info);
             } else {
-              Pop(S().process_pending, sig, &interrupted_info);
+              PopProcessPending(sig, &interrupted_info);
             }
             self->any_pending.store(self->pending.Mask() != 0, std::memory_order_relaxed);
             g_process_pending.store(S().process_pending.Mask() != 0, std::memory_order_relaxed);
@@ -1367,8 +1825,11 @@ bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
         interrupted = true;
         break;
       }
+      if (generation != nullptr && generation->load(std::memory_order_acquire) != observed) break;
       self->waiting_for = ~self->mask;
-      if (boottime_deadline >= 0) {
+      if (generation != nullptr && ms == 0) {
+        S().sent.wait(lock);
+      } else if (boottime_deadline >= 0) {
         const int64_t now = gesher::BoottimeNanos();
         if (now >= boottime_deadline) break;
         const int64_t left = boottime_deadline - now;
@@ -1378,8 +1839,24 @@ bool SleepWithObservation(uint32_t ms, uint32_t* left_ms,
         // between this clock check and wait cannot be lost; an earlier resume
         // is already reflected by the deadline predicate above.
         S().sent.wait_for(lock, std::chrono::milliseconds(millis));
-      } else if (S().sent.wait_until(lock, deadline) == std::cv_status::timeout) {
-        break;
+      } else {
+        const auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= std::chrono::steady_clock::duration::zero()) break;
+        if (left < std::chrono::milliseconds(1)) {
+          // The condition variable waits whole milliseconds, rounded down:
+          // the last one before the deadline would be a busy loop of zero
+          // waits (a usleep loop then takes a whole CPU). It is slept on a
+          // high-resolution timer, without the lock. Past the deadline it
+          // ends as a timed-out wait does (a signal sent meanwhile is then
+          // delivered after a completed sleep); before it, the loop checks
+          // the signals and the deadline again.
+          lock.unlock();
+          SleepBelowMillisecond(left);
+          lock.lock();
+          if (std::chrono::steady_clock::now() >= deadline) break;
+          continue;
+        }
+        if (S().sent.wait_until(lock, deadline) == std::cv_status::timeout) break;
       }
     }
     self->waiting_for = 0;
@@ -1445,17 +1922,24 @@ void DeliverPendingSignals() {
 // when no handler ran, the wait goes on. The same SA_RESTART record as the
 // futex waits' (DeliverAfterInterrupt): Dispatch sets it, and an outer
 // delivery's record comes back unchanged.
-int InterruptibleWaitPoint(uint32_t ms) {
+int InterruptibleWaitPoint(uint32_t ms, const std::atomic<uint64_t>& generation,
+                           uint64_t observed) {
   const bool outer_ran = t_handler_ran, outer_no_restart = t_handler_no_restart;
   t_handler_ran = false;
   t_handler_no_restart = false;
   int error = 0;
-  SleepWithObservation(ms, nullptr, [](void*) {}, nullptr, &error);
+  SleepWithObservation(ms, nullptr, [](void*) {}, nullptr, &error, -1, &generation, observed);
   const bool interrupt = t_handler_ran && t_handler_no_restart;
   t_handler_ran = outer_ran;
   t_handler_no_restart = outer_no_restart;
   if (error != 0) return error;
   return interrupt ? kEINTR : 0;
+}
+
+void NotifyInterruptibleWaiters() {
+  // Pair with the check before arming the condition in SleepWithObservation.
+  std::lock_guard<std::mutex> lock(S().mutex);
+  S().sent.notify_all();
 }
 
 void RegisterSignal(SymbolTable& t) {
@@ -1505,6 +1989,9 @@ void RegisterSignal(SymbolTable& t) {
   E("psignal", Psignal);
   E("abort", Abort);
   E("alarm", Alarm);
+  E("__gesher_alarm_syscall", AlarmSyscall);
+  E("getitimer", Getitimer);
+  E("setitimer", Setitimer);
 #undef E
   for (int i = 1; i < kNsig; ++i) {
     g_sys_siglist[i] = i < 32 ? kDescriptions[i] : "Real-time signal";

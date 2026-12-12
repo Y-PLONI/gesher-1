@@ -22,6 +22,54 @@ that reports 0 whatever the source is: the parcel carries no such flag, so
 hwui in the producer's process does not pace its frames by vsync and the
 consumer paces what it shows.)
 
+Gesher's ordinary `QueueSurface` keeps two writable slots available before
+the first frame, with the Android default of one outstanding write after
+publication. A producer can request two outstanding writes with
+`NATIVE_WINDOW_SET_BUFFER_COUNT` of three, including the latest-frame slot.
+A count of zero restores the default. A larger count, up to Android's 64
+BufferQueue slots, is accepted and clamped to the two producer slots the queue
+backs; `NATIVE_WINDOW_MAX_BUFFER_COUNT` reports those backed buffers (three,
+counting the latest frame). Reducing the count below current ownership, or a count no BufferQueue
+accepts, returns `EINVAL`. A CPU lock counts as a dequeued slot. A foreign or
+double buffer return also returns `EINVAL`. A further dequeue returns
+`INVALID_OPERATION` (`ENOSYS`) at the negotiated limit after publication, at
+once, as BufferQueue refuses it. When no slot is free otherwise (both initial
+slots occupied, or a single-buffer SurfaceTexture's buffer still held by its
+consumer), the dequeue, or CPU lock, follows BufferQueue's blocking mode: a
+queue whose consumer the app controls (an ImageReader's, a SurfaceTexture's)
+returns `WOULD_BLOCK` (`EAGAIN`) at once, as Android does for an app's
+producer there; a SurfaceView's queue (its consumer is the window composer)
+waits until another producer queues or cancels a slot; once a producer sets a
+dequeue timeout that is not negative (`NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT`, as
+hwui does) the queue waits, at most that long each time, and then returns
+`TIMED_OUT` (`ETIMEDOUT`); a negative timeout means no limit where the queue
+waits and keeps `WOULD_BLOCK` where it does not; swap interval 0 (async mode)
+never waits. Abandonment wakes a waiting producer with `NO_INIT`;
+`NATIVE_WINDOW_API_DISCONNECT` frees the producer's slots and wakes it, and a
+buffer it dequeued before disconnecting is refused with `NO_INIT` when
+returned (not published). A CPU lock whose release fence fails cancels its
+buffer and returns an error. Since a queued frame is
+copied when it is queued, a slot returns as soon as its frame is queued and
+the consumer's frames never hold producer slots: a producer never writes a
+buffer a consumer reads (no tearing), and only a single buffer can make a
+producer wait for the consumer. Fence descriptors follow Android's ownership:
+`queueBuffer` waits for its acquire fence before the copy (the consumer's
+read) and closes it; `cancelBuffer`'s fence stays with the slot's storage and
+the next `dequeueBuffer` of that storage returns it to its producer, while a
+CPU lock (and a dequeue that takes no fence, as hwui's CPU pipeline) waits for
+it and closes it; a refused return, abandonment or the queue's destruction
+closes it. Gesher's fence descriptors are native fences
+(`eglDupNativeFenceFDANDROID`), which complete before they are exported.
+CPU locks share the limit and keep their own pixel storage. Cancellation preserves the published
+frame and invalidates cancelled pixels for partial CPU redraw. Single-buffer
+SurfaceTexture still admits one producer until its consumer releases the frame.
+`tests/media/surface_buffer_queue_contract_test.cc` checks these on Windows,
+with concurrent producers whose every frame must be one producer's pattern,
+and `tests/dex-graphics/gesher/ImageReaderSlotsTest.java` checks an
+ImageReader's `maxImages` (`IllegalStateException` past it), slot return on
+`Image.close`, concurrent Canvas frames without tearing and a producer of a
+closed reader.
+
 RGBA images (RGBA readers, PRIVATE readers, and what is drawn into either's
 Surface) live in a per-reader pool of `AHardwareBuffer`s that repeat across
 frames, the one released longest ago being written next. A reader whose usage
@@ -82,9 +130,19 @@ AHardwareBuffer, which is how Flutter's raster thread samples a platform view.
 `AHardwareBuffer_toHardwareBuffer` is not provided. Tested by
 `tests/dex-graphics/gesher/ImageReaderPrivateTest.java` with
 `tests/native/reader_buffer_test.c`.
-These buffers do not implement general HardwareBuffer allocation, Android GPU
-imports, parcel transport or protected content. Other ImageReader formats retain
-the existing direct CameraFrames delivery path (YUV_420_888 as I420, JPEG bytes). See the
+Java `HardwareBuffer.create()` and `isSupported()` use the NDK allocator and its
+format, size and usage checks. App-allocated buffers can be borrowed through
+`AHardwareBuffer_fromHardwareBuffer`, with an explicit NDK acquire when they
+must outlive Java close. A Java HardwareBuffer travels in a Parcel
+(`writeToParcel` and `CREATOR`): the buffer's description and a duplicate of
+its shared-memory descriptor, imported on the reading side as a buffer over the
+same storage (`ahb::WriteHardwareBufferParcel` and `ReadHardwareBufferParcel`
+in `compat/bionic/hardware_buffer_java.cc`); a parcel that does not allow file
+descriptors is refused with `BadParcelableException`. A received RGBA buffer
+can be wrapped as a hardware bitmap like an ImageReader image's. Protected
+content and wrapping app-allocated buffers as hardware bitmaps are unsupported.
+Other ImageReader formats retain the direct CameraFrames delivery path
+(YUV_420_888 as I420, JPEG bytes). See the
 [Otzaria regression evidence](research/otzaria-imagereader-validation-2026-11-07.json).
 
 ## Pieces
@@ -193,6 +251,51 @@ the app's ELF code) or players.
   scaling to the requested Bitmap size. Raw SurfaceTexture GL consumers and
   ImageReader pixel storage remain unchanged. See the [contract and validation
   report](research/codec-video-scaling-2026-11-22.md) for the bounded M05 scope.
+- **NDK MediaCodec** (`ndk/media_codec.cc`): `libmediandk.so` exposes creation,
+  synchronous buffers, asynchronous notifications, output formats and encoder
+  input surfaces through the same JNI-free `codec/codec_engine.{h,cc}` used by
+  Java MediaCodec. Decoder and encoder selection uses the actual shared codec
+  registry; encrypted input reports unsupported. Native callbacks run on one
+  serialized notification thread with guest TLS initialized, and may flush,
+  stop or delete their codec. Flush invalidates notifications from the preceding
+  execution, including events posted after a restart. The callback recipient
+  owns each output-format object. Persistent NDK input surfaces keep one active
+  encoder lease and can be reused after that consumer stops; each
+  `createInputSurface` makes a new producer. As on Android's CodecHandler
+  looper, one notification thread per codec runs both the asynchronous
+  callbacks and rendered-frame callbacks, which never overlap; rendered-frame
+  samples coalesce to the latest one; a synchronous codec's callbacks continue
+  after flush, an asynchronous one's after the next start. `setParameters`
+  hands a configured video encoder's `request-sync` and `video-bitrate` to the
+  worker, which applies them once it runs (before start and after flush too,
+  as MediaCodec forwards them to the component), and ignores keys
+  a codec cannot apply (`low-latency`, `vendor.*`, `time-offset-us` and
+  encoder controls sent to a decoder), as components do. It reports
+  `drop-input-frames=1` (suspending a surface encoder's input) as unsupported
+  and a sync or bitrate control before configure, after a codec failure or
+  after the end of stream as `AMEDIA_ERROR_UNKNOWN`. Gesher bounds what `configure` may allocate:
+  `max-input-size` above 64 MiB, and for video a missing width or height or
+  one above 8192, return `AMEDIA_ERROR_INVALID_PARAMETER`; these are Gesher
+  resource limits, not Android ones. The `AMEDIACODEC_KEY_*` parameter names are exported as data
+  objects. As in Android's NdkMediaCodec, codec state errors are reported as
+  `AMEDIA_ERROR_UNKNOWN`, an unavailable format is an owned empty
+  `AMediaFormat` and a rejected buffer index leaves the caller's size unchanged.
+  `tests/media/ndk-codec` builds the public NDK contracts for x86_64 and
+  arm64-v8a, as both an ELF executable and a JNI library. The Windows media
+  shard's `88-ndk-codec.ps1` runs all four paths against real codec backends,
+  covering AVC encode/decode, Opus, raw PCM, LP64 buffer indices, callback TLS
+  and callback-driven flush/restart/stop/delete. Separately,
+  `tools/test_ndk_codec_contracts.py --sanitize` compiles the complete production
+  engine and NDK adapter with explicit host metadata, codec and window seams;
+  that portable test checks lifetime, ownership, cancellation epochs and
+  malformed PCM layouts, and does not establish Windows or media-backend results.
+  It also executes the actual Java callback adapter bodies over declared JNI
+  seams: delayed input/output/format/error events cannot be posted after their
+  epoch retires. Java enqueue holds the listener monitor before the engine
+  epoch gate, preserving the public listener setter's lock order. An event
+  already enqueued before flush retains Android's documented outstanding-event
+  semantics. `CodecLifecycleContractTest` separately exercises the public Java
+  callback flush/restart/stop/release path through Windows ART/JNI.
 - **Surfaces without a compositor** (`compat/media/surface`, built into hwui):
   a SurfaceTexture's and a SurfaceView's Surface is a `QueueSurface` (frames
   stay in the process; a producer in another process, given the Surface in a
@@ -1048,7 +1151,8 @@ e2e: `PASS  e2e: org.billthefarmer.siggen 1.37 (Signal Generator) installs, draw
 - MediaStore is a placeholder: no media provider (queries of its content
   URIs find no provider).
 - Only PCM AudioTrack (no compressed/offload), no audio effects
-  (`libaudioeffect_jni` stand-ins), no MediaProfiles (CamcorderProfile).
+  (`libaudioeffect_jni` stand-ins). CamcorderProfile reports the cameras' real
+  sizes as MP4/H.264 profiles (docs/media-api-inventory.md).
 - Audio input is stage 3.
 
 ### Exactly what is next
@@ -1087,6 +1191,16 @@ be swapped into mediaapp.apk's classes.dex (javac against small stubs, d8).
 - Natives are System V (`JNICALL`); the NDK callbacks the shim calls are
   System V function pointers, on threads that call `EnterLoadedCode()` first.
 - CI runners have no audio endpoint (`0x80070490`); MF is present.
+- Every Linux job that needs FFmpeg uses `.github/actions/install-ffmpeg`.
+  Main keeps the downloaded .deb set in the Actions cache per runner image
+  (exact key `ffmpeg-debs-v1-<ImageOS>-<ImageVersion>`, so a new image
+  refreshes it), and branches restore it, so most runs never touch an apt
+  mirror. Restored .deb files are trusted as main's cache entries; APT
+  verifies only the downloads. On a miss only Ubuntu's own sources
+  are updated, first through the runner's regional mirror and then through
+  Canonical's archive, each attempt with its own bounds: forcing
+  archive.ubuntu.com alone timed out `apt-get update` in about one media job
+  in four (run 46420754203).
 
 ### Edits outside the media domain (all additive)
 - `CMakeLists.txt`: `include(cmake/aosp/media.cmake)`.

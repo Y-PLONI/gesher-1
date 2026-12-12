@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -16,6 +17,7 @@
 #include <gesher/font_environment.h>
 #include <gesher/environment.h>
 #include <gesher/file_description.h>
+#include <gesher/tid.h>
 
 #include <atomic>
 #include <mutex>
@@ -333,7 +335,7 @@ uid_t getuid(void) { return kAppUid; }
 uid_t geteuid(void) { return kAppUid; }
 gid_t getgid(void) { return kAppUid; }
 gid_t getegid(void) { return kAppUid; }
-pid_t gettid(void) { return static_cast<pid_t>(GetCurrentThreadId()); }
+pid_t gettid(void) { return gesher::LinuxTidFromWinTid(GetCurrentThreadId()); }
 pid_t setsid(void) { return static_cast<pid_t>(GetCurrentProcessId()); }
 
 // One process group per process.
@@ -665,7 +667,8 @@ static ssize_t PositionedNativeIo(HANDLE anchor, DWORD type, DWORD access, bool 
   return static_cast<ssize_t>(transferred);
 }
 
-static ssize_t PositionedIo(int fd, void* buf, size_t count, off_t offset, bool writing) {
+static ssize_t PositionedIo(int fd, void* buf, size_t count, off_t offset, bool writing,
+                            bool empty_vector = false) {
   if (offset < 0) return errno = EINVAL, -1;
   gesher::DescriptorSnapshotPtr snapshot;
   gesher::Device device{};
@@ -701,7 +704,7 @@ static ssize_t PositionedIo(int fd, void* buf, size_t count, off_t offset, bool 
   // Android uses Linux's pwrite behavior: O_APPEND overrides the explicit
   // offset, but the caller's shared ordinary file position stays unchanged.
   const bool append = writing && type == FILE_TYPE_DISK && (status_flags & O_APPEND) != 0;
-  if (writing && gesher::FileDescriptionIsMemfd(snapshot)) {
+  if (!empty_vector && writing && gesher::FileDescriptionIsMemfd(snapshot)) {
     if (int error = gesher::MemfdWriteHandleError(file, false, static_cast<uint64_t>(offset), count, append))
       return errno = error, -1;
   }
@@ -712,6 +715,9 @@ static ssize_t PositionedIo(int fd, void* buf, size_t count, off_t offset, bool 
   // ReOpenFile can request more access than the original. Never use that to
   // turn O_RDONLY/O_WRONLY/O_PATH descriptors into writable/readable ones.
   if ((granted & access) == 0) return errno = EBADF, -1;
+  // The empty vector stops after descriptor admission, even for a directory
+  // or a character device whose scalar zero-byte I/O has different effects.
+  if (empty_vector) return 0;
   if (count != 0 && buf == nullptr) {
     // Linux access_ok checks the user address range before dispatch, even
     // when a backend will not actually dereference the buffer.
@@ -921,6 +927,11 @@ int unsetenv(const char* name) {
 }  // extern "C"
 
 namespace gesher {
+int CheckEmptyPositionedVector(int fd, int64_t offset, bool writing) {
+  pthread_testcancel();
+  return static_cast<int>(PositionedIo(fd, nullptr, 0, offset, writing, true));
+}
+
 int64_t WriteFileDescriptionAt(const DescriptorSnapshotPtr& snapshot, const void* bytes,
                               unsigned count, int64_t offset) {
   if (offset < 0) return errno = EINVAL, -1;
@@ -942,4 +953,67 @@ int64_t WriteFileDescriptionAt(const DescriptorSnapshotPtr& snapshot, const void
   return PositionedNativeIo(snapshot->handle, FILE_TYPE_DISK, access, (flags & O_APPEND) != 0,
                             const_cast<void*>(bytes), count, offset, true);
 }
+
+namespace {
+
+std::atomic<DWORD> g_main_win_tid{0};
+
+// Windows frees a thread ID only once the thread has exited and its last
+// handle is closed; Linux never gives the thread group leader's TID (== pid)
+// to another thread. Keep one handle to the leader for the life of the
+// process, so that a thread started after the leader exits cannot receive its
+// Windows ID and report gettid() == getpid().
+void ReserveMainThreadWinTid() {
+  HANDLE self = nullptr;
+  DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self,
+                  SYNCHRONIZE, FALSE, 0);
+}
+
+// The leader is the thread that runs this executable's static initializers
+// (kInitMainThreadWinTid below): the process's initial thread, on which
+// dalvikvm starts the VM and the application's main looper.
+DWORD EnsureMainThreadWinTid() {
+  DWORD tid = g_main_win_tid.load(std::memory_order_acquire);
+  if (tid == 0) {
+    DWORD expected = 0;
+    const DWORD self = GetCurrentThreadId();
+    if (g_main_win_tid.compare_exchange_strong(expected, self, std::memory_order_acq_rel)) {
+      ReserveMainThreadWinTid();
+      return self;
+    }
+    return expected;
+  }
+  return tid;
+}
+
+const DWORD kInitMainThreadWinTid = EnsureMainThreadWinTid();
+
+}  // namespace
+
+DWORD MainThreadWinTid() {
+  (void)kInitMainThreadWinTid;
+  return EnsureMainThreadWinTid();
+}
+
+pid_t LinuxTidFromWinTid(DWORD win_tid) {
+  if (win_tid == EnsureMainThreadWinTid()) {
+    return static_cast<pid_t>(GetCurrentProcessId());
+  }
+  return static_cast<pid_t>(win_tid);
+}
+
+DWORD WinTidFromLinuxTid(pid_t linux_tid) {
+  if (linux_tid <= 0) return 0;
+  const DWORD main_tid = EnsureMainThreadWinTid();
+  const DWORD u = static_cast<DWORD>(linux_tid);
+  if (u == GetCurrentProcessId()) return main_tid;
+  if (u == main_tid) return 0;
+  return u;
+}
+
+void ResetMainThreadWinTidAfterFork() {
+  g_main_win_tid.store(GetCurrentThreadId(), std::memory_order_release);
+  ReserveMainThreadWinTid();
+}
+
 }  // namespace gesher

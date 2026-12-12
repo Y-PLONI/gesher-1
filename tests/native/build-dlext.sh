@@ -35,6 +35,14 @@ done
   -o "$out/libdlext_cross.so" "$src/dlext_target.c"
 # Thread-locals with an initialization image (PT_TLS).
 "$cc" $flags -DGESHER_DLEXT_TLS -Wl,-soname,libdlext_tls.so   -o "$out/libdlext_tls.so" "$src/dlext_target.c"
+# A constructor, a finalizer and a .bss global: unload and reload by dlclose.
+for n in reload global nodelete race; do
+  "$cc" $flags -DGESHER_DLEXT_LIFECYCLE -Wl,-soname,libdlext_$n.so \
+    -o "$out/libdlext_$n.so" "$src/dlext_target.c"
+done
+# The same, also registering pthread_atfork handlers: they must not keep it.
+"$cc" $flags -DGESHER_DLEXT_LIFECYCLE -DGESHER_DLEXT_ATFORK -Wl,-soname,libdlext_atfork.so \
+  -o "$out/libdlext_atfork.so" "$src/dlext_target.c"
 # Registers a thread_local destructor with its __dso_handle.
 "$cc" $flags -DGESHER_DLEXT_THREAD_DTOR -Wl,-soname,libdlext_tdtor.so \
   -o "$out/libdlext_tdtor.so" "$src/dlext_target.c"

@@ -45,7 +45,7 @@ import java.util.concurrent.TimeUnit;
  *     reuses, leaving no descriptor here. Parceled back, the Surface is the consumer's own.
  *     A SurfaceTexture's Surface read into the producer's Surface releases the earlier
  *     one; the SurfaceTexture's new default size reaches the producer with its next
- *     frame; released, its producer's lockCanvas then fails as on an abandoned
+ *     frame; released, its producer's lockCanvas or post then fails as on an abandoned
  *     BufferQueue. A producer's Surface released takes its memfd with it.
  * </ul>
  */
@@ -226,7 +226,14 @@ public final class SurfaceParcelTest {
                     canvas.drawRect(0, 0, width / 2f, height, paint);
                     paint.setColor(right);
                     canvas.drawRect(width / 2f, 0, width, height, paint);
-                    surface.unlockCanvasAndPost(canvas);
+                    try {
+                        // As on Android, an abandoned consumer can also be
+                        // reported when the frame is queued, not only on lock.
+                        surface.unlockCanvasAndPost(canvas);
+                    } catch (IllegalArgumentException e) {
+                        reply.writeString(e.getClass().getName());
+                        return true;
+                    }
                     reply.writeString(null);
                     reply.writeInt(width);
                     reply.writeInt(height);
@@ -460,6 +467,39 @@ public final class SurfaceParcelTest {
         require(memfds() == own, "the consumer kept " + (memfds() - own) + " frame descriptors");
         say("six frames through one memfd the producer reuses; the consumer keeps no descriptor");
 
+        // Keep one writable image acquired while the real remote producer
+        // reuses its transport buffer for another frame. Each image must own
+        // its snapshot until the consumer explicitly closes it.
+        draw(producer, 1, Color.RED, Color.BLUE);
+        try (Image held = reader.acquireNextImage()) {
+            require(held != null, "the held snapshot did not reach the ImageReader");
+            long heldTimestamp = held.getTimestamp();
+            require(differing(held, Color.RED, Color.BLUE) == 0,
+                    "the held snapshot initially has wrong pixels");
+            draw(producer, 1, Color.GREEN, Color.WHITE);
+            try (Image newer = reader.acquireNextImage()) {
+                require(newer != null, "the second snapshot did not reach the ImageReader");
+                require(differing(newer, Color.GREEN, Color.WHITE) == 0,
+                        "the newer snapshot has wrong pixels");
+                require(differing(held, Color.RED, Color.BLUE) == 0
+                                && held.getTimestamp() == heldTimestamp,
+                        "producer reuse changed an acquired snapshot");
+            }
+            require(differing(held, Color.RED, Color.BLUE) == 0
+                            && held.getTimestamp() == heldTimestamp,
+                    "releasing the newer image changed the held snapshot");
+        }
+        require(producerMemfds(producer) == baseline + 1,
+                "holding two snapshots changed the producer transport descriptor count");
+        // Two simultaneous images can leave a second reusable buffer in the reader.
+        int snapshotPoolGrowth = memfds() - own;
+        require(snapshotPoolGrowth >= 0 && snapshotPoolGrowth <= 1,
+                "holding two snapshots added " + snapshotPoolGrowth + " consumer descriptors");
+        reader.discardFreeBuffers();
+        require(memfds() == own - ownPool,
+                "released snapshots kept descriptors after discarding free buffers");
+        say("acquired RGBA snapshots survive remote producer reuse and independent release");
+
         attached = attach(producer, 1, readerSurface);
         require(attached.kept, "readFromParcel of the same consumer replaced the producer's Surface");
         Surface back = returned(producer, 1);
@@ -484,7 +524,7 @@ public final class SurfaceParcelTest {
         require(drawn.is(64, 32), "the producer draws " + drawn + " into the SurfaceTexture");
         require(frames.tryAcquire(5, TimeUnit.SECONDS), "no onFrameAvailable for the producer's frame");
         reader.close();
-        // Closing the reader frees its pooled frame buffer: back to the count before it.
+        // The reader stays at the original descriptor count after discarding its pool.
         require(memfds() == own - ownPool, "closing the reader left " + (memfds() - (own - ownPool))
                 + " of its descriptors open: its pooled buffer was not freed");
         say("closing the reader frees its pooled buffer's descriptor");
@@ -507,7 +547,7 @@ public final class SurfaceParcelTest {
                 "the producer of a released SurfaceTexture still draws: " + failed);
         int abandoned = producerMemfds(producer);
         require(abandoned == baseline, "the abandoned producer's memfd is still open");
-        say("the SurfaceTexture released, the producer's lockCanvas throws IllegalArgumentException"
+        say("the SurfaceTexture released, the producer's lockCanvas or post throws IllegalArgumentException"
                 + " and its memfd is closed");
 
         try (ImageReader second = ImageReader.newInstance(32, 16, PixelFormat.RGBA_8888, 2)) {

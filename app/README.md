@@ -158,6 +158,10 @@ writes at build time by reflection over framework.jar's interface (a Stub is
 abstract, so it cannot be a proxy itself). Its AIDL-generated `onTransact`
 serves other processes; in the same process `IFoo.Stub.asInterface` returns
 the stub itself, with no Parcel round trip.
+An interface missing from the StubGen list in `app/build.sh` gets a plain
+`Binder` that serves only its own process; `tools/check_standin_stubs.py`
+(CI preflight) fails for such an interface unless it is listed there as
+same-process only, with the reason.
 
 | Name | Interface | Answers |
 |---|---|---|
@@ -165,7 +169,7 @@ the stub itself, with no Parcel round trip.
 | `activity_task` | `IActivityTaskManager` (`ActivityTaskManagerService`) | `startActivity`, `startActivityAndWait`, `removeTask`, `getTasks` (below); `getActivityClientController` → `ActivityClientController` (the app's reports; `getDisplayId` → 0, `getTaskForActivity` → the task, 1 for the single-process driver's token) |
 | `package` | `IPackageManager` | the parsed packages: `getPackageInfo`, `getApplicationInfo`, `getActivityInfo`, `resolveIntent`, `queryIntentActivities` (intent filters matched with `IntentFilter.match`), `getInstalledPackages`/`Applications`, `isPackageAvailable`, `getTargetSdkVersion`; `hasSystemFeature` → false; `getNameForUid`, `getPackagesForUid` → the packages (all share one uid) |
 | `window` | `IWindowManager` | `openSession` → `StandInWindowSession` (windows added headless: ADD_OKAY, the display's frames, no surface) or what `WindowManagerService.setSessionFactory` makes; display sizes; no navigation bar; animator scales 1 |
-| `display` | `IDisplayManager` | one display (`DeviceProfile`: 1080×2400, 420 dpi, 60 Hz, on); callbacks accepted and never called; sRGB, default overlay properties |
+| `display` | `IDisplayManager` | one display (`DeviceProfile`: 1080×2400, 420 dpi, the refresh rate Windows reports for the window's monitor, on); callbacks accepted and never called; sRGB, default overlay properties |
 | `user` | `IUserManager` | user 0, the system user, running and unlocked |
 | `input_method` | `IInputMethodManager` | `InputMethodManagerService`: one input method, Windows text input (docs/input.md "Text input") |
 
@@ -325,7 +329,18 @@ existing bounded delivery holds; these deliveries do not restart the idle clock.
   that the system server also gives the package's processes
   (`GESHER_APP_USER_MODEL_ID`; `GesherAppProcess` sets it); `uninstall` removes it
   (`com.gesher.app.shell`, [docs/installer.md](../docs/installer.md),
-  [0028](../docs/decisions/0028-shell-start-menu-apps.md)).
+  [0028](../docs/decisions/0028-shell-start-menu-apps.md)). `install APK
+  --desktop-shortcut` also puts that shortcut on the user's desktop, recorded as
+  `desktop_link` (never in portable Gesher or with `GESHER_SHORTCUTS=0`); `uninstall`
+  removes the recorded link.
+- `apk-info APK OUT` reads an APK or bundle without installing it or starting the
+  device and writes `OUT` (UTF-8 `key=value` lines: `package`, `version_code`,
+  `version_name`, `label`, `icon`, and `installed_version_code`,
+  `installed_version_name`, `desktop_shortcut=1` when they apply). gesher-launch runs it
+  for an APK opened from Explorer, then asks the user before it runs `install` (the
+  same version installed: `launch PACKAGE` directly), and launches the app only when
+  the user clicks Open ([docs/installer.md](../docs/installer.md#opening-an-apk-from-explorer)).
+  `gesher-app my.apk` itself still installs and runs without asking.
 - The custom schemes of a package's BROWSABLE VIEW filters (an OAuth redirect's) become
   per-user URL protocols at `install`, running `gesher-launch view PACKAGE "%1"`;
   `uninstall` removes them. `view PACKAGE URL` starts ACTION_VIEW of the URL in the
@@ -361,7 +376,11 @@ placeholders for them (they need framework types): `android.net.TrafficStats`
 (`handleBindApplication` calls `init`; no traffic accounting),
 `android.app.role.RoleManager` and `OnRoleHoldersChangedListener` (registered
 as `role` by `RoleFrameworkInitializer`: no roles are available or held, and
-`createRequestRoleIntent` returns the request-role `Intent`; privileged APIs
+`createRequestRoleIntent` returns the request-role `Intent`, which the activity
+manager answers as Android's role controller answers a request for an
+unavailable role: no UI, `START_SUCCESS`, and `RESULT_CANCELED` to an activity
+that started it for a result (an intent naming a package or component still
+does not resolve); privileged APIs
 enforce their Context permissions and cross-user admission, result-bearing
 mutations report failure, and unsupported void mutations throw
 `UnsupportedOperationException` without creating role state. The profile-group
@@ -381,9 +400,14 @@ documented `RemoteException`; no host traffic or zero-usage samples),
 whether a permission is a health permission: none is). Apps reach one more:
 `android.net.nsd.NsdManager` and `NsdServiceInfo` (the Connectivity module's network
 service discovery, `servicediscovery`, registered by `ConnectivityFrameworkInitializer`).
-There is no mDNS responder: a discovery starts and finds nothing, registering or
-resolving a service fails through its listener (`FAILURE_INTERNAL_ERROR`), and
-unregistering one that failed does nothing. When
+It runs on Windows' DNS-SD: discovery through `DnsStartMulticastQuery`; resolution
+and `registerServiceInfoCallback` from real mDNS answers to QU questions, received unicast on an ephemeral port (TXT kept
+byte-exact); registration through Windows' own responder (`DnsServiceRegister`,
+which probes, renames on a conflict and withdraws the service when the process
+ends). A registration Windows cannot publish exactly (subtypes, a custom host or
+TTL, TXT values that are empty, not UTF-8 or contain NUL, a name with a dot)
+fails with `FAILURE_INTERNAL_ERROR`; see
+[docs/research/nsd-windows-resolve-register-2026-11-28.md](../docs/research/nsd-windows-resolve-register-2026-11-28.md). When
 framework.jar (or a module jar ahead of gesher-app.jar on the boot class path)
 brings the real class, it wins.
 

@@ -33,6 +33,7 @@
 #include "native_fence_internal.h"
 #include "revocable_internal.h"
 #include "pipe_io.h"
+#include "netlink_internal.h"
 #include "poll_scratch.h"
 #include "record_lock_descriptors.h"
 #include "socket_internal.h"
@@ -169,6 +170,23 @@ int RegisterSocket(const SocketFd& state) {
   return fd;
 }
 
+int RegisterNetlinkSocket(bool nonblocking, int sock_type) {
+  record_locks::DescriptorGuard descriptor_guard;
+  auto netlink = CreateNetlinkState(sock_type, nonblocking);
+  if (!netlink) return -1;
+  int fd = ReserveFd();
+  if (fd < 0) return -1;
+  SocketFd registered;
+  registered.socket = ws::kInvalidSocket;
+  registered.initial_nonblocking = nonblocking;
+  registered.description = std::make_shared<ws::SocketDescription>();
+  registered.description->nonblocking.store(nonblocking);
+  registered.description->netlink = std::move(netlink);
+  registered.description->netlink_poll = &gesher::NetlinkPoll;
+  Insert(fd, registered);
+  return fd;
+}
+
 bool LookupSocket(int fd, SocketFd* state) {
   if (socket_count.load(std::memory_order_acquire) == 0) return false;
   std::lock_guard<std::mutex> lock(table_mutex);
@@ -176,6 +194,17 @@ bool LookupSocket(int fd, SocketFd* state) {
   if (it == table.end()) return false;
   *state = it->second;
   return true;
+}
+
+int FindSocketAlias(const void* description, int except) {
+  if (description == nullptr || socket_count.load(std::memory_order_acquire) == 0) return -1;
+  std::lock_guard<std::mutex> lock(table_mutex);
+  int alias = -1;
+  for (const auto& [fd, state] : table) {
+    // The lowest live number, so the choice does not depend on hash order.
+    if (fd != except && state.description.get() == description && (alias < 0 || fd < alias)) alias = fd;
+  }
+  return alias;
 }
 
 
@@ -438,6 +467,13 @@ int WriteFileDescription(const DescriptorSnapshotPtr& snapshot, const void* byte
       ? TransferPipe(snapshot, const_cast<void*>(bytes), count, true)
       : TransferFileHandle(snapshot->handle, const_cast<void*>(bytes), count, true, append);
   if (result > 0 && HasPollWaiters() && GetFileType(snapshot->handle) == FILE_TYPE_PIPE) WakePollers();
+  // A write that found the pipe full: an edge-triggered epoll registration
+  // then waits for the room that follows (epoll.cc).
+  if (result < 0 && errno == EAGAIN && HasPollWaiters()) {
+    const int saved = errno;
+    WakeEdgeWaiters();
+    errno = saved;
+  }
   return result;
 }
 }  // namespace gesher
@@ -800,7 +836,8 @@ static int PollFdsImpl(pollfd* fds, nfds_t nfds, int timeout, HANDLE interrupt, 
     } else if (LookupSocket(p->fd, &state)) {
       int events = ((p->events & kIn) != 0 ? ws::kPollIn : 0) |
                    ((p->events & kOut) != 0 ? ws::kPollOut : 0) |
-                   ((p->events & POLLPRI) != 0 ? ws::kPollPri : 0);
+                   ((p->events & POLLPRI) != 0 ? ws::kPollPri : 0) |
+                   ((p->events & POLLRDHUP) != 0 ? ws::kPollRdHup : 0);
       sockets.push_back({state.socket, events, 0, state.description});
       socket_index.push_back(i);
     } else {
@@ -876,6 +913,7 @@ static int PollFdsImpl(pollfd* fds, nfds_t nfds, int timeout, HANDLE interrupt, 
         if (r & ws::kPollErr) out |= POLLERR;
         if (r & ws::kPollHup) out |= POLLHUP;
         if (r & ws::kPollNval) out |= POLLNVAL;
+        if (r & ws::kPollRdHup) out |= p->events & POLLRDHUP;
         p->revents = out;
       }
     } else if (wait_ms != 0) {

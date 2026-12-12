@@ -3,6 +3,7 @@
 
 foreach ($fixture in @(
   @{ Exe = 'futex_test.exe'; Args = @(); End = 'futex_contract: all passed'; Label = 'host POSIX' },
+  @{ Exe = 'futex_process_test.exe'; Args = @(); End = 'futex_process: all passed'; Label = 'process-shared PI and robust futexes' },
   @{ Exe = 'futex_owner_link_test.exe'; Args = @(); End = 'futex_owner_link_test all passed'; Label = 'DLL-only executable owner' },
   @{ Exe = 'futex_bridge_test.exe'; Args = @(); End = 'futex_bridge_test all passed'; Label = 'mixed host, guest and PE DLL queues' },
   @{ Exe = 'elf_load_test.exe'; Args = @("$Dir/futex_contract.so"); End = 'elf_load_test all passed'; Label = 'x86_64 Android guest' },
@@ -113,7 +114,9 @@ try {
   Check 'services: intent candidates preserve Android matching and package generations' {
     $global:LASTEXITCODE = $intentIndexCode
     $intentIndexOut
-  } @('IntentCandidateIndexTest contracts passed', 'INTENT_WORK packages=1000 kind=PROVIDER queries=32')
+  } @('IntentCandidateIndexTest contracts passed', 'INTENT_WORK packages=1000 kind=PROVIDER queries=32',
+    'Component query metadata contracts passed', 'COMPONENT_METADATA_WORK kind=SERVICE components=64 queries=8',
+    'Component query enabled-snapshot contracts passed')
 
   $microgLibsOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'MicrogAddonNativeLibsTest') 90
   $microgLibsCode = $LASTEXITCODE
@@ -121,6 +124,13 @@ try {
     $global:LASTEXITCODE = $microgLibsCode
     $microgLibsOut
   } @('MicrogAddonNativeLibsTest all passed')
+
+  $identityDigestOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'IdentityDigestContractTest') 90
+  $identityDigestCode = $LASTEXITCODE
+  Check 'services: complete digest identities preserve input framing, signers and live split files' {
+    $global:LASTEXITCODE = $identityDigestCode
+    $identityDigestOut
+  } @('IdentityDigestContractTest all passed:')
 
   $callLogOut = FixesRun ($dvmFixes + 'gesher.services.ServiceFixtureRunner' + 'CallLogContractTest') 120
   $callLogCode = $LASTEXITCODE
