@@ -1,0 +1,264 @@
+name: PR 644 focused validation
+'on':
+  push:
+    branches:
+    - codex/pr644-fast-validation
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pr644-focused-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  rebuild-authority:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GESHER_HOST_PTHREAD_SELECTION: publisher-cancel
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify unchanged reused source closure
+      run: python3 .github/pr644-validation/reuse.py --check-source
+    - name: Build the pinned production compiler overlay
+      id: compiler
+      run: python3 tools/toolchain/prepare_pthread_cancel.py build
+    - name: Build only the production private authority target
+      env:
+        LLVM_MINGW: ${{ steps.compiler.outputs.compiler_root }}
+        GESHER_PTHREAD_CANCEL_RECEIPT: ${{ steps.compiler.outputs.receipt }}
+        GESHER_PTHREAD_CANCEL_RECEIPT_SHA256: ${{ steps.compiler.outputs.receipt_sha256 }}
+      run: |
+        set -euo pipefail
+        python3 tools/toolchain/prepare_pthread_cancel.py verify "$GESHER_PTHREAD_CANCEL_RECEIPT"
+        cmake -S .github/pr644-validation -B out-authority -G Ninja \
+          -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/toolchain-llvm-mingw.cmake" \
+          -DLLVM_MINGW="$LLVM_MINGW" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+        cmake --build out-authority --target gesher-usb-authority --parallel 4
+        mkdir fast-authority
+        cp out-authority/gesher-usb-authority.exe fast-authority/
+        cp "$GESHER_PTHREAD_CANCEL_RECEIPT" fast-authority/compiler-receipt.json
+        cp out-authority/compile_commands.json fast-authority/
+        python3 - <<'PYCODE'
+        import hashlib,json,os,pathlib
+        p=pathlib.Path('fast-authority')
+        sha=lambda n:hashlib.sha256((p/n).read_bytes()).hexdigest()
+        record={'source':os.environ['GITHUB_SHA'],'run':os.environ['GITHUB_RUN_ID'],
+                'authority_sha256':sha('gesher-usb-authority.exe'),
+                'compiler_receipt_sha256':sha('compiler-receipt.json')}
+        (p/'candidate.json').write_text(json.dumps(record,indent=2)+'\n')
+        print(json.dumps(record))
+        PYCODE
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pr644-candidate-authority
+        path: fast-authority/
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      if: ${{ always() }}
+      with:
+        name: pr644-authority-build-logs
+        path: |-
+          out-pthread-cancel/*.log
+          out-authority/CMakeFiles/CMakeConfigureLog.yaml
+        if-no-files-found: warn
+  native-token:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - windows-2022
+        - windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: ilammy/msvc-dev-cmd@v1
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Verify unchanged reused source closure
+      shell: pwsh
+      run: |-
+        python .github/pr644-validation/reuse.py --check-source
+        if ($LASTEXITCODE -ne 0) { throw "Candidate source scope failed" }
+    - name: Actual protected runtime launch without a diagnostic observer
+      if: ${{ !cancelled() }}
+      timeout-minutes: 3
+      shell: cmd
+      run: |
+        cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_protected_launch_test.cc tests\native\usb_scm_profile_control.cc tests\native\usb_lowbox_iat_trace.cc compat\binder\protected_file_transfer.cc compat\binder\protected_shared_memory.cc compat\binder\protected_peers.cc compat\usb_storage\protected_identity.cc compat\usb_storage\authority_launch.cc compat\framework\app_container.cc /Fe:usb_protected_launch_test.exe advapi32.lib userenv.lib wtsapi32.lib user32.lib ole32.lib shell32.lib uuid.lib > usb-protected-launch.log 2>&1
+        set "GESHER_PROTECTED_LAUNCH_COMPILE_EXIT=%errorlevel%"
+        >> usb-protected-launch.log echo Protected launch compiler exit: %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+        if not "%GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%"=="0" (
+          type usb-protected-launch.log
+          exit /b %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+        )
+        cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 tests\native\usb_guest_loader_probe.c /Fe:guest-kernel32.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib >> usb-protected-launch.log 2>&1
+        if errorlevel 1 (
+          type usb-protected-launch.log
+          exit /b 1
+        )
+        cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 /DGESHER_PROBE_USER32 tests\native\usb_guest_loader_probe.c /Fe:guest-user32.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib user32.lib >> usb-protected-launch.log 2>&1
+        if errorlevel 1 (
+          type usb-protected-launch.log
+          exit /b 1
+        )
+        cl /nologo /std:c11 /GS- /W4 /WX /D_WIN32_WINNT=0x0A00 /DGESHER_PROBE_USER32_LATE tests\native\usb_guest_loader_probe.c /Fe:guest-user32-late.exe /link /NODEFAULTLIB /ENTRY:GuestLoaderProbeEntry /SUBSYSTEM:CONSOLE kernel32.lib >> usb-protected-launch.log 2>&1
+        if errorlevel 1 (
+          type usb-protected-launch.log
+          exit /b 1
+        )
+        python -c "from datetime import datetime, timezone; print('Protected launch: fixture-start-utc=' + datetime.now(timezone.utc).isoformat(timespec='microseconds'))" >> usb-protected-launch.log 2>&1
+        usb_protected_launch_test.exe --scm-profile-control >> usb-protected-launch.log 2>&1
+        set "GESHER_PROTECTED_LAUNCH_NATIVE_EXIT=%errorlevel%"
+        >> usb-protected-launch.log echo Protected launch native exit: %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+        type usb-protected-launch.log
+        exit /b %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+    - name: Preserve observer-free protected launch evidence
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: protected-launch-unobserved-native-${{ matrix.os }}
+        path: usb-protected-launch.log
+        if-no-files-found: error
+  installed-isolation:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GESHER_SANDBOX: appcontainer-trusted
+      GESHER_LOCALES: en-US
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Verify and reuse pinned successful supplier archives
+      shell: pwsh
+      run: |-
+        python .github/pr644-validation/reuse.py
+        if ($LASTEXITCODE -ne 0) { throw "Pinned supplier reuse failed" }
+    - name: Assemble the unchanged runtime in the production order
+      shell: pwsh
+      run: |
+        foreach ($owner in 'windows_x64', 'framework', 'graphics', 'angle', 'arm64', 'boot_image', 'media') {
+          python tools/surface/assemble-artifacts.py --source "fast-inputs/$owner" --destination dist --ledger reused-owners.json --owner $owner
+          if ($LASTEXITCODE -ne 0) { throw "Could not assemble $owner" }
+        }
+        New-Item -ItemType Directory fs-tools-input | Out-Null
+        Copy-Item fast-inputs/filesystem_tools/filesystem-tools fs-tools-input/filesystem-tools -Recurse
+    - name: Ensure the protected account has the machine WebView2 runtime
+      id: machine_webview2
+      shell: pwsh
+      run: |
+        $client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+        $keys = @("HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$client",
+                  "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client")
+        function Has-MachineWebView {
+          foreach ($key in $keys) {
+            $version = (Get-ItemProperty -LiteralPath $key -Name pv -ErrorAction SilentlyContinue).pv
+            if ($version -and $version -ne '0.0.0.0') { return $true }
+          }
+          return $false
+        }
+        if (-not (Has-MachineWebView)) {
+          $bootstrapper = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper
+          $signature = Get-AuthenticodeSignature -LiteralPath $bootstrapper
+          if ($signature.Status -ne 'Valid' -or
+              $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Microsoft Corporation') {
+            throw 'WebView2 prerequisite is not a valid Microsoft-signed installer'
+          }
+          $installation = Start-Process -FilePath $bootstrapper -ArgumentList '/silent', '/install' -PassThru -Wait
+          if ($installation.ExitCode -ne 0 -or -not (Has-MachineWebView)) {
+            throw "Machine WebView2 prerequisite installation failed: $($installation.ExitCode)"
+          }
+        }
+        'Machine WebView2 runtime verified for the protected service account' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+    - name: Wait for this candidate authority build
+      shell: pwsh
+      run: |-
+        python tools/ci/wait_for_job.py --job rebuild-authority --timeout 900 --interval 10
+        if ($LASTEXITCODE -ne 0) { throw "Candidate authority build failed" }
+    - uses: actions/download-artifact@v4
+      with:
+        name: pr644-candidate-authority
+        path: fast-authority
+    - name: Verify and substitute the freshly built authority
+      shell: pwsh
+      run: |
+        $candidate = Get-Content -Raw fast-authority/candidate.json | ConvertFrom-Json
+        $actual = (Get-FileHash fast-authority/gesher-usb-authority.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        $compiler = (Get-FileHash fast-authority/compiler-receipt.json -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($candidate.source -cne $env:GITHUB_SHA -or $candidate.run -cne $env:GITHUB_RUN_ID -or
+            $candidate.authority_sha256 -cne $actual -or $candidate.compiler_receipt_sha256 -cne $compiler) {
+          throw 'Candidate authority source, run or byte identity differs'
+        }
+        $previous = (Get-FileHash dist/gesher-usb-authority.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        Copy-Item fast-authority/gesher-usb-authority.exe dist/gesher-usb-authority.exe -Force
+        New-Item -ItemType Directory out -Force | Out-Null
+        @{ source=$env:GITHUB_SHA; reused_source='8a17a32093d23d09749c9b5b73c43bba2e56dad7'; previous_authority=$previous; candidate_authority=$actual } |
+          ConvertTo-Json | Set-Content out/authority-replacement.json
+    - name: Build installer
+      id: build_installer
+      shell: pwsh
+      run: |
+        $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+        $hebrew = Join-Path (Split-Path $iscc) 'Languages\Hebrew.isl'
+        if (-not (Test-Path $iscc) -or -not (Test-Path $hebrew)) { choco upgrade innosetup --no-progress -y | Out-Null }
+        $version = python tools/ci/release_version.py
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        "Installer version: $version" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+        & $iscc /Qp "/DBuildDir=$PWD\dist" "/DAppVersion=$version" "/DFilesystemToolsDir=$PWD\fs-tools-input\filesystem-tools" "/O$PWD\usb-authority-installer" tools\package\gesher-usb-broker.iss
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Copy-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe" -Destination 'dist\protected-runtime-setup.exe'
+        & $iscc /Qp "/DBuildDir=$PWD\dist" "/DAppVersion=$version" "/O$PWD\installer" tools\package\gesher.iss
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        "GESHER_PACKAGE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        $installer = Get-Item -LiteralPath "installer\gesher-setup-$version.exe"
+        python tests/e2e/runtime_provenance.py capture --dist dist --package tools/package --installer $installer.FullName
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $checksum = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$checksum  $($installer.Name)" | Set-Content -LiteralPath 'installer\SHA256SUMS.txt' -Encoding ascii
+        Get-ChildItem installer
+    - name: Run the installed isolation transition unchanged
+      shell: pwsh
+      run: .github/pr644-validation/run-installed.ps1
+    - uses: actions/upload-artifact@v4
+      if: ${{ always() }}
+      with:
+        name: pr644-focused-installed-evidence
+        path: |-
+          out/
+          fast-inputs/reuse-receipt.json
+          fast-authority/candidate.json
+          reused-owners.json
+          installer/gesher-runtime-provenance.json
+        if-no-files-found: warn
+  focused-required:
+    runs-on: ubuntu-24.04
+    needs:
+    - rebuild-authority
+    - native-token
+    - installed-isolation
+    if: ${{ always() }}
+    steps:
+    - env:
+        RESULTS: ${{ toJSON(needs) }}
+      run: |
+        python3 - <<'PYCODE'
+        import json,os
+        results=json.loads(os.environ['RESULTS'])
+        assert all(job['result']=='success' for job in results.values()),results
+        print('Focused native and installed isolation validation passed')
+        PYCODE
