@@ -9,14 +9,23 @@
 //      PW_RENDERFULLCONTENT shows the green WebView at its bounds over the
 //      red window (reported; DirectComposition content may not be captured);
 //   4. a request to https://gesher-file.example/ answered by the listener
-//      (WebResourceRequested with a deferral): a blue page.
+//      (WebResourceRequested with a deferral): a blue page;
+//   5. an experiment (issue #784, INFO lines only, never the exit code): how
+//      CORS treats a page of https://gesher-file.example that fetches another
+//      origin, when (a) the Listener answers the other origin through
+//      WebResourceRequested, with or without CORS headers, and whether it
+//      sees the preflight OPTIONS, and (b) DevTools Fetch adds CORS headers
+//      to a real network response (https://example.com) and answers its
+//      preflight.
 //
 //   webview2_probe.exe [user-data-dir]
 // Exit code 0 when 1, 2, 3 (preview) and 4 pass; 2 when no runtime is
 // installed.
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <wincodec.h>
 
 #include <atomic>
@@ -47,6 +56,139 @@ void Log(const std::wstring& s) {
   std::lock_guard<std::mutex> lock(g_mutex);
   wprintf(L"probe: %ls\n", s.c_str());
   fflush(stdout);
+}
+
+// Step 5 (issue #784): a second origin the Listener answers, and what reached
+// the Listener (WebResourceRequested) and DevTools Fetch.
+constexpr wchar_t kCorsOrigin[] = L"https://gesher-cors.example";
+constexpr wchar_t kRealOrigin[] = L"https://example.com";
+std::mutex g_seen_mutex;
+std::wstring g_cors_seen;   // "METHOD /path origin=...; " per request
+std::wstring g_fetch_seen;  // "METHOD stage=request|response(status); " per pause
+constexpr int64_t kFetchCallbacks = 2000;  // CallDevTools ids of step 5
+
+void Seen(std::wstring* where, const std::wstring& s) {
+  std::lock_guard<std::mutex> lock(g_seen_mutex);
+  *where += s + L"; ";
+}
+
+std::wstring TakeSeen(std::wstring* where) {
+  std::lock_guard<std::mutex> lock(g_seen_mutex);
+  std::wstring out;
+  out.swap(*where);
+  return out;
+}
+
+// A header's value from "Name: value\r\n..." (name case-insensitive), or "-".
+std::wstring HeaderValue(const std::wstring& headers, const std::wstring& name) {
+  size_t start = 0;
+  while (start < headers.size()) {
+    size_t end = headers.find(L"\r\n", start);
+    if (end == std::wstring::npos) end = headers.size();
+    std::wstring line = headers.substr(start, end - start);
+    size_t colon = line.find(L':');
+    if (colon == name.size() && _wcsnicmp(line.c_str(), name.c_str(), name.size()) == 0) {
+      size_t v = colon + 1;
+      while (v < line.size() && line[v] == L' ') ++v;
+      return line.substr(v);
+    }
+    start = end + 2;
+  }
+  return L"-";
+}
+
+// The string value of the first "key":"..." in a JSON text (no escapes), or "".
+std::wstring JsonString(const std::wstring& json, const std::wstring& key) {
+  std::wstring needle = L"\"" + key + L"\":\"";
+  size_t at = json.find(needle);
+  if (at == std::wstring::npos) return L"";
+  at += needle.size();
+  size_t end = json.find(L'"', at);
+  return end == std::wstring::npos ? L"" : json.substr(at, end - at);
+}
+
+// The integer value of the first "key":N in a JSON text, or -1.
+long JsonInt(const std::wstring& json, const std::wstring& key) {
+  std::wstring needle = L"\"" + key + L"\":";
+  size_t at = json.find(needle);
+  if (at == std::wstring::npos) return -1;
+  return wcstol(json.c_str() + at + needle.size(), nullptr, 10);
+}
+
+// The page of step 5: fetch(name, url, init) resolves to "name=okSTATUS" or
+// "name=blocked:ERROR" (CORS failures are a TypeError with no detail).
+constexpr char kCorsPage[] =
+    "<!doctype html><html><head><title>cors</title></head>"
+    "<body style='margin:0;background:#ffff00'><script>"
+    "window.probeFetch = async function (name, url, init) {"
+    "  try { const r = await fetch(url, init); await r.text(); return name + '=ok' + r.status; }"
+    "  catch (e) { return name + '=blocked:' + e.name; }"
+    "};"
+    "window.probeRun = function (out, list) {"
+    "  (async () => { const r = [];"
+    "    for (const [name, url, init] of list) r.push(await window.probeFetch(name, url, init));"
+    "    window[out] = r.join(' '); })();"
+    "  return 'started';"
+    "};"
+    "document.title = 'cors ' + location.origin;"
+    "</script></body></html>";
+
+// Answers a request to kCorsOrigin. /none: no CORS headers; /acao: the file
+// origin allowed; /cred: and credentials; /put: a preflight allowing PUT with
+// X-Probe; /putdeny: a preflight with no CORS headers, then a PUT with them.
+void AnswerCors(int64_t id, const std::wstring& url, const std::wstring& method,
+                const std::wstring& headers) {
+  std::wstring path = url.substr(wcslen(kCorsOrigin));
+  Seen(&g_cors_seen, method + L" " + path + L" origin=" + HeaderValue(headers, L"Origin"));
+  std::wstring allow = std::wstring(L"Access-Control-Allow-Origin: ") +
+                       gesher::webview::kFileOrigin + L"\r\n";
+  std::wstring out = L"Content-Type: text/plain\r\n";
+  int status = 200;
+  if (method == L"OPTIONS") {
+    status = 204;
+    if (path == L"/put") {
+      out += allow + L"Access-Control-Allow-Methods: PUT\r\n"
+                     L"Access-Control-Allow-Headers: x-probe, content-type\r\n";
+    }
+  } else if (path == L"/acao" || path == L"/put" || path == L"/putdeny") {
+    out += allow;
+  } else if (path == L"/cred") {
+    out += allow + L"Access-Control-Allow-Credentials: true\r\n";
+  }
+  std::string body = status == 204 ? "" : "x";
+  g_host->RespondToRequest(id, status, status == 204 ? L"No Content" : L"OK", out,
+                           std::vector<uint8_t>(body.begin(), body.end()));
+}
+
+// Fetch.requestPaused for kRealOrigin: a preflight is answered at the request
+// stage with CORS headers allowing the file origin; other requests continue,
+// and their responses get the same headers at the response stage.
+void OnFetchPaused(const std::wstring& params) {
+  std::wstring request_id = JsonString(params, L"requestId");
+  std::wstring method = JsonString(params, L"method");
+  long status = JsonInt(params, L"responseStatusCode");
+  Seen(&g_fetch_seen, method + (status < 0 ? std::wstring(L" stage=request")
+                                           : L" stage=response(" + std::to_wstring(status) + L")"));
+  std::wstring id = L"\"requestId\":\"" + request_id + L"\"";
+  std::wstring cors = std::wstring(L"{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"") +
+                      gesher::webview::kFileOrigin +
+                      L"\"},{\"name\":\"Access-Control-Allow-Credentials\",\"value\":\"true\"}";
+  if (status < 0 && method == L"OPTIONS") {
+    g_host->CallDevTools(L"Fetch.fulfillRequest",
+                         L"{" + id + L",\"responseCode\":204,\"responseHeaders\":[" + cors +
+                             L",{\"name\":\"Access-Control-Allow-Methods\",\"value\":\"GET, PUT\"}"
+                             L",{\"name\":\"Access-Control-Allow-Headers\",\"value\":"
+                             L"\"x-probe, content-type\"}]}",
+                         kFetchCallbacks + 1);
+  } else if (status < 0) {
+    g_host->CallDevTools(L"Fetch.continueRequest", L"{" + id + L"}", kFetchCallbacks + 2);
+  } else {
+    g_host->CallDevTools(L"Fetch.continueResponse",
+                         L"{" + id + L",\"responseCode\":" + std::to_wstring(status) +
+                             L",\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":"
+                             L"\"text/html\"}," + cors + L"]}",
+                         kFetchCallbacks + 3);
+  }
 }
 
 class ProbeListener final : public gesher::webview::Listener {
@@ -85,6 +227,15 @@ class ProbeListener final : public gesher::webview::Listener {
         Log(L"capture: " + std::to_wstring(g_png.size()) + L" bytes, hr " + std::to_wstring(arg));
         g_png_done = true;
         break;
+      case gesher::webview::kDevToolsEvent:
+        if (a == L"Fetch.requestPaused") OnFetchPaused(b);
+        break;
+      case gesher::webview::kDevToolsResult:
+        if (id >= kFetchCallbacks && (FAILED(arg) || a.find(L"error") != std::wstring::npos)) {
+          Log(L"devtools " + std::to_wstring(id) + L" hr " + std::to_wstring(arg) + L": " +
+              a.substr(0, 300));
+        }
+        break;
       default:
         break;
     }
@@ -94,10 +245,16 @@ class ProbeListener final : public gesher::webview::Listener {
     return false;
   }
   void OnResourceRequest(int64_t id, const std::wstring& url, const std::wstring& method,
-                         const std::wstring&, int32_t context, bool main_frame) override {
+                         const std::wstring& headers, int32_t context, bool main_frame) override {
     Log(L"request " + method + L" " + url + L" context " + std::to_wstring(context) +
         (main_frame ? L" (main frame)" : L""));
-    if (url.rfind(gesher::webview::kFileOrigin, 0) == 0) {
+    if (url.rfind(std::wstring(kCorsOrigin) + L"/", 0) == 0) {
+      AnswerCors(id, url, method, headers);
+    } else if (url.rfind(std::wstring(gesher::webview::kFileOrigin) + L"/cors/", 0) == 0) {
+      std::string html = kCorsPage;
+      g_host->RespondToRequest(id, 200, L"OK", L"Content-Type: text/html\r\n",
+                               std::vector<uint8_t>(html.begin(), html.end()));
+    } else if (url.rfind(gesher::webview::kFileOrigin, 0) == 0) {
       std::string html =
           "<!doctype html><html><body style='margin:0;background:#0000ff'>"
           "<script>document.title='served'</script></body></html>";
@@ -232,6 +389,84 @@ bool IsColor(long px, long want) {
   return true;
 }
 
+std::atomic<int> g_finished_target{0};
+
+// Starts window.probeRun(out, list) in the page and waits for window[out]:
+// the results as a JSON string, or "" when they do not come in time.
+std::wstring RunCorsPhase(const std::wstring& out, const std::wstring& list, int ms) {
+  g_script_done = false;
+  g_host->ExecuteScript(L"window.probeRun('" + out + L"', " + list + L")", 50);
+  Wait(10000, [] { return g_script_done.load(); });
+  DWORD end = GetTickCount() + ms;
+  while (static_cast<int>(end - GetTickCount()) > 0) {
+    Pump(250);
+    g_script_done = false;
+    g_host->ExecuteScript(L"typeof window." + out + L" === 'string' ? window." + out + L" : ''",
+                          51);
+    if (!Wait(10000, [] { return g_script_done.load(); })) continue;
+    if (g_script_result.size() > 2) return g_script_result;  // not ""
+  }
+  return L"";
+}
+
+// Step 5: issue #784's questions, reported as INFO (never a failure). A page
+// at the file origin fetches another origin: "=ok<status>" passed CORS,
+// "=blocked:TypeError" did not.
+void CorsExperiment() {
+  const std::wstring put =
+      L"{method:'PUT',headers:{'X-Probe':'1','Content-Type':'application/json'},body:'{}'";
+  Host::Settings settings;
+  settings.javascript = true;
+  settings.intercept_all = true;  // kCorsOrigin's requests reach the Listener
+  g_host->SetSettings(settings);
+  g_finished_target = g_finished.load() + 1;
+  g_host->Navigate(std::wstring(gesher::webview::kFileOrigin) + L"/cors/index.html", L"");
+  if (!Wait(30000, [] { return g_finished.load() >= g_finished_target.load(); })) {
+    wprintf(L"INFO  cors (#784): the page did not load\n");
+    return;
+  }
+  Pump(500);
+
+  // (a) The other origin answered by the Listener (WebResourceRequested).
+  std::wstring h = kCorsOrigin;
+  std::wstring a = RunCorsPhase(
+      L"corsListener",
+      L"[['none','" + h + L"/none'],['acao','" + h + L"/acao'],"
+      L"['cred','" + h + L"/cred',{credentials:'include'}],"
+      L"['credNoAcac','" + h + L"/acao',{credentials:'include'}],"
+      L"['put','" + h + L"/put'," + put + L"}],['putdeny','" + h + L"/putdeny'," + put + L"}]]",
+      30000);
+  wprintf(L"INFO  cors (#784) listener: %ls\n", a.empty() ? L"(no result)" : a.c_str());
+  wprintf(L"INFO  cors (#784) listener saw: %ls\n", TakeSeen(&g_cors_seen).c_str());
+
+  // (b) A real server without CORS headers for this origin, first as is...
+  settings.intercept_all = false;
+  g_host->SetSettings(settings);
+  std::wstring r = kRealOrigin;
+  std::wstring fresh = L"cache:'no-store'";
+  std::wstring list = L"[['real','" + r + L"/',{" + fresh + L"}],"
+                      L"['realCred','" + r + L"/',{credentials:'include'," + fresh + L"}],"
+                      L"['realPut','" + r + L"/'," + put + L"," + fresh + L"}]]";
+  std::wstring plain = RunCorsPhase(L"corsReal", list, 40000);
+  wprintf(L"INFO  cors (#784) network, no interception: %ls\n",
+          plain.empty() ? L"(no result)" : plain.c_str());
+
+  // ...then with DevTools Fetch adding CORS headers and answering the preflight.
+  g_host->ListenDevTools(L"Fetch.requestPaused");
+  g_host->CallDevTools(L"Fetch.enable",
+                       L"{\"patterns\":[{\"urlPattern\":\"" + r +
+                           L"/*\",\"requestStage\":\"Request\"},{\"urlPattern\":\"" + r +
+                           L"/*\",\"requestStage\":\"Response\"}]}",
+                       kFetchCallbacks);
+  Pump(1000);
+  std::wstring fetched = RunCorsPhase(L"corsFetch", list, 40000);
+  wprintf(L"INFO  cors (#784) network, DevTools Fetch: %ls\n",
+          fetched.empty() ? L"(no result)" : fetched.c_str());
+  wprintf(L"INFO  cors (#784) DevTools Fetch paused: %ls\n", TakeSeen(&g_fetch_seen).c_str());
+  g_host->CallDevTools(L"Fetch.disable", L"{}", kFetchCallbacks + 4);
+  Pump(500);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -335,6 +570,8 @@ int wmain(int argc, wchar_t** argv) {
       ++failures;
     }
   }
+
+  CorsExperiment();
 
   g_host->Destroy();
   Pump(500);
