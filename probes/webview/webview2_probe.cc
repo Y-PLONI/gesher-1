@@ -69,6 +69,8 @@ std::mutex g_seen_mutex;
 std::wstring g_cors_seen;   // "METHOD /path origin=...; " per request
 std::wstring g_fetch_seen;  // "METHOD stage=request|response(status); " per pause
 constexpr int64_t kFetchCallbacks = 2000;  // CallDevTools ids of step 5
+// The production Fetch.enable (kFetchCallbacks): 0 pending, 1 done, -1 refused.
+std::atomic<int> g_fetch_enabled{0};
 
 void Seen(std::wstring* where, const std::wstring& s) {
   std::lock_guard<std::mutex> lock(g_seen_mutex);
@@ -167,7 +169,9 @@ void AnswerCors(int64_t id, const std::wstring& url, const std::wstring& method,
 // WebSettings.setAllowUniversalAccessFromFileURLs(true) asks for.
 constexpr wchar_t kFileOriginCorsPatterns[] =
     L"{\"patterns\":["
-    L"{\"urlPattern\":\"*\",\"resourceType\":\"Preflight\",\"requestStage\":\"Request\"},"
+    L"{\"urlPattern\":\"*\",\"resourceType\":\"XHR\",\"requestStage\":\"Request\"},"
+    L"{\"urlPattern\":\"*\",\"resourceType\":\"Fetch\",\"requestStage\":\"Request\"},"
+    L"{\"urlPattern\":\"*\",\"resourceType\":\"Other\",\"requestStage\":\"Request\"},"
     L"{\"urlPattern\":\"*\",\"resourceType\":\"XHR\",\"requestStage\":\"Response\"},"
     L"{\"urlPattern\":\"*\",\"resourceType\":\"Fetch\",\"requestStage\":\"Response\"}]}";
 
@@ -185,14 +189,16 @@ void OnFetchPaused(const std::wstring& params) {
   std::wstring file = gesher::webview::kFileOrigin;
   bool applies = origin == file && url != file && url.rfind(file + L"/", 0) != 0 &&
                  params.find(L"\"responseErrorReason\"") == std::wstring::npos;
-  Seen(&g_fetch_seen, method + (status < 0 ? std::wstring(L" request")
-                                           : L" response(" + std::to_wstring(status) + L")") +
+  Seen(&g_fetch_seen, method + L" " + JsonString(params, L"resourceType") +
+                          (status < 0 ? std::wstring(L" request")
+                                      : L" response(" + std::to_wstring(status) + L")") +
                           (applies ? L" file-origin" : L" other"));
   std::wstring id = L"\"requestId\":\"" + request_id + L"\"";
   std::wstring cors = L"{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"" + file +
                       L"\"},{\"name\":\"Access-Control-Allow-Credentials\",\"value\":\"true\"}";
-  if (applies && status < 0 && method == L"OPTIONS") {
-    std::wstring asked_method = JsonString(params, L"Access-Control-Request-Method");
+  // FileOriginCors.isPreflight: OPTIONS with Access-Control-Request-Method.
+  std::wstring asked_method = JsonString(params, L"Access-Control-Request-Method");
+  if (applies && status < 0 && method == L"OPTIONS" && !asked_method.empty()) {
     std::wstring asked_headers = JsonString(params, L"Access-Control-Request-Headers");
     std::wstring headers = cors + L",{\"name\":\"Access-Control-Allow-Methods\",\"value\":\"" +
                            (asked_method.empty() ? L"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS"
@@ -258,6 +264,9 @@ class ProbeListener final : public gesher::webview::Listener {
         if (a == L"Fetch.requestPaused") OnFetchPaused(b);
         break;
       case gesher::webview::kDevToolsResult:
+        if (id == kFetchCallbacks) {
+          g_fetch_enabled = FAILED(arg) || a.find(L"\"error\"") != std::wstring::npos ? -1 : 1;
+        }
         if (id >= kFetchCallbacks && (FAILED(arg) || a.find(L"error") != std::wstring::npos)) {
           Log(L"devtools " + std::to_wstring(id) + L" hr " + std::to_wstring(arg) + L": " +
               a.substr(0, 300));
@@ -464,7 +473,7 @@ int CorsExperiment() {
       L"['cred','" + h + L"/cred',{credentials:'include'}],"
       L"['credNoAcac','" + h + L"/acao',{credentials:'include'}],"
       L"['put','" + h + L"/put'," + put + L"}],['putdeny','" + h + L"/putdeny'," + put + L"}]]",
-      30000);
+      20000);
   wprintf(L"INFO  cors (#784) listener: %ls\n", a.empty() ? L"(no result)" : a.c_str());
   wprintf(L"INFO  cors (#784) listener saw: %ls\n", TakeSeen(&g_cors_seen).c_str());
 
@@ -476,7 +485,7 @@ int CorsExperiment() {
   std::wstring list = L"[['real','" + r + L"/',{" + fresh + L"}],"
                       L"['realCred','" + r + L"/',{credentials:'include'," + fresh + L"}],"
                       L"['realPut','" + r + L"/'," + put + L"," + fresh + L"}]]";
-  std::wstring plain = RunCorsPhase(L"corsReal", list, 40000);
+  std::wstring plain = RunCorsPhase(L"corsReal", list, 20000);
   wprintf(L"INFO  cors (#784) network, no interception: %ls\n",
           plain.empty() ? L"(no result)" : plain.c_str());
 
@@ -488,15 +497,35 @@ int CorsExperiment() {
   settings.intercept_all = true;
   g_host->SetSettings(settings);
   g_host->ListenDevTools(L"Fetch.requestPaused");
-  g_host->CallDevTools(L"Fetch.enable", kFileOriginCorsPatterns, kFetchCallbacks);
+  // First, every resource type at the request stage: the resource type a
+  // preflight has in Fetch (INFO).
+  g_host->CallDevTools(L"Fetch.enable",
+                       L"{\"patterns\":[{\"urlPattern\":\"" + r +
+                           L"/*\",\"requestStage\":\"Request\"}]}",
+                       kFetchCallbacks + 5);
   Pump(1000);
+  std::wstring typed = RunCorsPhase(L"corsTyped", L"[['typedPut','" + r + L"/'," + put + L"," +
+                                                      fresh + L"}]]",
+                                    15000);
+  wprintf(L"INFO  cors (#784) resource types, untyped request-stage pauses: %ls | %ls\n",
+          TakeSeen(&g_fetch_seen).c_str(), typed.empty() ? L"(no result)" : typed.c_str());
+  g_host->CallDevTools(L"Fetch.enable", kFileOriginCorsPatterns, kFetchCallbacks);
+  Wait(10000, [] { return g_fetch_enabled.load() != 0; });
+  if (g_fetch_enabled.load() != 1) {
+    ++failures;
+    wprintf(L"FAIL  webview2: universal access from file URLs: Fetch.enable with FileOriginCors's "
+            L"patterns (%ls)\n", g_fetch_enabled.load() < 0 ? L"refused" : L"no answer");
+  } else {
+    wprintf(L"PASS  webview2: universal access from file URLs: Fetch.enable with "
+            L"FileOriginCors's patterns\n");
+  }
   std::wstring f = gesher::webview::kFileOrigin;
   std::wstring fixed = RunCorsPhase(
       L"corsFixed",
       L"[['net','" + r + L"/',{mode:'no-cors'," + fresh + L"}]," + list.substr(1, list.size() - 2) +
           L",['asset','" + f + L"/probe/asset.txt',{" + fresh + L"}],"
           L"['xhrListener','" + h + L"/none',{" + fresh + L"}]]",
-      40000);
+      20000);
   wprintf(L"INFO  cors (#784) universal access: %ls\n",
           fixed.empty() ? L"(no result)" : fixed.c_str());
   wprintf(L"INFO  cors (#784) universal access, Fetch paused: %ls\n",
@@ -528,16 +557,19 @@ int CorsExperiment() {
         L"corsOther",
         L"[['opaque','" + r + L"/',{" + fresh + L"}],"
         L"['opaqueNet','" + r + L"/',{mode:'no-cors'," + fresh + L"}]]",
-        40000);
+        20000);
     wprintf(L"INFO  cors (#784) another origin, universal access on: %ls\n",
             other.empty() ? L"(no result)" : other.c_str());
-    wprintf(L"INFO  cors (#784) another origin, Fetch paused: %ls\n",
-            TakeSeen(&g_fetch_seen).c_str());
-    bool blocked = other.find(L"opaque=blocked") != std::wstring::npos;
+    std::wstring other_seen = TakeSeen(&g_fetch_seen);
+    wprintf(L"INFO  cors (#784) another origin, Fetch paused: %ls\n", other_seen.c_str());
+    // Only meaningful if its requests were paused and judged "other".
+    bool blocked = other.find(L"opaque=blocked") != std::wstring::npos &&
+                   other_seen.find(L" other") != std::wstring::npos &&
+                   other_seen.find(L"file-origin") == std::wstring::npos;
     bool continued = other.find(L"opaqueNet=ok") != std::wstring::npos;
     if (!blocked) ++failures;
     wprintf(L"%ls  webview2: universal access from file URLs: another origin's request is "
-            L"still blocked\n", blocked ? L"PASS" : L"FAIL");
+            L"paused, left alone and still blocked\n", blocked ? L"PASS" : L"FAIL");
     if (!continued && network) ++failures;
     wprintf(L"%ls  webview2: universal access from file URLs: another origin's request "
             L"continues unchanged%ls\n",

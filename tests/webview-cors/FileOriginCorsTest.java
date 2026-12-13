@@ -57,6 +57,15 @@ public final class FileOriginCorsTest {
         check(FileOriginCors.header(mixed, "Missing") == null, "absent header");
         check(FileOriginCors.header(null, "Origin") == null, "no headers");
 
+        // A preflight is OPTIONS with Access-Control-Request-Method; a page's OPTIONS is not.
+        check(FileOriginCors.isPreflight("OPTIONS",
+                headers("Origin", FILE, "access-control-request-method", "PUT")), "a preflight");
+        check(!FileOriginCors.isPreflight("OPTIONS", headers("Origin", FILE)),
+                "a page's own OPTIONS request reaches the server");
+        check(!FileOriginCors.isPreflight("PUT",
+                headers("Access-Control-Request-Method", "PUT")), "not OPTIONS");
+        check(!FileOriginCors.isPreflight(null, null), "nothing");
+
         // A preflight is allowed as asked.
         List<String[]> pre = FileOriginCors.preflightHeaders(FILE, headers(
                 "Origin", FILE, "Access-Control-Request-Method", "PUT",
@@ -72,6 +81,8 @@ public final class FileOriginCorsTest {
                 "preflight allows the requested headers");
         check(FileOriginCors.header(pre, "Access-Control-Allow-Private-Network") == null,
                 "no private network grant unless asked");
+        check(FileOriginCors.PREFLIGHT_MAX_AGE.equals(
+                FileOriginCors.header(pre, "Access-Control-Max-Age")), "the answer is cached");
         List<String[]> bare = FileOriginCors.preflightHeaders(FILE, headers("Origin", FILE));
         check(FileOriginCors.DEFAULT_METHODS.equals(
                 FileOriginCors.header(bare, "Access-Control-Allow-Methods")),
@@ -121,12 +132,19 @@ public final class FileOriginCorsTest {
         check("".equals(FileOriginCors.header(nullValue, "X-Empty")),
                 "a null value becomes empty, malformed pairs dropped");
 
-        // Fetch.enable pauses preflights at the request stage, XHR and fetch responses only.
+        // Fetch.enable: preflights among XHR, fetch and other requests at the request stage,
+        // XHR and fetch responses; never a type Fetch filters reject, never documents.
         String p = FileOriginCors.ENABLE_PARAMS;
-        check(p.contains("\"resourceType\":\"Preflight\",\"requestStage\":\"Request\"")
-                && p.contains("\"resourceType\":\"XHR\",\"requestStage\":\"Response\"")
+        for (String type : new String[] {"XHR", "Fetch", "Other"}) {
+            check(p.contains("\"resourceType\":\"" + type + "\",\"requestStage\":\"Request\""),
+                    type + " paused at the request stage");
+        }
+        check(p.contains("\"resourceType\":\"XHR\",\"requestStage\":\"Response\"")
                 && p.contains("\"resourceType\":\"Fetch\",\"requestStage\":\"Response\"")
-                && !p.contains("Document"), "the interception patterns");
+                && !p.contains("\"Other\",\"requestStage\":\"Response\""),
+                "XHR and fetch responses only");
+        check(!p.contains("Preflight") && !p.contains("Document") && !p.contains("Script")
+                && !p.contains("Image"), "no rejected or unneeded resource type");
 
         System.out.println("FileOriginCorsTest: " + checks + " checks passed");
     }

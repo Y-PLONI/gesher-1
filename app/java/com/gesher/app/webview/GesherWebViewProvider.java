@@ -146,6 +146,12 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     private boolean mDestroyed;
     /** FileOriginCors's Fetch interception is on (UI thread). */
     private boolean mFileOriginCors;
+    /**
+     * The main frame shows a file page (WebView2's SourceChanged, on the WebView thread): only
+     * then do its requests get FileOriginCors's relief, as on Android, where a page of another
+     * origin cannot frame a file: page.
+     */
+    private volatile boolean mFileDocument;
 
     private volatile WebViewClient mClient = new WebViewClient();
     private volatile WebChromeClient mChrome;
@@ -805,6 +811,8 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             devTools("Fetch.enable", FileOriginCors.ENABLE_PARAMS, result -> {
                 if (result == null) {
                     GesherWebView.log("universal access from file URLs: Fetch.enable failed");
+                    // The next settings change tries again.
+                    mFileOriginCors = false;
                 }
             });
         } else {
@@ -817,29 +825,37 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
 
     /**
      * Fetch.requestPaused (FileOriginCors), on the WebView thread: always answered at once, so
-     * no request stays paused. A cross-origin preflight of the file origin is answered as
-     * allowed and its cross-origin responses get CORS headers allowing it; every other pause,
+     * no request stays paused. While the main frame shows a file page, a cross-origin preflight
+     * of the file origin is answered as allowed and its cross-origin responses get CORS headers
+     * allowing it; when that answer fails, the request continues unchanged. Every other pause,
      * and every pause after the setting is turned off, continues unchanged.
      */
     private void fileOriginPaused(String json) {
         WebView2Host host = mHost;
         if (host == null || json == null) return;
+        // Most pauses are not the file origin's: continue them without parsing (a request body
+        // comes with the pause).
+        if (!mFileDocument || json.indexOf(FileUrls.ORIGIN) < 0
+                || !mSettings.getAllowUniversalAccessFromFileURLs()) {
+            continueUnchanged(host, json);
+            return;
+        }
         String method = "Fetch.continueRequest";
         String params;
+        String plain;
         try {
             JSONObject paused = new JSONObject(json);
             String id = paused.getString("requestId");
-            params = new JSONObject().put("requestId", id).toString();
+            params = plain = new JSONObject().put("requestId", id).toString();
             JSONObject request = paused.optJSONObject("request");
             List<String[]> headers = headerPairs(
                     request != null ? request.optJSONObject("headers") : null);
             String url = request != null ? request.optString("url", null) : null;
-            if (request != null && mSettings.getAllowUniversalAccessFromFileURLs()
-                    && !paused.has("responseErrorReason")
+            if (request != null && !paused.has("responseErrorReason")
                     && FileOriginCors.applies(FileUrls.ORIGIN,
                             FileOriginCors.header(headers, "Origin"), url)) {
                 if (!paused.has("responseStatusCode")) {
-                    if ("OPTIONS".equals(request.optString("method"))) {
+                    if (FileOriginCors.isPreflight(request.optString("method"), headers)) {
                         method = "Fetch.fulfillRequest";
                         params = new JSONObject().put("requestId", id).put("responseCode", 204)
                                 .put("responseHeaders", headerArray(
@@ -859,13 +875,32 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 }
             }
         } catch (Exception e) {
-            // Still continue it: a pause left unanswered would hang the request.
-            Matcher m = REQUEST_ID.matcher(json);
-            if (!m.find()) return;
-            method = "Fetch.continueRequest";
-            params = "{\"requestId\":" + JSONObject.quote(m.group(1)) + "}";
+            continueUnchanged(host, json);
+            return;
         }
-        host.callDevTools(method, params, 0);
+        if (method.equals("Fetch.continueRequest")) {
+            host.callDevTools(method, params, 0);
+            return;
+        }
+        // A changed answer can be refused (the request is gone, a response the protocol does
+        // not let us change): the request then continues unchanged rather than stay paused.
+        final String fallback = plain;
+        long callback = mNextCallback.getAndIncrement();
+        mDevToolsCallbacks.put(callback, result -> {
+            WebView2Host current = mHost;
+            if (result == null && current != null) {
+                current.callDevTools("Fetch.continueRequest", fallback, 0);
+            }
+        });
+        host.callDevTools(method, params, callback);
+    }
+
+    /** Continues a pause unchanged; a pause left unanswered would hang its request. */
+    private static void continueUnchanged(WebView2Host host, String json) {
+        Matcher m = REQUEST_ID.matcher(json);
+        if (!m.find()) return;
+        host.callDevTools("Fetch.continueRequest",
+                "{\"requestId\":" + JSONObject.quote(m.group(1)) + "}", 0);
     }
 
     /** The protocol's request headers ({"Name": "value", ...}) as name/value pairs. */
@@ -2197,9 +2232,17 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             traceNavigation("event=finished http=" + id + " status=" + arg
                     + " handed=" + number(b) + " retire-requested=" + (arg != 14));
         }
+        if (type == WebView2Host.EVENT_SOURCE_CHANGED && a != null) {
+            // Before the new document's scripts run (FileOriginCors).
+            mFileDocument = a.startsWith(FileUrls.ORIGIN + "/");
+        }
         if (type == WebView2Host.EVENT_DEVTOOLS_EVENT && "Fetch.requestPaused".equals(a)) {
             // Answered here, not through the UI thread, which may be busy or waiting.
             fileOriginPaused(b);
+            return;
+        }
+        if (type == WebView2Host.EVENT_DEVTOOLS_RESULT && id == 0) {
+            // A command nobody waits for (callback ids start at 1): no UI thread work.
             return;
         }
         if (type == WebView2Host.EVENT_PARKED) {

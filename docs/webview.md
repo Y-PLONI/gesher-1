@@ -281,18 +281,26 @@ Android exempts a file: page from CORS when the app calls
 never checked. On WebView2 the file origin is a real https origin, so Chromium
 checks them, and a server that allows only `null` or nothing at all fails them
 (issue #784). With the setting on, Gesher enables the DevTools protocol's
-Fetch domain for that WebView (`FileOriginCors`; Fetch.requestPaused is
-answered on the WebView thread): a preflight from the file origin is answered
-at once as allowed (the method and headers asked for, credentials, a private
-network request), and a cross-origin XHR or fetch response to it gets
+Fetch domain for that WebView (`FileOriginCors`): XHR, fetch and other
+requests pause at the request stage (Fetch filters reject the resource type
+`Preflight`, so a preflight is among them) and XHR and fetch responses at the
+response stage. Fetch.requestPaused is answered at once on the WebView thread,
+and while the main frame shows a file page (so not for a file page framed by
+another origin, which Android cannot load): a preflight from the file origin
+(OPTIONS with `Access-Control-Request-Method`) is answered as allowed (the
+method and headers asked for, credentials, cached 600 s), and a cross-origin
+XHR or fetch response to it gets
 `Access-Control-Allow-Origin: https://gesher-file.example`,
-`Access-Control-Allow-Credentials: true` and every other header exposed. The
-request itself still goes through WebView2 with its cookies and cache; the
-server sees `Origin: https://gesher-file.example`, not `null`. Requests of any
-other origin, and the file origin's own resources, continue unchanged. Not
-covered: cross-origin redirects of such a request, cross-origin frames' DOM
-and other resource types (images and scripts need no CORS). The WebView2 probe
-checks the mechanism (step 5).
+`Access-Control-Allow-Credentials: true` and every other header exposed. When
+the protocol refuses such an answer, the request continues unchanged. Every
+other pause continues unchanged. The request itself still goes through
+WebView2 with its cookies and cache. Not covered: the server sees
+`Origin: https://gesher-file.example`, not `null` (a server that rejects
+unknown origins itself still refuses); http URLs from the file page are mixed
+content (`setMixedContentMode` is not applied); responses the app supplies
+through `shouldInterceptRequest` (the WebView2 probe reports whether Fetch
+sees them); workers, cross-origin frames and resource types that need no CORS.
+The WebView2 probe checks the mechanism (step 5).
 
 For a page-initiated `intent:` navigation, Gesher lets the application's
 `shouldOverrideUrlLoading` handle the original URI first. When it declines,

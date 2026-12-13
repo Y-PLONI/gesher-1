@@ -20,9 +20,15 @@ import java.util.Set;
 final class FileOriginCors {
     private FileOriginCors() {}
 
-    /** Fetch.enable's parameters: the pauses this policy answers. */
+    /**
+     * Fetch.enable's parameters: the pauses this policy answers. Fetch filters reject the
+     * resource type "Preflight", so a preflight is caught among XHR, fetch and other requests
+     * at the request stage (the rest of them continue at once).
+     */
     static final String ENABLE_PARAMS = "{\"patterns\":["
-            + "{\"urlPattern\":\"*\",\"resourceType\":\"Preflight\",\"requestStage\":\"Request\"},"
+            + "{\"urlPattern\":\"*\",\"resourceType\":\"XHR\",\"requestStage\":\"Request\"},"
+            + "{\"urlPattern\":\"*\",\"resourceType\":\"Fetch\",\"requestStage\":\"Request\"},"
+            + "{\"urlPattern\":\"*\",\"resourceType\":\"Other\",\"requestStage\":\"Request\"},"
             + "{\"urlPattern\":\"*\",\"resourceType\":\"XHR\",\"requestStage\":\"Response\"},"
             + "{\"urlPattern\":\"*\",\"resourceType\":\"Fetch\",\"requestStage\":\"Response\"}]}";
 
@@ -36,6 +42,19 @@ final class FileOriginCors {
     static boolean applies(String fileOrigin, String origin, String url) {
         return fileOrigin != null && fileOrigin.equals(origin) && url != null
                 && !url.equals(fileOrigin) && !url.startsWith(fileOrigin + "/");
+    }
+
+    /** How long a preflight answer may be reused, in seconds. */
+    static final String PREFLIGHT_MAX_AGE = "600";
+
+    /**
+     * Whether a paused request is a CORS preflight: OPTIONS with Access-Control-Request-Method,
+     * a header a page cannot set (a forbidden request header). A page's own OPTIONS request
+     * reaches the server.
+     */
+    static boolean isPreflight(String method, List<String[]> requestHeaders) {
+        return "OPTIONS".equals(method)
+                && header(requestHeaders, "Access-Control-Request-Method") != null;
     }
 
     /** A header's value in name/value pairs, the name case-insensitive; null when absent. */
@@ -68,6 +87,7 @@ final class FileOriginCors {
         if ("true".equalsIgnoreCase(privateNetwork == null ? null : privateNetwork.trim())) {
             out.add(new String[] {"Access-Control-Allow-Private-Network", "true"});
         }
+        out.add(new String[] {"Access-Control-Max-Age", PREFLIGHT_MAX_AGE});
         out.add(new String[] {"Vary", "Origin"});
         return out;
     }
