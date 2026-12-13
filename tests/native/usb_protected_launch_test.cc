@@ -3933,6 +3933,7 @@ DWORD AdminIdentityRetirementProbe() {
   std::wstring directory, image;
   bool own_directory = false, installed = false, restore_debug = false;
   bool holder_started = false, holder_exit_verified = false;
+  bool production_service_absent = false, retained_windows_profile = false;
   TOKEN_PRIVILEGES previous_debug{};
   std::vector<BYTE> original_privileges;
   const auto query = [](SC_HANDLE value, SERVICE_STATUS_PROCESS* state) {
@@ -4112,11 +4113,25 @@ DWORD AdminIdentityRetirementProbe() {
     Require(state.dwCurrentState == SERVICE_STOPPED, "admin-probe-production-left-running", ERROR_BUSY);
     holder_exit_verified = WaitForSingleObject(observed_process.get(), 0) == WAIT_OBJECT_0;
     Require(holder_exit_verified, "admin-probe-production-left-process", ERROR_PROCESS_ABORTED);
-    const Service remaining(OpenServiceW(manager.get(), storage::kRuntimeIdentityService, SERVICE_QUERY_STATUS));
-    const DWORD remaining_error = remaining ? ERROR_SUCCESS : GetLastError();
-    Require(!remaining && (remaining_error == ERROR_SERVICE_MARKED_FOR_DELETE ||
-        remaining_error == ERROR_SERVICE_DOES_NOT_EXIST), "admin-probe-production-left-registration",
-        remaining_error ? remaining_error : ERROR_ALREADY_EXISTS);
+    // DeleteService cannot remove the registration until our observer releases
+    // its own SCM handle. Prove true absence before any failure cleanup runs.
+    service.reset();
+    const ULONGLONG removal_deadline = GetTickCount64() + 5000;
+    for (;;) {
+      Service remaining(OpenServiceW(manager.get(), storage::kRuntimeIdentityService, SERVICE_QUERY_STATUS));
+      const DWORD remaining_error = remaining ? ERROR_SUCCESS : GetLastError();
+      if (!remaining && remaining_error == ERROR_SERVICE_DOES_NOT_EXIST) {
+        production_service_absent = true;
+        break;
+      }
+      Require(remaining || remaining_error == ERROR_SERVICE_MARKED_FOR_DELETE,
+          "admin-probe-query-service-removal", remaining_error);
+      Require(GetTickCount64() < removal_deadline, "admin-probe-production-left-registration",
+          remaining_error ? remaining_error : ERROR_ALREADY_EXISTS);
+      remaining.reset();
+      Sleep(25);
+    }
+    std::puts("Admin identity retirement: production_service_absent=1");
   } catch (const Failure& failure) {
     if (result == ERROR_SUCCESS) result = failure.status;
     failed_stage = failure.stage;
@@ -4135,6 +4150,11 @@ DWORD AdminIdentityRetirementProbe() {
       std::puts("Admin identity retirement: original_privileges_restored=1");
     } catch (const Failure& failure) { record_cleanup(failure.status, failure.stage); }
     catch (...) { record_cleanup(ERROR_NOT_ENOUGH_MEMORY, "verify-restored-privileges"); }
+  }
+  if (installed && !service && !production_service_absent) {
+    // The measured failure is already recorded. Revalidate our unique image
+    // through production cleanup; its result cannot satisfy the assertion above.
+    record_cleanup(storage::UninstallRuntimeIdentityService(image), "retire-owned-service-after-failure");
   }
   if (service) {
     SERVICE_STATUS_PROCESS state{};
@@ -4177,18 +4197,29 @@ DWORD AdminIdentityRetirementProbe() {
   if (own_directory && absent && cleanup == ERROR_SUCCESS) {
     ProfileDeletionEvidence observed;
     const DWORD removed = DeleteOwnedProfile(directory, &observed);
+    // This probe never loads the profile itself. As in the existing SCM-only
+    // control, Windows can retain its own profile reference after process exit.
+    retained_windows_profile = result == ERROR_SUCCESS && production_service_absent && holder_exit_verified &&
+        observed.attempts != 0 && removed == observed.api_status &&
+        (removed == ERROR_SHARING_VIOLATION || removed == ERROR_LOCK_VIOLATION);
+    std::printf("Admin identity retirement: profile_delete_attempts=%lu api=%lu hive=%lu\n",
+        observed.attempts, observed.api_status, observed.hive_status);
     if (removed == ERROR_SUCCESS) {
       if (!DeleteFileW(image.c_str())) record_cleanup(GetLastError(), "remove-owned-probe-image");
       if (!RemoveDirectoryW(directory.c_str())) record_cleanup(GetLastError(), "remove-owned-probe-directory");
     } else {
-      record_cleanup(removed, "remove-owned-identity-profile");
+      if (!retained_windows_profile) record_cleanup(removed, "remove-owned-identity-profile");
       std::printf("Admin identity retirement: retained_profile_win32=%lu protected_artifacts=%ls\n",
           removed, directory.c_str());
     }
   }
   std::printf("Admin identity retirement: result=%lu stage=%s cleanup=%lu\n", result, failed_stage, cleanup);
   if (result == ERROR_SUCCESS) result = cleanup;
-  if (result == ERROR_SUCCESS) std::puts("PASS: elevated non-SYSTEM installer retired the actual live SCM identity with SeDebug disabled and restored its privilege state");
+  if (result == ERROR_SUCCESS) {
+    std::puts("PASS: elevated non-SYSTEM installer retired the actual live SCM identity with SeDebug disabled and restored its privilege state");
+    if (retained_windows_profile)
+      std::puts("LIMITATION: Windows retained the owned service profile after verified process exit and service removal; its sharing/lock error and protected ownership artifacts remain.");
+  }
   return result;
 }
 
