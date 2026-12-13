@@ -1,191 +1,182 @@
-# Diagnostic validation branch only. Run the unchanged installed isolation test.
+# Diagnostic branch only: execute the complete package installed step. Its only
+# addition is evidence collection immediately before its ordinary uninstaller.
 [CmdletBinding()]
-param(
-    [string] $SetupPath = '',
-    [string] $EvidenceRoot = (Join-Path $PSScriptRoot '../../out')
-)
+param([string] $EvidenceRoot = (Join-Path $PSScriptRoot '../../out'))
 $ErrorActionPreference = 'Stop'
-$repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+$pr644Repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $EvidenceRoot = [IO.Path]::GetFullPath($EvidenceRoot)
-$isolationEvidence = Join-Path $EvidenceRoot 'installed-isolation'
-$deviceEvidence = Join-Path $EvidenceRoot 'installed-private-device'
-$bootstrapEvidence = Join-Path $EvidenceRoot 'installed-bootstrap'
-foreach ($directory in $isolationEvidence, $deviceEvidence, $bootstrapEvidence) {
-    New-Item -ItemType Directory -Force -Path $directory | Out-Null
+$script:Pr644ValidationState = @{
+    Root = $EvidenceRoot
+    Scripts = Join-Path $EvidenceRoot 'pr644-validation/scripts'
+    Phases = Join-Path $EvidenceRoot 'pr644-validation/evidence'
+    OriginalDeviceEvidence = Join-Path $pr644Repository 'out/installed-private-device'
+    App = Join-Path $env:LOCALAPPDATA 'Programs\Gesher'
+    Realm = $null
+    Collector = $null
+    StartedUtc = [DateTime]::UtcNow
+    EnteredInstalledStep = $false
+    Failure = $null
+    CleanupFailure = $null
+    EvidenceErrors = [Collections.Generic.List[string]]::new()
+    PortableRootsBefore = @()
 }
-$app = Join-Path $env:LOCALAPPDATA 'Programs\Gesher'
-$installLog = Join-Path $env:RUNNER_TEMP 'gesher-standard-install.log'
-$uninstallLog = Join-Path $EvidenceRoot 'gesher-standard-uninstall.log'
-$uiLog = Join-Path $bootstrapEvidence 'uiapp-launch.log'
-$uiProcess = $null
-$uiWindow = [IntPtr]::Zero
-$uiWindowVerified = $false
-$installAttempted = $false
-$failure = $null
-$cleanupFailure = $null
-$script:evidenceErrors = [Collections.Generic.List[string]]::new()
-$environment = @{
-    GESHER_SANDBOX = 'appcontainer-trusted'
-    GESHER_LOCALES = 'en-US'
-    GESHER_REQUIRE_BOOT_IMAGE = '1'
-    GESHER_LOG_EXECUTION = '1'
-    GESHER_APP_WINDOW = 'headless'
-    GESHER_PROFILE = $null
-}
-$previousEnvironment = @{}
-foreach ($name in $environment.Keys) {
-    $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-    [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+$pr644PreviousEnvironment = @{}
+foreach ($pr644Name in 'GESHER_SANDBOX', 'GESHER_LOCALES', 'GESHER_REQUIRE_BOOT_IMAGE',
+         'GESHER_LOG_EXECUTION', 'GESHER_APP_WINDOW', 'GESHER_PROFILE') {
+    $pr644PreviousEnvironment[$pr644Name] = [Environment]::GetEnvironmentVariable($pr644Name, 'Process')
 }
 
-function Copy-ValidationEvidence([string] $Source, [string] $Destination, [switch] $Recurse) {
+function Copy-Pr644ValidationEvidence([string] $Source, [string] $Destination, [switch] $Recurse) {
     try {
         if (Test-Path -LiteralPath $Source) {
             Copy-Item -LiteralPath $Source -Destination $Destination -Recurse:$Recurse -Force
         }
     } catch {
         $message = "Could not preserve ${Source}: $($_.Exception.Message)"
-        $script:evidenceErrors.Add($message)
+        $script:Pr644ValidationState.EvidenceErrors.Add($message)
         Write-Warning $message
     }
 }
 
-function Save-ValidationEvidence {
-    # Copy before uninstall: that normal operation removes the private realm.
-    Copy-ValidationEvidence (Join-Path $script:PrivateRealm 'logs') $deviceEvidence -Recurse
-    Copy-ValidationEvidence (Join-Path $script:PrivateRealm 'data/system/native-resource-broker.log') $deviceEvidence
-    Copy-ValidationEvidence (Join-Path $script:PrivateRealm 'data/system/gesher-device') $deviceEvidence
-    Copy-ValidationEvidence $installLog $deviceEvidence
-    $serviceDirectory = Join-Path $env:ProgramFiles 'Gesher Raw USB Broker'
-    $serviceEvidence = Join-Path $deviceEvidence 'service'
-    New-Item -ItemType Directory -Force -Path $serviceEvidence | Out-Null
-    foreach ($log in @(Get-ChildItem -LiteralPath $serviceDirectory -File -Filter '*.log*' -ErrorAction SilentlyContinue)) {
-        Copy-ValidationEvidence $log.FullName $serviceEvidence
-    }
-    Copy-ValidationEvidence (Join-Path $serviceDirectory 'protected-startup.log') $deviceEvidence
-    # The unchanged test writes approved-launch.log and restored-launch.log in
-    # installed-isolation. Keep the complete append-only app log alongside them.
+function Save-Pr644ValidationEvidence([string] $Phase) {
+    # Evidence must never interrupt the original uninstall or replace a failure.
     try {
-        Get-PrivateAppLog 'com.gesher.uiapp' |
-            Set-Content -LiteralPath (Join-Path $isolationEvidence 'uiapp-lifecycle.log') -Encoding utf8NoBOM
+        $state = $script:Pr644ValidationState
+        $destination = Join-Path $state.Phases $Phase
+        New-Item -ItemType Directory -Force -Path $destination | Out-Null
+        if ($state.Collector) {
+            try { & $state.Collector }
+            catch {
+                $state.EvidenceErrors.Add("Original private-device collection: $($_.Exception.Message)")
+                Write-Warning "Original private-device collection failed: $($_.Exception.Message)"
+            }
+        }
+        foreach ($file in @(Get-ChildItem -LiteralPath $state.OriginalDeviceEvidence -File -ErrorAction SilentlyContinue)) {
+            Copy-Pr644ValidationEvidence $file.FullName $destination
+        }
+        if ($state.Realm) {
+            Copy-Pr644ValidationEvidence (Join-Path $state.Realm 'logs') $destination -Recurse
+            foreach ($relative in 'data/system/native-resource-broker.log', 'data/system/gesher-device') {
+                Copy-Pr644ValidationEvidence (Join-Path $state.Realm $relative) $destination
+            }
+        }
+        Copy-Pr644ValidationEvidence (Join-Path $env:LOCALAPPDATA 'Gesher/public-shell/com.gesher.uiapp') $destination -Recurse
+        Copy-Pr644ValidationEvidence (Join-Path $state.Root 'installed-isolation') $destination -Recurse
+        Copy-Pr644ValidationEvidence (Join-Path $env:TEMP 'uiapp-launch.log') $destination
+        Copy-Pr644ValidationEvidence (Join-Path $env:RUNNER_TEMP 'gesher-standard-install.log') $destination
+        $service = Join-Path $env:ProgramFiles 'Gesher Raw USB Broker'
+        $serviceEvidence = Join-Path $destination 'service'
+        New-Item -ItemType Directory -Force -Path $serviceEvidence | Out-Null
+        foreach ($log in @(Get-ChildItem -LiteralPath $service -File -Filter '*.log*' -ErrorAction SilentlyContinue)) {
+            Copy-Pr644ValidationEvidence $log.FullName $serviceEvidence
+        }
+        [ordered]@{ Phase=$Phase; CapturedUtc=[DateTime]::UtcNow.ToString('o'); Realm=$state.Realm } |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $destination 'snapshot.json') -Encoding utf8NoBOM
     } catch {
-        $script:evidenceErrors.Add("Could not preserve uiapp lifecycle: $($_.Exception.Message)")
+        $script:Pr644ValidationState.EvidenceErrors.Add("Evidence ${Phase}: $($_.Exception.Message)")
+        Write-Warning "Evidence collection failed (${Phase}): $($_.Exception.Message)"
     }
 }
 
-Push-Location $repository
+Push-Location $pr644Repository
 try {
-    . tests/windows/shell/InstalledPrivateDeviceHelpers.ps1
-    . tests/windows/graphics/WindowChecks.ps1
-    $script:PrivateRealm = Get-GesherPrivateRealmForTest ''
-    if (Test-Path -LiteralPath (Join-Path $app 'unins000.exe')) {
+    $env:GESHER_SANDBOX = 'appcontainer-trusted'
+    $env:GESHER_LOCALES = 'en-US'
+    $env:GESHER_PROFILE = $null
+    . tests/windows/shell/PrivateRuntimeLogs.ps1
+    $script:Pr644ValidationState.Realm = Get-GesherPrivateRealmForTest ''
+    if (Test-Path -LiteralPath $script:Pr644ValidationState.App) {
         throw 'The validation job requires a fresh runner without an existing standard Gesher installation.'
     }
-    if (-not $SetupPath) {
-        $setups = @(Get-ChildItem -Path 'installer/gesher-setup-*.exe' -File)
-        if ($setups.Count -ne 1) { throw "Expected one newly built standard installer, found $($setups.Count)." }
-        $SetupPath = $setups[0].FullName
+    $pr644Setups = @(Get-ChildItem -Path 'installer/gesher-setup-*.exe' -File)
+    if ($pr644Setups.Count -ne 1) { throw "Expected one newly built standard installer, found $($pr644Setups.Count)." }
+    $script:Pr644ValidationState.PortableRootsBefore = @(
+        Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Directory -Filter 'gesher-portable-runtime-*' |
+            ForEach-Object FullName
+    )
+    python "$PSScriptRoot/extract-package-step.py" `
+        --step 'Install, run Hello, uninstall' `
+        --step 'Collect standard installed private device evidence' `
+        --output-directory $script:Pr644ValidationState.Scripts --before-uninstall-evidence
+    if ($LASTEXITCODE -ne 0) { throw 'Could not extract the exact original package scripts.' }
+    $pr644InstalledScript = Join-Path $script:Pr644ValidationState.Scripts 'install-run-hello-uninstall.ps1'
+    $script:Pr644ValidationState.Collector = Join-Path $script:Pr644ValidationState.Scripts 'collect-standard-installed-private-device-evidence.ps1'
+    foreach ($pr644Script in $pr644InstalledScript, $script:Pr644ValidationState.Collector) {
+        $pr644Tokens = $null
+        $pr644ParseErrors = $null
+        $null = [Management.Automation.Language.Parser]::ParseFile($pr644Script, [ref]$pr644Tokens, [ref]$pr644ParseErrors)
+        if ($pr644ParseErrors.Count) { throw "Extracted PowerShell does not parse: $($pr644ParseErrors -join '; ')" }
     }
-    $SetupPath = (Get-Item -LiteralPath $SetupPath -ErrorAction Stop).FullName
-    $fixture = Join-Path $repository 'dist/uiapp.apk'
-    if (-not (Test-Path -LiteralPath $fixture -PathType Leaf)) { throw "Missing signed UI fixture: $fixture" }
-    $installAttempted = $true
-    $installation = Start-Process $SetupPath -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$installLog`"" -Wait -PassThru
-    try {
-        if ($installation.ExitCode -ne 0) {
-            Get-Content -LiteralPath $installLog -Tail 100 -ErrorAction SilentlyContinue | Out-Host
-            throw "Standard installer failed with exit $($installation.ExitCode); full log: $installLog"
-        }
-    } finally { $installation.Dispose() }
-    foreach ($file in 'gesher-launch.exe', 'gesher-app.cmd', 'unins000.exe') {
-        if (-not (Test-Path -LiteralPath (Join-Path $app $file) -PathType Leaf)) {
-            throw "Successful standard installer did not publish $file; full log: $installLog"
-        }
-    }
-
-    # Same installed APK entry point and cold-start bound as ci.yml. Limit this
-    # bootstrap to a current process's real frame and its normal close lifecycle.
-    $uiapp = Join-Path $env:TEMP 'uiapp.apk'
-    Copy-Item -LiteralPath $fixture -Destination $uiapp -Force
-    $pattern = 'app process for com\.gesher\.uiapp: pid (\d+), start seq (\d+)'
-    $before = [regex]::Matches("$(Get-PrivateAppLog 'com.gesher.uiapp')", $pattern) | Select-Object -Last 1
-    $previousSequence = if ($null -ne $before -and $before.Success) { $before.Groups[2].Value } else { '' }
-    $start = [Diagnostics.ProcessStartInfo]::new('cmd.exe', "/d /s /c `"`"$app\gesher-app.cmd`" `"$uiapp`" --hidden-window > `"$uiLog`" 2>&1`"")
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $uiProcess = [Diagnostics.Process]::Start($start)
-    $deadline = [DateTime]::UtcNow.AddSeconds(400)
-    while ([DateTime]::UtcNow -lt $deadline -and -not $uiProcess.HasExited) {
-        $text = "$(Get-PrivateAppLog 'com.gesher.uiapp')"
-        $started = [regex]::Matches($text, $pattern) | Select-Object -Last 1
-        if ($null -ne $started -and $started.Success -and $started.Groups[2].Value -ne $previousSequence) {
-            $frame = [regex]::Matches($text.Substring($started.Index), 'first frame drawn \(\d+ presented\), \w+, hwnd 0x([0-9a-f]+)') | Select-Object -Last 1
-            if ($null -ne $frame -and $frame.Success) {
-                $uiWindow = [IntPtr][Convert]::ToInt64($frame.Groups[1].Value, 16)
-                $owner = [GesherWin32]::ProcessId($uiWindow)
-                if ($owner -ne [int]$started.Groups[1].Value) { throw 'The bootstrap frame does not belong to the current UI app process.' }
-                $uiWindowVerified = $true
-                break
-            }
-        }
-        Start-Sleep -Milliseconds 250
-    }
-    if (-not $uiWindowVerified) { throw "Installed uiapp.apk did not present its first frame. See $uiLog" }
-    if (-not [GesherWin32]::PostMessageW($uiWindow, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
-        throw 'Could not close the verified bootstrap UI window.'
-    }
-    if (-not $uiProcess.WaitForExit(120000)) { throw 'The bootstrap app did not end within 120s after WM_CLOSE.' }
-    if ($uiProcess.ExitCode -ne 0) { throw "The bootstrap launch exited with $($uiProcess.ExitCode)." }
-    $text = Get-InstalledUiLog
-    $text | Set-Content -LiteralPath (Join-Path $bootstrapEvidence 'uiapp-complete.log') -Encoding utf8NoBOM
-    foreach ($wanted in 'UiActivity onDestroy', "launched`tcom.gesher.uiapp") {
-        if (-not "$text".Contains($wanted)) { throw "The bootstrap app did not report '$wanted'." }
-    }
-    Write-Host 'PASS: installed UI fixture presented a frame and completed its normal close lifecycle.'
-
-    & tests/windows/shell/InstalledAppIsolationChecks.ps1 -RuntimeDirectory $app -EvidenceDirectory $isolationEvidence
+    Write-Host 'Executing the complete original package installed step; source and executed scripts are preserved in out/pr644-validation/scripts.'
+    $script:Pr644ValidationState.EnteredInstalledStep = $true
+    # Dot-source in the same step scope as Actions. All original commands,
+    # assertions and limits remain, including portable, upgrade and uninstall.
+    . $pr644InstalledScript
+    if ($LASTEXITCODE -ne 0) { throw "The original package installed step left native exit code $LASTEXITCODE." }
 } catch {
-    $failure = $_
-    Write-Host "Installed isolation validation failed: $($_.Exception.Message)"
+    $script:Pr644ValidationState.Failure = $_
+    Write-Host "Complete installed package validation failed: $($_.Exception.Message)"
 } finally {
-    if ($uiProcess) {
+    Save-Pr644ValidationEvidence -Phase 'after-step'
+    # The original body records the shell-extension holder it owns. On failure
+    # release only that child before the ordinary uninstaller removes the app.
+    $pr644Holder = Get-Variable -Name holder -Scope Local -ValueOnly -ErrorAction SilentlyContinue
+    if ($pr644Holder -is [Diagnostics.Process]) {
         try {
-            if (-not $uiProcess.HasExited) {
-                if ($uiWindowVerified) { [void][GesherWin32]::PostMessageW($uiWindow, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
-                if (-not $uiProcess.WaitForExit(5000)) { $uiProcess.Kill($true); [void]$uiProcess.WaitForExit(5000) }
+            if (-not $pr644Holder.HasExited) {
+                $pr644Holder.Kill()
+                if (-not $pr644Holder.WaitForExit(5000)) { throw 'The owned shell-extension holder did not end within 5s.' }
             }
         } catch {
-            if (-not $cleanupFailure) { $cleanupFailure = $_ }
-            Write-Warning "Bootstrap launcher cleanup failed: $($_.Exception.Message)"
-        } finally { $uiProcess.Dispose() }
+            $script:Pr644ValidationState.CleanupFailure = $_
+            Write-Warning "Owned shell-extension holder cleanup failed: $($_.Exception.Message)"
+        } finally { $pr644Holder.Dispose() }
     }
-    try { Save-ValidationEvidence }
-    catch {
-        if (-not $cleanupFailure) { $cleanupFailure = $_ }
-        Write-Warning "Evidence collection failed: $($_.Exception.Message)"
-    }
-    $uninstaller = Join-Path $app 'unins000.exe'
-    if ($installAttempted -and (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+    $pr644Uninstaller = Join-Path $script:Pr644ValidationState.App 'unins000.exe'
+    if ($script:Pr644ValidationState.EnteredInstalledStep -and (Test-Path -LiteralPath $pr644Uninstaller -PathType Leaf)) {
         try {
-            $uninstall = Start-Process $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', "/LOG=`"$uninstallLog`"" -Wait -PassThru
+            $pr644UninstallLog = Join-Path $EvidenceRoot 'gesher-standard-uninstall.log'
+            $pr644Uninstall = Start-Process $pr644Uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', "/LOG=`"$pr644UninstallLog`"" -Wait -PassThru
             try {
-                if ($uninstall.ExitCode -ne 0) { throw "Standard uninstaller exited with $($uninstall.ExitCode)." }
-            } finally { $uninstall.Dispose() }
-            # The normal uninstaller can hand over to a copy of itself.
-            $deadline = [DateTime]::UtcNow.AddSeconds(60)
-            while ((Test-Path -LiteralPath $uninstaller) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 1 }
-            if (Test-Path -LiteralPath $uninstaller) { throw 'The standard uninstaller did not finish within 60s.' }
+                if ($pr644Uninstall.ExitCode -ne 0) { throw "Standard uninstaller exited with $($pr644Uninstall.ExitCode)." }
+            } finally { $pr644Uninstall.Dispose() }
+            $pr644Deadline = [DateTime]::UtcNow.AddSeconds(60)
+            while ((Test-Path -LiteralPath $pr644Uninstaller) -and [DateTime]::UtcNow -lt $pr644Deadline) { Start-Sleep -Seconds 1 }
+            if (Test-Path -LiteralPath $pr644Uninstaller) { throw 'The standard uninstaller did not finish within 60s.' }
         } catch {
-            if (-not $cleanupFailure) { $cleanupFailure = $_ }
-            Write-Warning "Standard uninstall failed: $($_.Exception.Message)"
+            if (-not $script:Pr644ValidationState.CleanupFailure) { $script:Pr644ValidationState.CleanupFailure = $_ }
+            Write-Warning "Standard uninstall cleanup failed: $($_.Exception.Message)"
         }
     }
-    foreach ($name in $previousEnvironment.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
+    try {
+        $pr644PortableEvidence = Join-Path $EvidenceRoot 'portable-runtime'
+        New-Item -ItemType Directory -Force -Path $pr644PortableEvidence | Out-Null
+        foreach ($pr644Portable in @(Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Directory -Filter 'gesher-portable-runtime-*')) {
+            if ($pr644Portable.FullName -notin $script:Pr644ValidationState.PortableRootsBefore) {
+                Copy-Pr644ValidationEvidence (Join-Path $pr644Portable.FullName 'logs') (Join-Path $pr644PortableEvidence $pr644Portable.Name) -Recurse
+            }
+        }
+        [ordered]@{
+            StartedUtc = $script:Pr644ValidationState.StartedUtc.ToString('o')
+            FinishedUtc = [DateTime]::UtcNow.ToString('o')
+            EnteredInstalledStep = $script:Pr644ValidationState.EnteredInstalledStep
+            Failure = $(if ($script:Pr644ValidationState.Failure) { $script:Pr644ValidationState.Failure | Out-String })
+            CleanupFailure = $(if ($script:Pr644ValidationState.CleanupFailure) { $script:Pr644ValidationState.CleanupFailure | Out-String })
+            EvidenceErrors = @($script:Pr644ValidationState.EvidenceErrors)
+        } | ConvertTo-Json -Depth 5 |
+            Set-Content -LiteralPath (Join-Path $EvidenceRoot 'pr644-validation/installed-result.json') -Encoding utf8NoBOM
+    } catch {
+        $script:Pr644ValidationState.EvidenceErrors.Add("Final evidence: $($_.Exception.Message)")
+        Write-Warning "Final evidence collection failed: $($_.Exception.Message)"
+    } finally {
+        foreach ($pr644Name in $pr644PreviousEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($pr644Name, $pr644PreviousEnvironment[$pr644Name], 'Process')
+        }
+        Pop-Location
     }
-    Pop-Location
 }
-# A later evidence/cleanup failure must not replace the actual isolation failure.
-if ($failure) { throw $failure }
-if ($cleanupFailure) { throw $cleanupFailure }
-if ($script:evidenceErrors.Count) { throw ($script:evidenceErrors -join [Environment]::NewLine) }
+if ($script:Pr644ValidationState.Failure) { throw $script:Pr644ValidationState.Failure }
+if ($script:Pr644ValidationState.CleanupFailure) { throw $script:Pr644ValidationState.CleanupFailure }
+if ($script:Pr644ValidationState.EvidenceErrors.Count) {
+    throw ($script:Pr644ValidationState.EvidenceErrors -join [Environment]::NewLine)
+}

@@ -11,7 +11,7 @@ concurrency:
   group: pr644-focused-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  rebuild-authority:
+  rebuild-launcher:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -23,10 +23,12 @@ jobs:
         persist-credentials: false
     - name: Verify unchanged reused source closure
       run: python3 .github/pr644-validation/reuse.py --check-source
+    - name: Actual launcher profile and published presentation contracts
+      run: python3 tools/test_portable_launcher.py
     - name: Build the pinned production compiler overlay
       id: compiler
       run: python3 tools/toolchain/prepare_pthread_cancel.py build
-    - name: Build only the production private authority target
+    - name: Build only the production desktop launcher target
       env:
         LLVM_MINGW: ${{ steps.compiler.outputs.compiler_root }}
         GESHER_PTHREAD_CANCEL_RECEIPT: ${{ steps.compiler.outputs.receipt }}
@@ -34,36 +36,36 @@ jobs:
       run: |
         set -euo pipefail
         python3 tools/toolchain/prepare_pthread_cancel.py verify "$GESHER_PTHREAD_CANCEL_RECEIPT"
-        cmake -S .github/pr644-validation -B out-authority -G Ninja \
+        cmake -S .github/pr644-validation -B out-launcher -G Ninja \
           -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/toolchain-llvm-mingw.cmake" \
           -DLLVM_MINGW="$LLVM_MINGW" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-        cmake --build out-authority --target gesher-usb-authority --parallel 4
-        mkdir fast-authority
-        cp out-authority/gesher-usb-authority.exe fast-authority/
-        cp "$GESHER_PTHREAD_CANCEL_RECEIPT" fast-authority/compiler-receipt.json
-        cp out-authority/compile_commands.json fast-authority/
+        cmake --build out-launcher --target gesher-launch --parallel 4
+        mkdir fast-launcher
+        cp out-launcher/gesher-launch.exe fast-launcher/
+        cp "$GESHER_PTHREAD_CANCEL_RECEIPT" fast-launcher/compiler-receipt.json
+        cp out-launcher/compile_commands.json fast-launcher/
         python3 - <<'PYCODE'
         import hashlib,json,os,pathlib
-        p=pathlib.Path('fast-authority')
+        p=pathlib.Path('fast-launcher')
         sha=lambda n:hashlib.sha256((p/n).read_bytes()).hexdigest()
         record={'source':os.environ['GITHUB_SHA'],'run':os.environ['GITHUB_RUN_ID'],
-                'authority_sha256':sha('gesher-usb-authority.exe'),
+                'launcher_sha256':sha('gesher-launch.exe'),
                 'compiler_receipt_sha256':sha('compiler-receipt.json')}
         (p/'candidate.json').write_text(json.dumps(record,indent=2)+'\n')
         print(json.dumps(record))
         PYCODE
     - uses: actions/upload-artifact@v4
       with:
-        name: pr644-candidate-authority
-        path: fast-authority/
+        name: pr644-candidate-launcher
+        path: fast-launcher/
         if-no-files-found: error
     - uses: actions/upload-artifact@v4
       if: ${{ always() }}
       with:
-        name: pr644-authority-build-logs
+        name: pr644-launcher-build-logs
         path: |-
           out-pthread-cancel/*.log
-          out-authority/CMakeFiles/CMakeConfigureLog.yaml
+          out-launcher/CMakeFiles/CMakeConfigureLog.yaml
         if-no-files-found: warn
   native-token:
     strategy:
@@ -128,13 +130,11 @@ jobs:
         name: protected-launch-unobserved-native-${{ matrix.os }}
         path: usb-protected-launch.log
         if-no-files-found: error
-  installed-isolation:
+  package-validation:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       GH_TOKEN: ${{ github.token }}
-      GESHER_SANDBOX: appcontainer-trusted
-      GESHER_LOCALES: en-US
     steps:
     - uses: actions/checkout@v4
       with:
@@ -143,6 +143,10 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
     - name: Verify and reuse pinned successful supplier archives
       shell: pwsh
       run: |-
@@ -157,6 +161,12 @@ jobs:
         }
         New-Item -ItemType Directory fs-tools-input | Out-Null
         Copy-Item fast-inputs/filesystem_tools/filesystem-tools fs-tools-input/filesystem-tools -Recurse
+        Copy-Item fast-inputs/exec exec-input -Recurse
+    - name: Verify the pinned original production runtime role
+      shell: pwsh
+      run: |-
+        python .github/pr644-validation/reuse.py --verify-runtime
+        if ($LASTEXITCODE -ne 0) { throw "Original production role verification failed" }
     - name: Ensure the protected account has the machine WebView2 runtime
       id: machine_webview2
       shell: pwsh
@@ -185,30 +195,32 @@ jobs:
           }
         }
         'Machine WebView2 runtime verified for the protected service account' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-    - name: Wait for this candidate authority build
+    - name: Wait for this candidate launcher build
       shell: pwsh
       run: |-
-        python tools/ci/wait_for_job.py --job rebuild-authority --timeout 900 --interval 10
-        if ($LASTEXITCODE -ne 0) { throw "Candidate authority build failed" }
+        python tools/ci/wait_for_job.py --job rebuild-launcher --timeout 900 --interval 10
+        if ($LASTEXITCODE -ne 0) { throw "Candidate launcher build failed" }
     - uses: actions/download-artifact@v4
       with:
-        name: pr644-candidate-authority
-        path: fast-authority
-    - name: Verify and substitute the freshly built authority
+        name: pr644-candidate-launcher
+        path: fast-launcher
+    - name: Verify and substitute the freshly built launcher
       shell: pwsh
       run: |
-        $candidate = Get-Content -Raw fast-authority/candidate.json | ConvertFrom-Json
-        $actual = (Get-FileHash fast-authority/gesher-usb-authority.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-        $compiler = (Get-FileHash fast-authority/compiler-receipt.json -Algorithm SHA256).Hash.ToLowerInvariant()
+        $candidate = Get-Content -Raw fast-launcher/candidate.json | ConvertFrom-Json
+        $actual = (Get-FileHash fast-launcher/gesher-launch.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        $compiler = (Get-FileHash fast-launcher/compiler-receipt.json -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($candidate.source -cne $env:GITHUB_SHA -or $candidate.run -cne $env:GITHUB_RUN_ID -or
-            $candidate.authority_sha256 -cne $actual -or $candidate.compiler_receipt_sha256 -cne $compiler) {
-          throw 'Candidate authority source, run or byte identity differs'
+            $candidate.launcher_sha256 -cne $actual -or $candidate.compiler_receipt_sha256 -cne $compiler) {
+          throw 'Candidate launcher source, run or byte identity differs'
         }
-        $previous = (Get-FileHash dist/gesher-usb-authority.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-        Copy-Item fast-authority/gesher-usb-authority.exe dist/gesher-usb-authority.exe -Force
+        $previous = (Get-FileHash dist/gesher-launch.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        Copy-Item fast-launcher/gesher-launch.exe dist/gesher-launch.exe -Force
         New-Item -ItemType Directory out -Force | Out-Null
-        @{ source=$env:GITHUB_SHA; reused_source='8a17a32093d23d09749c9b5b73c43bba2e56dad7'; previous_authority=$previous; candidate_authority=$actual } |
-          ConvertTo-Json | Set-Content out/authority-replacement.json
+        $reused = (Get-Content -Raw .github/pr644-validation/suppliers.json | ConvertFrom-Json).checkout_sha
+        @{ source=$env:GITHUB_SHA; reused_source=$reused;
+           previous_launcher=$previous; candidate_launcher=$actual } |
+          ConvertTo-Json | Set-Content out/launcher-replacement.json
     - name: Build installer
       id: build_installer
       shell: pwsh
@@ -231,26 +243,147 @@ jobs:
         $checksum = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$checksum  $($installer.Name)" | Set-Content -LiteralPath 'installer\SHA256SUMS.txt' -Encoding ascii
         Get-ChildItem installer
-    - name: Run the installed isolation transition unchanged
+    - name: Build portable ZIP from the same verified runtime
       shell: pwsh
+      run: |
+        tools/package/package-portable.ps1 -BuildDir "$PWD/dist" -OutDir "$PWD/installer" -Version $env:GESHER_PACKAGE_VERSION
+    - name: Build the optional USB authority installer
+      id: build_usb_authority
+      if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+      shell: pwsh
+      run: |
+        $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+        $version = $env:GESHER_PACKAGE_VERSION
+        $compilerArgs = @('/Qp', "/DBuildDir=$PWD\dist", "/DAppVersion=$version",
+                          "/DFilesystemToolsDir=$PWD\fs-tools-input\filesystem-tools",
+                          "/O$PWD\usb-authority-installer", 'tools\package\gesher-usb-broker.iss')
+        & $iscc @compilerArgs
+        if ($LASTEXITCODE -ne 0) {
+          choco upgrade innosetup --no-progress -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $iscc @compilerArgs
+        }
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $setup = Get-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe"
+        $checksum = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$checksum  $($setup.Name)" | Set-Content -LiteralPath 'usb-authority-installer\SHA256SUMS.txt' -Encoding ascii
+    - name: Readonly indexed APK resource capabilities
+      if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+      shell: pwsh
+      run: |
+        & .\dist\package_resources_broker_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Protected Binder, USB ownership and Android locale execution
+      if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+      shell: pwsh
+      run: |
+        & .\dist\native_network_policy_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\compiler_admission_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\private_device_launcher_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\private_data_migration_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $ownerTree = Join-Path $env:RUNNER_TEMP ('gesher-owner-tree-' + [guid]::NewGuid().ToString('N'))
+        & .\dist\protected_owner_revocation_test.exe $ownerTree
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\private_system_view_acl_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\binder_protected_admission_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\binder_protected_admission_test.exe --raw-dns-only
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\raw_dns_transport_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\binder_legacy_name_resolution_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\loopback_relay_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\desktop_filesystem_host_test.exe "$PWD\dist\gesher-filesystem-host.exe"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\desktop_media_host_test.exe "$PWD\dist\gesher-media-host.exe"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\loopback_datagram_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\retained_socket_fork_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & .\dist\loopback_relay_frames_test.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        foreach ($owner in 'exe', 'dll') {
+          & .\dist\gesher_usb_block_owner_test.exe "$PWD\dist\gesher_usb_block_owner_module_test.dll" $owner
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        & .\dist\gesher-exec.exe --elf "$PWD\exec-input\locale-info-x86_64" locale-info
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Real relay thread exit excludes native fork
+      if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+      shell: pwsh
+      run: |
+        $negative = & .\dist\relay_worker_exit_test.exe --omit-gate 2>&1
+        $negativeCode = $LASTEXITCODE
+        $negative | Write-Output
+        if ($negativeCode -ne 1 -or ($negative -join "`n") -notmatch 'FAIL relay exit: fork accepted while real FLS exit callback was active') {
+          throw 'Relay exit negative control did not reproduce the original fork admission defect'
+        }
+        & .\dist\relay_worker_exit_test.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Real relay exit gate failed' }
+    - name: Canonical file identity and case preservation
+      if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+      shell: pwsh
+      run: |
+        $canonicalRoot = Join-Path $env:RUNNER_TEMP ('gesher-canonical-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $canonicalRoot -ErrorAction Stop | Out-Null
+        & .\dist\canonical_file_name_test.exe $canonicalRoot
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Remove-Item -LiteralPath $canonicalRoot -ErrorAction Stop
+    - name: Upstream filesystem programs on isolated broker-backed media
+      if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+      shell: pwsh
+      run: |
+        & .\dist\usb_filesystem_tools_test.exe --tools "$PWD\fs-tools-input\filesystem-tools\bin"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - name: Optional authority installation and original CardWake APK
+      if: ${{ !cancelled() && steps.build_usb_authority.outcome == 'success' && steps.machine_webview2.outcome ==
+        'success' }}
+      shell: pwsh
+      run: |
+        $version = $env:GESHER_PACKAGE_VERSION
+        $setup = Get-Item -LiteralPath "usb-authority-installer\gesher-usb-broker-setup-$version.exe"
+        $apk = Join-Path $env:RUNNER_TEMP 'cardwake-otg-root-v1.1.1-release.apk'
+        Invoke-WebRequest -Uri 'https://github.com/jcool-j/cardwake-otg-root/releases/download/v1.1.1/cardwake-otg-root-v1.1.1-release.apk' -OutFile $apk
+        if ((Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'd0afc9864ab0dd1305537cc0f7e2e8e127c11a31cecb012a1e18e210eaf2b313') {
+          throw 'Original CardWake APK digest mismatch'
+        }
+        tests/windows/shell/UsbAuthorityInstaller.ps1 -Setup $setup.FullName -BrokerImage 'dist\gesher-usb-authority.exe' -CardWakeApk $apk
+    - name: Run the complete original installed lifecycle
+      if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
+      shell: pwsh
+      timeout-minutes: 30
+      env:
+        GESHER_SANDBOX: appcontainer-trusted
+        GESHER_LOCALES: en-US
       run: .github/pr644-validation/run-installed.ps1
     - uses: actions/upload-artifact@v4
       if: ${{ always() }}
       with:
-        name: pr644-focused-installed-evidence
+        name: pr644-full-package-evidence
         path: |-
           out/
           fast-inputs/reuse-receipt.json
-          fast-authority/candidate.json
+          fast-inputs/production-reuse.json
+          fast-launcher/candidate.json
           reused-owners.json
           installer/gesher-runtime-provenance.json
+          ${{ runner.temp }}/gesher-authority-setup-*.log
+          ${{ runner.temp }}/gesher-standard-install.log
         if-no-files-found: warn
   focused-required:
     runs-on: ubuntu-24.04
     needs:
-    - rebuild-authority
+    - rebuild-launcher
     - native-token
-    - installed-isolation
+    - package-validation
     if: ${{ always() }}
     steps:
     - env:
@@ -260,5 +393,5 @@ jobs:
         import json,os
         results=json.loads(os.environ['RESULTS'])
         assert all(job['result']=='success' for job in results.values()),results
-        print('Focused native and installed isolation validation passed')
+        print('Focused native and complete package validation passed')
         PYCODE

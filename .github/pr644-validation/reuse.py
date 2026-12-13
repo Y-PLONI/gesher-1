@@ -6,6 +6,7 @@ rejects source changes outside the one freshly rebuilt native component.
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -19,11 +20,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = json.loads((Path(__file__).parent / "suppliers.json").read_text())
 REBUILT = {
-    "compat/usb_storage/authority_launch.cc",
-    "compat/usb_storage/authority_launch.h",
-    "compat/usb_storage/protected_runtime_session.cc",
-    "tests/native/usb_crosssession_file_rpc.h",
-    "tests/native/usb_protected_launch_test.cc",
+    "compat/shell/gesher_launch.cc",
+    "tools/test_portable_launcher.py",
+    "tests/portable/PortableLauncherHost.cc.in",
 }
 
 
@@ -111,10 +110,61 @@ def fetch_artifact(item):
     return item
 
 
+def verify_reused_runtime():
+    """Verify the original production proof without relabeling its source/run.
+
+    The regular same-run verifier remains unchanged. This diagnostic lane
+    authenticates that verifier's successful original step and its immutable
+    runtime bytes before replacing only the separately rebuilt launcher.
+    """
+    directory = ROOT / "dist"
+    record = json.loads((directory / "web3-production-role.json").read_text(encoding="utf-8"))
+    expected = {"source": CONFIG["checkout_sha"], "run": CONFIG["run_id"],
+                "attempt": CONFIG["run_attempt"], "repository": CONFIG["repository"],
+                "repository_id": CONFIG["repository_id"], "supplier_head": CONFIG["head_sha"]}
+    require(all(str(record.get(k)) == str(v) for k, v in expected.items()),
+            "Reused production role has a different original source/run")
+    require(record.get("role") == "production" and record.get("test_hook_compiled") is False,
+            "Expected an unchanged default-OFF production runtime")
+    digest = sha(directory / "dalvikvm.exe")
+    require(digest == record["executable_sha256"] == CONFIG["production_validation"]["runtime_sha256"],
+            "Reused production executable changed")
+    require(sha(directory / "dalvikvm.map") == record["executable_map_sha256"],
+            "Reused production map changed")
+    require(b"nativeRegisterFixture\0" not in (directory / "dalvikvm.exe").read_bytes() and
+            not (directory / "dalvikvm-web3-query-test.exe").exists(),
+            "Query fixture entered the diagnostic package")
+    spec = importlib.util.spec_from_file_location("original_host_roles", ROOT / "tools/web3/host_roles.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    require(record["shared_sources"] == module.sources(), "Reused query-role sources changed")
+    module.installer_excludes_fixture()
+    proof = CONFIG["production_validation"]
+    prefix = "repos/" + CONFIG["repository"]
+    job = api(f"{prefix}/actions/jobs/{proof['job_id']}")
+    require(job["run_id"] == CONFIG["run_id"] and job["run_attempt"] == CONFIG["run_attempt"] and
+            job["name"] == "package" and job["status"] == "completed", "Wrong original package validation")
+    steps = [step for step in job["steps"] if step["name"] == proof["step"]]
+    require(len(steps) == 1 and steps[0]["conclusion"] == "success", "Original role verification did not pass")
+    logs = subprocess.check_output(["gh", "api", "--allow-escape-sequences",
+                                    f"{prefix}/actions/jobs/{proof['job_id']}/logs"], cwd=ROOT)
+    marker = ("VERIFIED_WEB3_PRODUCTION_ONLY source=" + CONFIG["checkout_sha"] + " exe=" + digest).encode()
+    require(re.search(rb"(?m)^\S+ " + re.escape(marker) + rb"\r?$", logs),
+            "Original successful production-role receipt missing")
+    result = {"mode": "diagnostic-reused-production", "original_source": CONFIG["checkout_sha"],
+              "original_run": CONFIG["run_id"], "original_validation_job": proof["job_id"],
+              "runtime_sha256": digest, "candidate_source": git("rev-parse", "HEAD")}
+    (ROOT / "fast-inputs/production-reuse.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, sort_keys=True), flush=True)
+
+
 def main():
     receipt = check_source()
     if sys.argv[1:] == ["--check-source"]:
         print(json.dumps(receipt, sort_keys=True))
+        return
+    if sys.argv[1:] == ["--verify-runtime"]:
+        verify_reused_runtime()
         return
     require(not sys.argv[1:], "Unknown option")
     prefix = "repos/" + CONFIG["repository"]

@@ -1,82 +1,96 @@
 {
   "repository": "gesher-runtime/gesher",
   "repository_id": 1426153186,
-  "run_id": 49160694261,
+  "run_id": 49166939345,
   "run_attempt": 1,
-  "head_sha": "081abd4a4af343fd496bc0e19923fe733ef90958",
-  "checkout_sha": "8a17a32093d23d09749c9b5b73c43bba2e56dad7",
+  "head_sha": "b7db8816773937e44cb134d0fe96dfa444d2ed56",
+  "checkout_sha": "0fcc28a396017885435989aeed5c0481476299c2",
   "artifacts": [
     {
       "name": "windows-x64",
-      "id": 16696143953,
-      "size": 266577706,
-      "digest": "sha256:e2cbc15bb1d98f56b744cd5f20da7711ffdf5eea5ac38929592ec82531dd8f57",
-      "producer_id": 151228905250,
+      "id": 16698408610,
+      "size": 266578035,
+      "digest": "sha256:7e92e12bf6de82e0c11c4d8f16460018618fab9c174b4f33516a7c949382943d",
+      "producer_id": 151248610856,
       "producer_name": "build",
       "destination": "windows_x64"
     },
     {
       "name": "framework",
-      "id": 16695559097,
-      "size": 63822146,
-      "digest": "sha256:3207a32f036cd21b82e39b908e15f84948038c0634e9ecd047f6c33f8408d0f4",
-      "producer_id": 151229510497,
+      "id": 16698887274,
+      "size": 63822147,
+      "digest": "sha256:a64efddf91888507a4c67d52f760f5e051251c52f067a6d668f189d1da0a7d2d",
+      "producer_id": 151249242791,
       "producer_name": "framework / framework",
       "destination": "framework"
     },
     {
       "name": "graphics",
-      "id": 16695547262,
-      "size": 13642550,
-      "digest": "sha256:304566fcf0c917abc46d88453711fd807206b79af97518386cef59ab858853ba",
-      "producer_id": 151228906065,
+      "id": 16698656133,
+      "size": 13642549,
+      "digest": "sha256:6ef0b2da11a774f04e7cae832e4dbb5befd4cdf3be8ef268ded846d624384c41",
+      "producer_id": 151248612574,
       "producer_name": "graphics / build",
       "destination": "graphics"
     },
     {
       "name": "angle",
-      "id": 16695437439,
+      "id": 16698646397,
       "size": 2426625,
-      "digest": "sha256:f43483b3e1d588e17def18eb6624d9c273e9f6de30f983e507a4e98a4c50c2d7",
-      "producer_id": 151229254507,
+      "digest": "sha256:c0917f01da7c493d03f570f9f4717ebfe470481a73f18e3907c29c579fc6d8e1",
+      "producer_id": 151248777005,
       "producer_name": "angle / probe-build",
       "destination": "angle"
     },
     {
       "name": "arm64",
-      "id": 16695552978,
+      "id": 16698865488,
       "size": 3933510,
-      "digest": "sha256:060ceac43120a386a3ba3596415dcb8fc692fe3e103f75416d6b5c4bf67df585",
-      "producer_id": 151229088570,
+      "digest": "sha256:b6e9259f6fd74e2fcf0e6c424ccc3e71d6a3169a711cbbcbe62efea45281a5de",
+      "producer_id": 151248811585,
       "producer_name": "arm64 / build",
       "destination": "arm64"
     },
     {
       "name": "boot-image",
-      "id": 16696463730,
+      "id": 16699605685,
       "size": 41049570,
-      "digest": "sha256:43d171b3355416d2905732bd62d5577d4f81c8da3597acfecead69ab28706e98",
-      "producer_id": 151235012567,
+      "digest": "sha256:32a950bdec020884f36f73244f29bc99b61cc3717421f273b6294785cfeb39d3",
+      "producer_id": 151255009515,
       "producer_name": "boot-image / compile",
       "destination": "boot_image"
     },
     {
       "name": "media",
-      "id": 16695859994,
-      "size": 9425866,
-      "digest": "sha256:a796c1a85b4968766e5fb27850f54aa83bf4d4094561c707f750650497450293",
-      "producer_id": 151235012650,
+      "id": 16699430685,
+      "size": 9425932,
+      "digest": "sha256:f197f4052749b46833c7659f8bfb8172b40bee0fbd8ba98fd1ff231005539af7",
+      "producer_id": 151255009478,
       "producer_name": "media / media",
       "destination": "media"
     },
     {
       "name": "filesystem-tools",
-      "id": 16696110622,
-      "size": 15785065,
-      "digest": "sha256:99e363e46da46b113743d71cd3e73e7b5b2790771300b9b4e04b47ce6f2e23e3",
-      "producer_id": 151228906026,
+      "id": 16698720824,
+      "size": 15785032,
+      "digest": "sha256:81ca8652d2cc2919882e833f01f984ace8743e971c9bef0b1ce04ce9394b8912",
+      "producer_id": 151248612549,
       "producer_name": "exec / exec",
       "destination": "filesystem_tools"
+    },
+    {
+      "name": "exec",
+      "id": 16697924347,
+      "size": 430688,
+      "digest": "sha256:8b3e046e43a04a4aac9caf83b0aad3dea811a4e449b4a568f8498385134bd28b",
+      "producer_id": 151248612549,
+      "producer_name": "exec / exec",
+      "destination": "exec"
     }
-  ]
+  ],
+  "production_validation": {
+    "job_id": 151255698071,
+    "step": "Verify installer input is production-only and excludes the query fixture",
+    "runtime_sha256": "0ca5230d3f69fb3ef2699eee079357f44bd2134602920c187bb83465cb43e500"
+  }
 }
