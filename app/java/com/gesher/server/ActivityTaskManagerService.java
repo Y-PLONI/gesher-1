@@ -3666,6 +3666,16 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                         componentProcess(info.packageName, info.processName));
                 int taskId = findLaunchTaskId(info, launch, source, launchTaskId);
                 ActivityRecord top = topOf(taskId);
+                // A result-bearing singleInstance launch stays with its caller.
+                // Retire the previous instance in another task before launching
+                // this one, retaining the new result route and global uniqueness.
+                if (info.launchMode == ActivityInfo.LAUNCH_SINGLE_INSTANCE
+                        && source != null && taskId == source.taskId) {
+                    for (ActivityRecord activity : mActivities) {
+                        if (activity.taskId != taskId && !activity.finishing
+                                && activity.component().equals(launch.getComponent())) clearTop.add(activity);
+                    }
+                }
                 boolean clearTask = (launchFlags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0
                         && (launchFlags & Intent.FLAG_ACTIVITY_CLEAR_TASK) != 0;
                 if (clearTask) {
@@ -5716,21 +5726,6 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
         if (launchNow) realStartActivity(r);
     }
 
-    /**
-     * The activity as its process gets it: always hardware accelerated. An activity that
-     * declares {@code android:hardwareAccelerated="false"} (every Unity game's does) draws
-     * its views in software on a device, where the compositor still shows its SurfaceView's
-     * layer. Gesher has no compositor: a SurfaceView's frames are drawn by hwui into the
-     * window (ADR 0056), which a software canvas cannot do, so the game stayed black
-     * (CubeStation). The app's own views look the same either way.
-     */
-    private static ActivityInfo hardwareAccelerated(ActivityInfo info) {
-        if ((info.flags & ActivityInfo.FLAG_HARDWARE_ACCELERATED) != 0) return info;
-        ActivityInfo copy = new ActivityInfo(info);
-        copy.flags |= ActivityInfo.FLAG_HARDWARE_ACCELERATED;
-        return copy;
-    }
-
     /** ActivityTaskSupervisor.realStartActivityLocked: create in the required visible state. */
     private void realStartActivity(ActivityRecord r) {
         if (activityCodeCurrent(r) && !r.targetCode.componentEnabled(r.info.name, ApkPackage.ComponentKind.ACTIVITY)) {
@@ -5789,7 +5784,7 @@ public final class ActivityTaskManagerService extends IActivityTaskManager.Defau
                 t.addTransactionItem(new GesherActivityWindowModeItem(r.token, windowGrant));
             }
             t.addTransactionItem(new LaunchActivityItem(r.token, r.intent,
-                    System.identityHashCode(r), hardwareAccelerated(r.info), config, override,
+                    System.identityHashCode(r), r.info, config, override,
                     Context.DEVICE_ID_DEFAULT, r.launchedFromPackage, null /* voiceInteractor */,
                     ActivityManager.PROCESS_STATE_TOP, r.savedState, r.persistentState, results, newIntents,
                     null /* sceneTransitionInfo */, true /* isForward */, null /* profilerInfo */,
