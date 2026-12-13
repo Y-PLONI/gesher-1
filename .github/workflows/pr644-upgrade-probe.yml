@@ -1,0 +1,55 @@
+name: PR 644 live identity retirement
+'on':
+  push:
+    branches:
+    - codex/pr644-upgrade-probe
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: pr644-upgrade-probe-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  admin-identity-retirement:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - windows-2022
+        - windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: ilammy/msvc-dev-cmd@v1
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Actual live identity retirement by the elevated installer
+      if: ${{ !cancelled() }}
+      timeout-minutes: 3
+      shell: cmd
+      run: |
+        cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_protected_launch_test.cc tests\native\usb_scm_profile_control.cc tests\native\usb_lowbox_iat_trace.cc compat\binder\protected_file_transfer.cc compat\binder\protected_shared_memory.cc compat\binder\protected_peers.cc compat\usb_storage\protected_identity.cc compat\usb_storage\authority_launch.cc compat\framework\app_container.cc /Fe:usb_protected_launch_test.exe advapi32.lib userenv.lib wtsapi32.lib user32.lib ole32.lib shell32.lib uuid.lib > identity-retirement.log 2>&1
+        set "GESHER_PROTECTED_LAUNCH_COMPILE_EXIT=%errorlevel%"
+        >> identity-retirement.log echo Protected launch compiler exit: %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+        if not "%GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%"=="0" (
+          type identity-retirement.log
+          exit /b %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+        )
+        python -c "from datetime import datetime, timezone; print('Admin identity retirement: fixture-start-utc=' + datetime.now(timezone.utc).isoformat(timespec='microseconds'))" >> identity-retirement.log 2>&1
+        usb_protected_launch_test.exe --admin-identity-retirement-probe >> identity-retirement.log 2>&1
+        set "GESHER_PROTECTED_LAUNCH_NATIVE_EXIT=%errorlevel%"
+        >> identity-retirement.log echo Protected launch native exit: %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+        type identity-retirement.log
+        exit /b %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+    - name: Preserve native retirement evidence
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: admin-identity-retirement-${{ matrix.os }}
+        path: identity-retirement.log
+        if-no-files-found: error
