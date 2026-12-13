@@ -64,6 +64,8 @@ foreach ($line in [IO.File]::ReadAllLines((Join-Path $packageDir 'gesher.iss')))
         $fields[$key] = $value
     }
     if ($fields.ContainsKey('Languages') -and $fields.Languages -cne 'en') { continue }
+    if ($fields.ContainsKey('Flags') -and $fields.Flags -ceq 'dontcopy' -and
+        $fields.Source -ceq '{#BuildDir}\protected-runtime-setup.exe' -and -not $fields.ContainsKey('DestDir')) { continue }
     if (-not $fields.ContainsKey('Source') -or -not $fields.ContainsKey('DestDir') -or
         $fields.DestDir -notmatch '^\{app\}(\\[^{}]*)?$') { throw "Unsupported installer file destination: $line" }
     $destination = $fields.DestDir.Substring(5).TrimStart('\').Replace('\', '/')
