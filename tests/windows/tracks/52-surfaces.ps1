@@ -70,7 +70,7 @@ function InOrder([string] $text, [string[]] $lines) {
 }
 
 # Runs surfaceapp with $Arguments; returns @{ Text; Shots = @{ phase -> pixels } }.
-function SurfaceRun([string[]] $Arguments, [string] $Tag, [string[]] $AppLogs, [string] $Prefix = 'surfaces', [int] $Phases = 7, [hashtable] $Environment = @{}) {
+function SurfaceRun([string[]] $Arguments, [string] $Tag, [string[]] $AppLogs, [string] $Prefix = 'surfaces', [int] $Phases = 7, [hashtable] $Environment = @{}, [switch] $ExerciseLifecycle) {
   $log = Join-Path $env:RUNNER_TEMP "surfaces-$Tag-$(Get-Random).log"
   # The scaling Activity reuses surfaceapp after SurfaceActivity. Keep earlier
   # evidence on disk, but never capture a prior launch's HWND or phase markers.
@@ -90,6 +90,7 @@ function SurfaceRun([string[]] $Arguments, [string] $Tag, [string[]] $AppLogs, [
   # Diagnostic observations never select a window, retry a capture, or change a verdict.
   # Retain at most 128 events and 128 Ki characters of the already-read combined log.
   $trace = [ordered]@{ Schema = 1; Tag = $Tag; Prefix = $Prefix; Phases = $Phases;
+    ExerciseLifecycle = [bool]$ExerciseLifecycle;
     WrapperPid = $p.Id; CommandLog = $log; AppLogStartCharacters = $starts;
     Events = [Collections.Generic.List[object]]::new(); DroppedEvents = 0 }
   $traceClock = [Diagnostics.Stopwatch]::StartNew()
@@ -134,13 +135,17 @@ function SurfaceRun([string[]] $Arguments, [string] $Tag, [string[]] $AppLogs, [
   $minimized = $false
   while ((Get-Date) -lt $deadline -and $phase -le $Phases) {
     $text = & $read
-    # Pause and resume: minimized until the Activity stops, then restored (not activated).
-    if (-not $minimized -and $hwnd -ne [IntPtr]::Zero -and $text.Contains('surfaces: minimize now')) {
+    # Only SurfaceActivity asks the harness to pause/resume its window. A marker
+    # carried over from another launch must never stop a scaling/software fixture
+    # after it handed a Surface to its producer.
+    if ($ExerciseLifecycle -and -not $minimized -and $hwnd -ne [IntPtr]::Zero -and $text.Contains('surfaces: minimize now')) {
       $minimized = $true
+      & $observe 'lifecycle-minimize' $phase $hwnd $text.Length
       [void][GesherSurfWin32]::ShowWindowAsync($hwnd, 6)  # SW_MINIMIZE
       $until = (Get-Date).AddSeconds(20)
       while ((Get-Date) -lt $until -and -not (& $read).Contains('surfaces: onStop')) { Start-Sleep -Milliseconds 250 }
       Start-Sleep 2
+      & $observe 'lifecycle-restore' $phase $hwnd $text.Length
       [void][GesherSurfWin32]::ShowWindowAsync($hwnd, 4)  # SW_SHOWNOACTIVATE
       continue
     }
@@ -422,7 +427,7 @@ if (-not (Test-Path "$Dir/surfaceapp.apk")) {
     (NoDrive "$Dir/surfaceapp.apk") 'com.gesher.surfaceapp' @('android.permission.CAMERA')
   # 1. A single process.
   $script:surfacesFailedBefore = $failed
-  $r = SurfaceRun @('com.gesher.app.Main', '--hidden-window', '--display', '400x800@160', (NoDrive "$Dir/surfaceapp.apk")) 'single' @() `
+  $r = SurfaceRun @('com.gesher.app.Main', '--hidden-window', '--display', '400x800@160', (NoDrive "$Dir/surfaceapp.apk")) 'single' @() -ExerciseLifecycle `
     -Environment @{ GESHER_UID = [string]$surfaceUid; GESHER_BINDER_UID = [string]$surfaceUid }
   SurfaceChecks 'single process' $r
   $script:surfacesFailedBefore = $failed
@@ -451,7 +456,7 @@ if (-not (Test-Path "$Dir/surfaceapp.apk")) {
       (NoDrive "$Dir/surfaceapp.apk") 'com.gesher.surfaceapp' @('android.permission.CAMERA') `
       -Installed -ExpectedUid $surfaceDeviceUid
     $script:surfacesFailedBefore = $failed
-    $r = SurfaceRun @('com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/surfaceapp.apk"), '--hidden-window') 'device' @("$root/logs-surfaces/com.gesher.surfaceapp.log")
+    $r = SurfaceRun @('com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/surfaceapp.apk"), '--hidden-window') 'device' @("$root/logs-surfaces/com.gesher.surfaceapp.log") -ExerciseLifecycle
     SurfaceChecks 'Gesher device' $r
     $script:surfacesFailedBefore = $failed
     $r = SurfaceRun @('com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/surfaceapp.apk"), '--activity', 'com.gesher.surfaceapp.SoftwareSurfaceActivity', '--hidden-window') 'software-device' @("$root/logs-surfaces/com.gesher.surfaceapp.log") 'software-surfaces' 2
