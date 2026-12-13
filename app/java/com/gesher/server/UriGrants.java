@@ -362,9 +362,10 @@ public final class UriGrants {
                     }
                 }
             }
-            synchronized (this) {
-                if (holdsLocked(uid, source, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION, false)) return null;
-            }
+            // Provider admission accepts any active grant from this provider,
+            // including write-only access and a grant for a different URI. This
+            // does not grant permission to read or write any additional content.
+            if (hasAny(target, info)) return null;
             return "Permission Denial: observing provider " + uri.getAuthority() + " from uid " + uid;
         }
     }
