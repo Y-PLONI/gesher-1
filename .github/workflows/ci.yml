@@ -2903,40 +2903,8 @@ jobs:
           # dalvikvm end while the app runs; closing its window still ends it. The device
           # is stopped first, so this launch starts it: the device must not inherit
           # GESHER_LAUNCH_DETACH (read back from the system server's environment block).
-          if (-not ('GesherProcessEnvironment' -as [type])) {
-            Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class GesherProcessEnvironment {
-            [StructLayout(LayoutKind.Sequential)] struct BasicInformation { public IntPtr ExitStatus, Peb, Affinity, Priority, Pid, Parent; }
-            [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int cls, ref BasicInformation info, int size, out int length);
-            [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-            [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-            [DllImport("kernel32.dll", SetLastError = true)] static extern bool ReadProcessMemory(IntPtr h, IntPtr at, byte[] buffer, IntPtr size, out IntPtr read);
-            static long Read64(IntPtr h, long at) {
-              var b = new byte[8]; IntPtr n;
-              if (!ReadProcessMemory(h, (IntPtr)at, b, (IntPtr)8, out n)) throw new InvalidOperationException("ReadProcessMemory " + Marshal.GetLastWin32Error());
-              return BitConverter.ToInt64(b, 0);
-            }
-            // A 64-bit process's environment block (x64 PEB -> RTL_USER_PROCESS_PARAMETERS).
-            public static string[] Of(int pid) {
-              IntPtr h = OpenProcess(0x0410, false, pid);  // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
-              if (h == IntPtr.Zero) throw new InvalidOperationException("OpenProcess " + Marshal.GetLastWin32Error());
-              try {
-                var info = new BasicInformation(); int length;
-                int status = NtQueryInformationProcess(h, 0, ref info, Marshal.SizeOf(info), out length);
-                if (status != 0) throw new InvalidOperationException("NtQueryInformationProcess 0x" + status.ToString("x8"));
-                long parameters = Read64(h, (long)info.Peb + 0x20);
-                long environment = Read64(h, parameters + 0x80);
-                long size = Read64(h, parameters + 0x3F0);
-                if (size <= 0 || size > (1 << 24)) throw new InvalidOperationException("environment size " + size);
-                var block = new byte[size]; IntPtr read;
-                if (!ReadProcessMemory(h, (IntPtr)environment, block, (IntPtr)size, out read)) throw new InvalidOperationException("ReadProcessMemory " + Marshal.GetLastWin32Error());
-                return System.Text.Encoding.Unicode.GetString(block, 0, (int)read).Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
-              } finally { CloseHandle(h); }
-            }
-          }
-          '@
+          if (-not ('PortableRuntimeProcess' -as [type])) {
+            Add-Type -Path "$PWD/tests/windows/helpers/PortableRuntimeProcess.cs"
           }
           $problems = @()
           $out = & "$app\gesher-app.cmd" shutdown 2>&1 | Out-String
@@ -2959,7 +2927,7 @@ jobs:
           if ($running.Count -ne 3) { $problems += "the device the detached launch started does not run: $running" }
           $serverPid = [int]((Get-Content $device | Where-Object { $_ -match '^system_server=\d+$' }) -replace '^system_server=', '')
           try {
-            $serverEnv = [GesherProcessEnvironment]::Of($serverPid)
+            $serverEnv = [PortableRuntimeProcess]::ReadEnvironment([uint32]$serverPid)
             if (-not ($serverEnv | Where-Object { $_ -like 'GESHER_BINDER=*' })) { $problems += "the system server's environment as read has no GESHER_BINDER ($($serverEnv.Count) variables)" }
             if ($serverEnv | Where-Object { $_ -like 'GESHER_LAUNCH_DETACH=*' }) { $problems += 'the system server inherited GESHER_LAUNCH_DETACH' }
           } catch { $problems += "the system server's environment: $_" }

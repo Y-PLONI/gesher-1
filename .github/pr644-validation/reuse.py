@@ -2,7 +2,8 @@
 
 This does not issue a current-source production supplier receipt. It records
 both sources, verifies the old artifact bytes and successful producers, and
-rejects source changes outside the one freshly rebuilt native component.
+rejects source changes outside the freshly rebuilt launcher and installer
+and their executed validation fixtures.
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -23,6 +24,9 @@ REBUILT = {
     "compat/shell/gesher_launch.cc",
     "tools/test_portable_launcher.py",
     "tests/portable/PortableLauncherHost.cc.in",
+    "tools/package/gesher.iss",
+    "tests/windows/helpers/PortableRuntimeProcess.cs",
+    ".github/workflows/ci.yml",
 }
 
 

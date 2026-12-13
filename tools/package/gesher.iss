@@ -856,28 +856,24 @@ begin
   Result := J > Length(S);
 end;
 
-// The desktop shortcuts the user asked for when installing apps (gesher-app install
-// --desktop-shortcut, com.gesher.app.shell.AppShell) go with Gesher: a .lnk directly
-// in the user's Desktop folder that a package's gesher-shell\shortcut.properties
-// records with a matching desktop_link_receipt. Run before [UninstallDelete]
-// removes {localappdata}\Gesher.
-procedure RemoveDesktopLinks();
+// Collect the same identity receipts from the published desktop profile and
+// older standalone app-data layouts. Neither layout authorizes a path by itself.
+procedure ReadDesktopLinkRecords(Data, RecordPath: String; var Links, Receipts: TArrayOfString);
 var
-  Data, Desktop, Link, Receipt, Launcher: String;
-  Lines, Links, Receipts: TArrayOfString;
+  Link, Receipt: String;
+  Lines: TArrayOfString;
   Find: TFindRec;
-  I, J, Count, Code: Integer;
+  I, J, Count: Integer;
   Valid: Boolean;
 begin
-  Data := ExpandConstant('{localappdata}\Gesher\data\data');
-  Count := 0;
+  Count := GetArrayLength(Links);
   if FindFirst(Data + '\*', Find) then
   begin
     try
       repeat
         if ((Find.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
            (Find.Name <> '.') and (Find.Name <> '..') and
-           LoadStringsFromFile(Data + '\' + Find.Name + '\gesher-shell\shortcut.properties', Lines) then
+           LoadStringsFromFile(Data + '\' + Find.Name + '\' + RecordPath, Lines) then
         begin
           Link := '';
           Receipt := '';
@@ -905,6 +901,23 @@ begin
       FindClose(Find);
     end;
   end;
+end;
+
+// The desktop shortcuts the user asked for when installing apps go with Gesher:
+// a .lnk directly in this user's Desktop with its matching recorded identity.
+// Run before [UninstallDelete] removes {localappdata}\Gesher.
+procedure RemoveDesktopLinks();
+var
+  Desktop, Launcher: String;
+  Links, Receipts: TArrayOfString;
+  Find: TFindRec;
+  I, Count, Code: Integer;
+begin
+  ReadDesktopLinkRecords(ExpandConstant('{localappdata}\Gesher\public-shell'),
+    'shortcut.properties', Links, Receipts);
+  ReadDesktopLinkRecords(ExpandConstant('{localappdata}\Gesher\data\data'),
+    'gesher-shell\shortcut.properties', Links, Receipts);
+  Count := GetArrayLength(Links);
   if Count = 0 then Exit;
   Desktop := ExpandConstant('{userdesktop}');
   Launcher := ExpandConstant('{app}\gesher-launch.exe');
