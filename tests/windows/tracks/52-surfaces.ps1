@@ -223,6 +223,32 @@ function SurfaceRun([string[]] $Arguments, [string] $Tag, [string[]] $AppLogs, [
   }
 }
 
+function SoftwareSurfaceChecks([string] $Mode, $r) {
+  $t = $r.Text
+  $s = $r.Shots
+  SurfaceCheck "software SurfaceView ($Mode): process completion and explicit Canvas mode" @(
+    if ($r.Exit -ne 0) { "actual process exit $($r.Exit): $t" }
+    InOrder $t @('software-surfaces: software Canvas density 320 accepted',
+      'software-surfaces: phase 1 ready', 'software-surfaces: phase 2 ready', 'software-surfaces: done')
+    if ($t -match 'AssertionError|FATAL EXCEPTION|JNI DETECTED ERROR') { 'application or JNI assertion failed' })
+  foreach ($phase in 1, 2) {
+    $bottom = if ($phase -eq 1) { 0xff0000 } else { 0x00ffff }
+    $top = if ($phase -eq 1) { 0x0000ff } else { 0xff00ff }
+    SurfaceCheck "software SurfaceView ($Mode): phase $phase pixels, layer order, density and frame invalidation" @(
+      if ($null -eq $s[$phase]) { "no read-back at phase $phase" }
+      if ($s[$phase]) {
+        Regions $s[$phase] @(
+          @('below-window frame', 10, 10, 140, 140, $bottom),
+          @('green View covers frame', 160, 160, 240, 240, 0x00ff00),
+          @('above-window frame', 10, 260, 140, 390, $top),
+          @('frame covers yellow View', 160, 410, 195, 445, $top),
+          @('yellow outside frame', 160, 455, 240, 495, 0xffff00),
+          @('software density doubled bitmap', 252, 2, 298, 48, 0xff00ff),
+          @('white outside scaled bitmap', 302, 2, 345, 48, 0xffffff))
+      })
+  }
+}
+
 function SurfaceChecks([string] $Mode, $r) {
   $t = $r.Text
   $s = $r.Shots
@@ -400,6 +426,9 @@ if (-not (Test-Path "$Dir/surfaceapp.apk")) {
     -Environment @{ GESHER_UID = [string]$surfaceUid; GESHER_BINDER_UID = [string]$surfaceUid }
   SurfaceChecks 'single process' $r
   $script:surfacesFailedBefore = $failed
+  $r = SurfaceRun @('com.gesher.app.Main', '--hidden-window', '--display', '400x800@160', '--activity', 'com.gesher.surfaceapp.SoftwareSurfaceActivity', (NoDrive "$Dir/surfaceapp.apk")) 'software-single' @() 'software-surfaces' 2
+  SoftwareSurfaceChecks 'single process' $r
+  $script:surfacesFailedBefore = $failed
   $r = SurfaceRun @('com.gesher.app.Main', '--hidden-window', '--display', '400x800@160', '--activity', 'com.gesher.surfaceapp.CodecScalingActivity', (NoDrive "$Dir/surfaceapp.apk")) 'scaling-single' @() 'scaling' 6
   CodecScalingChecks 'single process' $r $false
 
@@ -424,6 +453,9 @@ if (-not (Test-Path "$Dir/surfaceapp.apk")) {
     $script:surfacesFailedBefore = $failed
     $r = SurfaceRun @('com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/surfaceapp.apk"), '--hidden-window') 'device' @("$root/logs-surfaces/com.gesher.surfaceapp.log")
     SurfaceChecks 'Gesher device' $r
+    $script:surfacesFailedBefore = $failed
+    $r = SurfaceRun @('com.gesher.app.Launcher', 'launch', (NoDrive "$Dir/surfaceapp.apk"), '--activity', 'com.gesher.surfaceapp.SoftwareSurfaceActivity', '--hidden-window') 'software-device' @("$root/logs-surfaces/com.gesher.surfaceapp.log") 'software-surfaces' 2
+    SoftwareSurfaceChecks 'Gesher device' $r
     # Use the real system server/Binder app processes. Read only this launch's
     # appended log bytes, and require the exact pixels after both native senders
     # have retired. The app itself rejects equal parent/relay PIDs.
