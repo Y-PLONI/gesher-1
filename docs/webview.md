@@ -275,6 +275,25 @@ current target SDKs is no). The app sees the `file:///` URLs everywhere
 Pages see the https origin: same-origin requests between assets work without
 `setAllowFileAccessFromFileURLs`; `location.protocol` is `https:`.
 
+Android exempts a file: page from CORS when the app calls
+`setAllowUniversalAccessFromFileURLs(true)` (Cordova does with
+`AndroidInsecureFileModeEnabled`): its requests carry `Origin: null` and are
+never checked. On WebView2 the file origin is a real https origin, so Chromium
+checks them, and a server that allows only `null` or nothing at all fails them
+(issue #784). With the setting on, Gesher enables the DevTools protocol's
+Fetch domain for that WebView (`FileOriginCors`; Fetch.requestPaused is
+answered on the WebView thread): a preflight from the file origin is answered
+at once as allowed (the method and headers asked for, credentials, a private
+network request), and a cross-origin XHR or fetch response to it gets
+`Access-Control-Allow-Origin: https://gesher-file.example`,
+`Access-Control-Allow-Credentials: true` and every other header exposed. The
+request itself still goes through WebView2 with its cookies and cache; the
+server sees `Origin: https://gesher-file.example`, not `null`. Requests of any
+other origin, and the file origin's own resources, continue unchanged. Not
+covered: cross-origin redirects of such a request, cross-origin frames' DOM
+and other resource types (images and scripts need no CORS). The WebView2 probe
+checks the mechanism (step 5).
+
 For a page-initiated `intent:` navigation, Gesher lets the application's
 `shouldOverrideUrlLoading` handle the original URI first. When it declines,
 Gesher parses the URI with Android's `Intent.parseUri` and continues to a valid

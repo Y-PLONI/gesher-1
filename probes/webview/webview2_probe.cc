@@ -10,16 +10,19 @@
 //      red window (reported; DirectComposition content may not be captured);
 //   4. a request to https://gesher-file.example/ answered by the listener
 //      (WebResourceRequested with a deferral): a blue page;
-//   5. an experiment (issue #784, INFO lines only, never the exit code): how
-//      CORS treats a page of https://gesher-file.example that fetches another
-//      origin, when (a) the Listener answers the other origin through
-//      WebResourceRequested, with or without CORS headers, and whether it
-//      sees the preflight OPTIONS, and (b) DevTools Fetch adds CORS headers
-//      to a real network response (https://example.com) and answers its
-//      preflight.
+//   5. CORS for a page of https://gesher-file.example that fetches another
+//      origin (issue #784): as INFO, (a) the Listener answering the other
+//      origin through WebResourceRequested, with or without CORS headers,
+//      preflight OPTIONS included, and (b) a real server
+//      (https://example.com) that does not allow the file origin; then (c)
+//      WebSettings.setAllowUniversalAccessFromFileURLs's mechanism
+//      (FileOriginCors: DevTools Fetch answering the file origin's preflights
+//      and adding CORS headers to its cross-origin responses), checked, with
+//      another origin's page left as it was. The checks that need the network
+//      count only when https://example.com is reachable.
 //
 //   webview2_probe.exe [user-data-dir]
-// Exit code 0 when 1, 2, 3 (preview) and 4 pass; 2 when no runtime is
+// Exit code 0 when 1, 2, 3 (preview), 4 and 5 (c) pass; 2 when no runtime is
 // installed.
 
 #include <stdio.h>
@@ -160,34 +163,58 @@ void AnswerCors(int64_t id, const std::wstring& url, const std::wstring& method,
                            std::vector<uint8_t>(body.begin(), body.end()));
 }
 
-// Fetch.requestPaused for kRealOrigin: a preflight is answered at the request
-// stage with CORS headers allowing the file origin; other requests continue,
-// and their responses get the same headers at the response stage.
+// FileOriginCors.ENABLE_PARAMS (app/java/com/gesher/app/webview): the pauses
+// WebSettings.setAllowUniversalAccessFromFileURLs(true) asks for.
+constexpr wchar_t kFileOriginCorsPatterns[] =
+    L"{\"patterns\":["
+    L"{\"urlPattern\":\"*\",\"resourceType\":\"Preflight\",\"requestStage\":\"Request\"},"
+    L"{\"urlPattern\":\"*\",\"resourceType\":\"XHR\",\"requestStage\":\"Response\"},"
+    L"{\"urlPattern\":\"*\",\"resourceType\":\"Fetch\",\"requestStage\":\"Response\"}]}";
+
+// Fetch.requestPaused, answered as GesherWebViewProvider.fileOriginPaused does:
+// the file origin's cross-origin preflight is allowed as asked, its
+// cross-origin responses get CORS headers allowing it, and every other pause
+// continues unchanged. (The probe replaces the response's headers with
+// Content-Type and the CORS pair; FileOriginCors keeps them.)
 void OnFetchPaused(const std::wstring& params) {
   std::wstring request_id = JsonString(params, L"requestId");
   std::wstring method = JsonString(params, L"method");
+  std::wstring url = JsonString(params, L"url");
+  std::wstring origin = JsonString(params, L"Origin");
   long status = JsonInt(params, L"responseStatusCode");
-  Seen(&g_fetch_seen, method + (status < 0 ? std::wstring(L" stage=request")
-                                           : L" stage=response(" + std::to_wstring(status) + L")"));
+  std::wstring file = gesher::webview::kFileOrigin;
+  bool applies = origin == file && url != file && url.rfind(file + L"/", 0) != 0 &&
+                 params.find(L"\"responseErrorReason\"") == std::wstring::npos;
+  Seen(&g_fetch_seen, method + (status < 0 ? std::wstring(L" request")
+                                           : L" response(" + std::to_wstring(status) + L")") +
+                          (applies ? L" file-origin" : L" other"));
   std::wstring id = L"\"requestId\":\"" + request_id + L"\"";
-  std::wstring cors = std::wstring(L"{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"") +
-                      gesher::webview::kFileOrigin +
+  std::wstring cors = L"{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"" + file +
                       L"\"},{\"name\":\"Access-Control-Allow-Credentials\",\"value\":\"true\"}";
-  if (status < 0 && method == L"OPTIONS") {
+  if (applies && status < 0 && method == L"OPTIONS") {
+    std::wstring asked_method = JsonString(params, L"Access-Control-Request-Method");
+    std::wstring asked_headers = JsonString(params, L"Access-Control-Request-Headers");
+    std::wstring headers = cors + L",{\"name\":\"Access-Control-Allow-Methods\",\"value\":\"" +
+                           (asked_method.empty() ? L"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS"
+                                                 : asked_method) +
+                           L"\"}";
+    if (!asked_headers.empty()) {
+      headers += L",{\"name\":\"Access-Control-Allow-Headers\",\"value\":\"" + asked_headers +
+                 L"\"}";
+    }
     g_host->CallDevTools(L"Fetch.fulfillRequest",
-                         L"{" + id + L",\"responseCode\":204,\"responseHeaders\":[" + cors +
-                             L",{\"name\":\"Access-Control-Allow-Methods\",\"value\":\"GET, PUT\"}"
-                             L",{\"name\":\"Access-Control-Allow-Headers\",\"value\":"
-                             L"\"x-probe, content-type\"}]}",
+                         L"{" + id + L",\"responseCode\":204,\"responseHeaders\":[" + headers +
+                             L"]}",
                          kFetchCallbacks + 1);
-  } else if (status < 0) {
-    g_host->CallDevTools(L"Fetch.continueRequest", L"{" + id + L"}", kFetchCallbacks + 2);
-  } else {
+  } else if (applies && status >= 0) {
     g_host->CallDevTools(L"Fetch.continueResponse",
                          L"{" + id + L",\"responseCode\":" + std::to_wstring(status) +
                              L",\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":"
-                             L"\"text/html\"}," + cors + L"]}",
+                             L"\"text/plain\"}," + cors + L"]}",
                          kFetchCallbacks + 3);
+  } else {
+    // Unchanged, at either stage (as fileOriginPaused does).
+    g_host->CallDevTools(L"Fetch.continueRequest", L"{" + id + L"}", kFetchCallbacks + 2);
   }
 }
 
@@ -409,10 +436,12 @@ std::wstring RunCorsPhase(const std::wstring& out, const std::wstring& list, int
   return L"";
 }
 
-// Step 5: issue #784's questions, reported as INFO (never a failure). A page
-// at the file origin fetches another origin: "=ok<status>" passed CORS,
-// "=blocked:TypeError" did not.
-void CorsExperiment() {
+// Step 5 (issue #784). A page at the file origin fetches another origin:
+// "=ok<status>" passed CORS, "=blocked:TypeError" did not. (a) and (b) are
+// reported as INFO; (c), WebSettings.setAllowUniversalAccessFromFileURLs's
+// mechanism, returns its failures (the network's checks count only when the
+// network is reachable).
+int CorsExperiment() {
   const std::wstring put =
       L"{method:'PUT',headers:{'X-Probe':'1','Content-Type':'application/json'},body:'{}'";
   Host::Settings settings;
@@ -422,8 +451,8 @@ void CorsExperiment() {
   g_finished_target = g_finished.load() + 1;
   g_host->Navigate(std::wstring(gesher::webview::kFileOrigin) + L"/cors/index.html", L"");
   if (!Wait(30000, [] { return g_finished.load() >= g_finished_target.load(); })) {
-    wprintf(L"INFO  cors (#784): the page did not load\n");
-    return;
+    wprintf(L"FAIL  webview2: the CORS page did not load\n");
+    return 1;
   }
   Pump(500);
 
@@ -451,20 +480,76 @@ void CorsExperiment() {
   wprintf(L"INFO  cors (#784) network, no interception: %ls\n",
           plain.empty() ? L"(no result)" : plain.c_str());
 
-  // ...then with DevTools Fetch adding CORS headers and answering the preflight.
+  // ...then as WebSettings.setAllowUniversalAccessFromFileURLs(true) has it
+  // (FileOriginCors): DevTools Fetch with its patterns, answered as
+  // fileOriginPaused does. The Listener sees every request again, as with an
+  // app's shouldInterceptRequest, and lets the real ones go to the network.
+  int failures = 0;
+  settings.intercept_all = true;
+  g_host->SetSettings(settings);
   g_host->ListenDevTools(L"Fetch.requestPaused");
-  g_host->CallDevTools(L"Fetch.enable",
-                       L"{\"patterns\":[{\"urlPattern\":\"" + r +
-                           L"/*\",\"requestStage\":\"Request\"},{\"urlPattern\":\"" + r +
-                           L"/*\",\"requestStage\":\"Response\"}]}",
-                       kFetchCallbacks);
+  g_host->CallDevTools(L"Fetch.enable", kFileOriginCorsPatterns, kFetchCallbacks);
   Pump(1000);
-  std::wstring fetched = RunCorsPhase(L"corsFetch", list, 40000);
-  wprintf(L"INFO  cors (#784) network, DevTools Fetch: %ls\n",
-          fetched.empty() ? L"(no result)" : fetched.c_str());
-  wprintf(L"INFO  cors (#784) DevTools Fetch paused: %ls\n", TakeSeen(&g_fetch_seen).c_str());
+  std::wstring f = gesher::webview::kFileOrigin;
+  std::wstring fixed = RunCorsPhase(
+      L"corsFixed",
+      L"[['net','" + r + L"/',{mode:'no-cors'," + fresh + L"}]," + list.substr(1, list.size() - 2) +
+          L",['asset','" + f + L"/probe/asset.txt',{" + fresh + L"}],"
+          L"['xhrListener','" + h + L"/none',{" + fresh + L"}]]",
+      40000);
+  wprintf(L"INFO  cors (#784) universal access: %ls\n",
+          fixed.empty() ? L"(no result)" : fixed.c_str());
+  wprintf(L"INFO  cors (#784) universal access, Fetch paused: %ls\n",
+          TakeSeen(&g_fetch_seen).c_str());
+  TakeSeen(&g_cors_seen);
+  bool network = fixed.find(L"net=ok") != std::wstring::npos;
+  auto expect = [&](const wchar_t* what, const wchar_t* token, bool needs_network) {
+    bool ok = fixed.find(token) != std::wstring::npos;
+    const wchar_t* verdict = ok ? L"PASS" : (needs_network && !network ? L"INFO" : L"FAIL");
+    if (!ok && (!needs_network || network)) ++failures;
+    wprintf(L"%ls  webview2: universal access from file URLs: %ls%ls\n", verdict, what,
+            ok || !needs_network || network ? L"" : L" (no network)");
+  };
+  expect(L"a cross-origin GET from the file origin passes CORS", L"real=ok200", true);
+  expect(L"with credentials", L"realCred=ok200", true);
+  expect(L"a preflighted PUT reaches the server", L"realPut=ok", true);
+  expect(L"the file origin's own resources still load", L"asset=ok200", false);
+  wprintf(L"INFO  cors (#784) a cross-origin response the Listener supplies: %ls\n",
+          fixed.find(L"xhrListener=ok") != std::wstring::npos ? L"passes" : L"blocked");
+
+  // A page of another origin (NavigateToString: an opaque origin) is untouched:
+  // still blocked, and its pauses continue (a no-cors request completes).
+  g_finished_target = g_finished.load() + 1;
+  std::string html = kCorsPage;
+  g_host->NavigateToString(std::wstring(html.begin(), html.end()));
+  if (Wait(30000, [] { return g_finished.load() >= g_finished_target.load(); })) {
+    Pump(500);
+    std::wstring other = RunCorsPhase(
+        L"corsOther",
+        L"[['opaque','" + r + L"/',{" + fresh + L"}],"
+        L"['opaqueNet','" + r + L"/',{mode:'no-cors'," + fresh + L"}]]",
+        40000);
+    wprintf(L"INFO  cors (#784) another origin, universal access on: %ls\n",
+            other.empty() ? L"(no result)" : other.c_str());
+    wprintf(L"INFO  cors (#784) another origin, Fetch paused: %ls\n",
+            TakeSeen(&g_fetch_seen).c_str());
+    bool blocked = other.find(L"opaque=blocked") != std::wstring::npos;
+    bool continued = other.find(L"opaqueNet=ok") != std::wstring::npos;
+    if (!blocked) ++failures;
+    wprintf(L"%ls  webview2: universal access from file URLs: another origin's request is "
+            L"still blocked\n", blocked ? L"PASS" : L"FAIL");
+    if (!continued && network) ++failures;
+    wprintf(L"%ls  webview2: universal access from file URLs: another origin's request "
+            L"continues unchanged%ls\n",
+            continued ? L"PASS" : (network ? L"FAIL" : L"INFO"),
+            continued || network ? L"" : L" (no network)");
+  } else {
+    ++failures;
+    wprintf(L"FAIL  webview2: universal access from file URLs: the other page did not load\n");
+  }
   g_host->CallDevTools(L"Fetch.disable", L"{}", kFetchCallbacks + 4);
   Pump(500);
+  return failures;
 }
 
 }  // namespace
@@ -571,7 +656,7 @@ int wmain(int argc, wchar_t** argv) {
     }
   }
 
-  CorsExperiment();
+  failures += CorsExperiment();
 
   g_host->Destroy();
   Pump(500);

@@ -79,6 +79,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -94,6 +95,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * One android.webkit.WebView on WebView2 (docs/webview.md, ADR 0041): its
@@ -141,6 +144,8 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
     private final WebViewDarkening mDarkening;
     private volatile WebView2Host mHost;
     private boolean mDestroyed;
+    /** FileOriginCors's Fetch interception is on (UI thread). */
+    private boolean mFileOriginCors;
 
     private volatile WebViewClient mClient = new WebViewClient();
     private volatile WebChromeClient mChrome;
@@ -482,6 +487,7 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         mHost.setSettings(s.getJavaScriptEnabled(), zoom, zoom, sDevTools, intercept,
                 s.getSafeBrowsingEnabled(), s.getUserAgentString());
         applyDarkening();
+        applyFileOriginCors();
         // Text zoom scales the text alone (PageScripts.textZoom), not the page.
         int textZoom = s.getTextZoom() > 0 ? s.getTextZoom() : 100;
         if (textZoom != mTextZoom) {
@@ -783,6 +789,111 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             }
             if (callback != null) callback.onReceiveValue(path);
         });
+    }
+
+    /**
+     * WebSettings.setAllowUniversalAccessFromFileURLs: FileOriginCors's interception on or off
+     * (Fetch.requestPaused is answered on the WebView thread, fileOriginPaused).
+     */
+    private void applyFileOriginCors() {
+        WebView2Host host = mHost;
+        boolean want = mSettings.getAllowUniversalAccessFromFileURLs();
+        if (host == null || want == mFileOriginCors) return;
+        mFileOriginCors = want;
+        if (want) {
+            host.listenDevTools("Fetch.requestPaused");
+            devTools("Fetch.enable", FileOriginCors.ENABLE_PARAMS, result -> {
+                if (result == null) {
+                    GesherWebView.log("universal access from file URLs: Fetch.enable failed");
+                }
+            });
+        } else {
+            devTools("Fetch.disable", "{}", null);
+        }
+    }
+
+    private static final Pattern REQUEST_ID =
+            Pattern.compile("\"requestId\"\\s*:\\s*\"([^\"\\\\]+)\"");
+
+    /**
+     * Fetch.requestPaused (FileOriginCors), on the WebView thread: always answered at once, so
+     * no request stays paused. A cross-origin preflight of the file origin is answered as
+     * allowed and its cross-origin responses get CORS headers allowing it; every other pause,
+     * and every pause after the setting is turned off, continues unchanged.
+     */
+    private void fileOriginPaused(String json) {
+        WebView2Host host = mHost;
+        if (host == null || json == null) return;
+        String method = "Fetch.continueRequest";
+        String params;
+        try {
+            JSONObject paused = new JSONObject(json);
+            String id = paused.getString("requestId");
+            params = new JSONObject().put("requestId", id).toString();
+            JSONObject request = paused.optJSONObject("request");
+            List<String[]> headers = headerPairs(
+                    request != null ? request.optJSONObject("headers") : null);
+            String url = request != null ? request.optString("url", null) : null;
+            if (request != null && mSettings.getAllowUniversalAccessFromFileURLs()
+                    && !paused.has("responseErrorReason")
+                    && FileOriginCors.applies(FileUrls.ORIGIN,
+                            FileOriginCors.header(headers, "Origin"), url)) {
+                if (!paused.has("responseStatusCode")) {
+                    if ("OPTIONS".equals(request.optString("method"))) {
+                        method = "Fetch.fulfillRequest";
+                        params = new JSONObject().put("requestId", id).put("responseCode", 204)
+                                .put("responseHeaders", headerArray(
+                                        FileOriginCors.preflightHeaders(FileUrls.ORIGIN, headers)))
+                                .toString();
+                    }
+                } else {
+                    JSONObject reply = new JSONObject().put("requestId", id)
+                            .put("responseCode", paused.getInt("responseStatusCode"))
+                            .put("responseHeaders", headerArray(FileOriginCors.responseHeaders(
+                                    FileUrls.ORIGIN,
+                                    headerPairs(paused.optJSONArray("responseHeaders")))));
+                    String phrase = paused.optString("responseStatusText", "");
+                    if (!phrase.isEmpty()) reply.put("responsePhrase", phrase);
+                    method = "Fetch.continueResponse";
+                    params = reply.toString();
+                }
+            }
+        } catch (Exception e) {
+            // Still continue it: a pause left unanswered would hang the request.
+            Matcher m = REQUEST_ID.matcher(json);
+            if (!m.find()) return;
+            method = "Fetch.continueRequest";
+            params = "{\"requestId\":" + JSONObject.quote(m.group(1)) + "}";
+        }
+        host.callDevTools(method, params, 0);
+    }
+
+    /** The protocol's request headers ({"Name": "value", ...}) as name/value pairs. */
+    private static List<String[]> headerPairs(JSONObject headers) {
+        List<String[]> out = new ArrayList<>();
+        if (headers == null) return out;
+        for (Iterator<String> it = headers.keys(); it.hasNext(); ) {
+            String name = it.next();
+            out.add(new String[] {name, headers.optString(name, "")});
+        }
+        return out;
+    }
+
+    /** The protocol's response headers ([{"name", "value"}, ...]) as name/value pairs. */
+    private static List<String[]> headerPairs(JSONArray headers) {
+        List<String[]> out = new ArrayList<>();
+        if (headers == null) return out;
+        for (int i = 0; i < headers.length(); i++) {
+            JSONObject h = headers.optJSONObject(i);
+            if (h != null) out.add(new String[] {h.optString("name", ""), h.optString("value", "")});
+        }
+        return out;
+    }
+
+    private static JSONArray headerArray(List<String[]> headers) throws Exception {
+        JSONArray out = new JSONArray();
+        for (String[] h : headers) out.put(new JSONObject().put("name", h[0]).put("value", h[1]));
+        return out;
     }
 
     private void applyDarkening() {
@@ -2085,6 +2196,11 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
         if (TRACE_NAVIGATION && type == WebView2Host.EVENT_PAGE_FINISHED) {
             traceNavigation("event=finished http=" + id + " status=" + arg
                     + " handed=" + number(b) + " retire-requested=" + (arg != 14));
+        }
+        if (type == WebView2Host.EVENT_DEVTOOLS_EVENT && "Fetch.requestPaused".equals(a)) {
+            // Answered here, not through the UI thread, which may be busy or waiting.
+            fileOriginPaused(b);
+            return;
         }
         if (type == WebView2Host.EVENT_PARKED) {
             CountDownLatch parked = mParked;
