@@ -4021,7 +4021,7 @@ DWORD AdminIdentityRetirementProbe() {
     disabled.PrivilegeCount = 1;
     Require(LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &disabled.Privileges[0].Luid),
         "admin-probe-debug-luid");
-    const auto debug_attributes = [&disabled](const std::vector<BYTE>& snapshot) {
+    const auto debug_attributes = [&disabled](const std::vector<BYTE>& snapshot) -> DWORD {
       const auto* privileges = reinterpret_cast<const TOKEN_PRIVILEGES*>(snapshot.data());
       for (DWORD i = 0; i < privileges->PrivilegeCount; ++i) {
         const auto& privilege = privileges->Privileges[i];
