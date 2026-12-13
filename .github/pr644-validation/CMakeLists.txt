@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(gesher_pr644_launcher LANGUAGES C CXX RC)
 
-# Diagnostic branch only: build the unchanged production target with the same
+# Diagnostic branch only: build the unchanged production targets with the same
 # compiler, global definitions and options, without configuring unrelated AOSP.
 get_filename_component(GESHER_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(CMAKE_CXX_STANDARD 20)
@@ -17,6 +17,9 @@ add_compile_definitions(
 add_compile_options(-mno-ms-bitfields -fno-exceptions
   $<$<COMPILE_LANGUAGE:CXX>:-fsized-deallocation>)
 add_link_options(-static -s)
+
+# Use the complete production authority target and its Win32 dependencies.
+add_subdirectory("${GESHER_ROOT}/compat/usb_storage" authority)
 
 # The standalone Win32 launcher target from cmake/aosp/shell.cmake. Its only
 # generated input embeds the repository icon, with the same resolved path as

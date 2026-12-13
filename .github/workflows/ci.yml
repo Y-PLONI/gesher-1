@@ -147,12 +147,23 @@ jobs:
   # Both launch modes require a fresh machine: never delete or reuse a prior
   # profile to make the observer-free safety precondition pass.
   windows-protected-launch-unobserved:
+    name: ${{ matrix.check_name }} (${{ matrix.os }})
     needs: [plan, source-identity]
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'windows-protected-launch-unobserved') }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
+        mode: [launch, admin-retirement]
+        include:
+          - mode: launch
+            check_name: windows-protected-launch-unobserved
+            arguments: --scm-profile-control
+            artifact: protected-launch-unobserved-native
+          - mode: admin-retirement
+            check_name: windows-admin-identity-retirement
+            arguments: --admin-identity-retirement-probe
+            artifact: admin-identity-retirement-native
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
@@ -161,7 +172,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Actual protected runtime launch without a diagnostic observer
+      - name: Actual protected runtime ${{ matrix.mode }}
         if: ${{ !cancelled() }}
         timeout-minutes: 3
         shell: cmd
@@ -189,16 +200,16 @@ jobs:
             exit /b 1
           )
           python -c "from datetime import datetime, timezone; print('Protected launch: fixture-start-utc=' + datetime.now(timezone.utc).isoformat(timespec='microseconds'))" >> usb-protected-launch.log 2>&1
-          usb_protected_launch_test.exe --scm-profile-control >> usb-protected-launch.log 2>&1
+          usb_protected_launch_test.exe ${{ matrix.arguments }} >> usb-protected-launch.log 2>&1
           set "GESHER_PROTECTED_LAUNCH_NATIVE_EXIT=%errorlevel%"
           >> usb-protected-launch.log echo Protected launch native exit: %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
           type usb-protected-launch.log
           exit /b %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
-      - name: Preserve observer-free protected launch evidence
+      - name: Preserve native ${{ matrix.mode }} evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: protected-launch-unobserved-native-${{ matrix.os }}
+          name: ${{ matrix.artifact }}-${{ matrix.os }}
           path: usb-protected-launch.log
           if-no-files-found: error
 

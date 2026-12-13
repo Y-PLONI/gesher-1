@@ -28,7 +28,7 @@ jobs:
     - name: Build the pinned production compiler overlay
       id: compiler
       run: python3 tools/toolchain/prepare_pthread_cancel.py build
-    - name: Build only the production desktop launcher target
+    - name: Build the production launcher and authority targets
       env:
         LLVM_MINGW: ${{ steps.compiler.outputs.compiler_root }}
         GESHER_PTHREAD_CANCEL_RECEIPT: ${{ steps.compiler.outputs.receipt }}
@@ -39,9 +39,9 @@ jobs:
         cmake -S .github/pr644-validation -B out-launcher -G Ninja \
           -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/toolchain-llvm-mingw.cmake" \
           -DLLVM_MINGW="$LLVM_MINGW" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-        cmake --build out-launcher --target gesher-launch --parallel 4
+        cmake --build out-launcher --target gesher-launch gesher-usb-authority --parallel 4
         mkdir fast-launcher
-        cp out-launcher/gesher-launch.exe fast-launcher/
+        cp out-launcher/gesher-launch.exe out-launcher/gesher-usb-authority.exe fast-launcher/
         cp "$GESHER_PTHREAD_CANCEL_RECEIPT" fast-launcher/compiler-receipt.json
         cp out-launcher/compile_commands.json fast-launcher/
         python3 - <<'PYCODE'
@@ -50,6 +50,7 @@ jobs:
         sha=lambda n:hashlib.sha256((p/n).read_bytes()).hexdigest()
         record={'source':os.environ['GITHUB_SHA'],'run':os.environ['GITHUB_RUN_ID'],
                 'launcher_sha256':sha('gesher-launch.exe'),
+                'authority_sha256':sha('gesher-usb-authority.exe'),
                 'compiler_receipt_sha256':sha('compiler-receipt.json')}
         (p/'candidate.json').write_text(json.dumps(record,indent=2)+'\n')
         print(json.dumps(record))
@@ -130,6 +131,54 @@ jobs:
         name: protected-launch-unobserved-native-${{ matrix.os }}
         path: usb-protected-launch.log
         if-no-files-found: error
+  admin-identity-retirement:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - windows-2022
+        - windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: ilammy/msvc-dev-cmd@v1
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Verify unchanged reused source closure
+      shell: pwsh
+      run: |-
+        python .github/pr644-validation/reuse.py --check-source
+        if ($LASTEXITCODE -ne 0) { throw "Candidate source scope failed" }
+    - name: Actual live identity retirement by the elevated installer
+      if: ${{ !cancelled() }}
+      timeout-minutes: 3
+      shell: cmd
+      run: |
+        cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_protected_launch_test.cc tests\native\usb_scm_profile_control.cc tests\native\usb_lowbox_iat_trace.cc compat\binder\protected_file_transfer.cc compat\binder\protected_shared_memory.cc compat\binder\protected_peers.cc compat\usb_storage\protected_identity.cc compat\usb_storage\authority_launch.cc compat\framework\app_container.cc /Fe:usb_protected_launch_test.exe advapi32.lib userenv.lib wtsapi32.lib user32.lib ole32.lib shell32.lib uuid.lib > identity-retirement.log 2>&1
+        set "GESHER_PROTECTED_LAUNCH_COMPILE_EXIT=%errorlevel%"
+        >> identity-retirement.log echo Protected launch compiler exit: %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+        if not "%GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%"=="0" (
+          type identity-retirement.log
+          exit /b %GESHER_PROTECTED_LAUNCH_COMPILE_EXIT%
+        )
+        python -c "from datetime import datetime, timezone; print('Admin identity retirement: fixture-start-utc=' + datetime.now(timezone.utc).isoformat(timespec='microseconds'))" >> identity-retirement.log 2>&1
+        usb_protected_launch_test.exe --admin-identity-retirement-probe >> identity-retirement.log 2>&1
+        set "GESHER_PROTECTED_LAUNCH_NATIVE_EXIT=%errorlevel%"
+        >> identity-retirement.log echo Protected launch native exit: %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+        type identity-retirement.log
+        exit /b %GESHER_PROTECTED_LAUNCH_NATIVE_EXIT%
+    - name: Preserve native retirement evidence
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: admin-identity-retirement-${{ matrix.os }}
+        path: identity-retirement.log
+        if-no-files-found: error
   package-validation:
     runs-on: windows-2022
     timeout-minutes: 60
@@ -195,32 +244,37 @@ jobs:
           }
         }
         'Machine WebView2 runtime verified for the protected service account' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-    - name: Wait for this candidate launcher build
+    - name: Wait for this candidate launcher and authority build
       shell: pwsh
       run: |-
         python tools/ci/wait_for_job.py --job rebuild-launcher --timeout 900 --interval 10
-        if ($LASTEXITCODE -ne 0) { throw "Candidate launcher build failed" }
+        if ($LASTEXITCODE -ne 0) { throw "Candidate launcher or authority build failed" }
     - uses: actions/download-artifact@v4
       with:
         name: pr644-candidate-launcher
         path: fast-launcher
-    - name: Verify and substitute the freshly built launcher
+    - name: Verify and substitute the freshly built launcher and authority
       shell: pwsh
       run: |
         $candidate = Get-Content -Raw fast-launcher/candidate.json | ConvertFrom-Json
         $actual = (Get-FileHash fast-launcher/gesher-launch.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        $authority = (Get-FileHash fast-launcher/gesher-usb-authority.exe -Algorithm SHA256).Hash.ToLowerInvariant()
         $compiler = (Get-FileHash fast-launcher/compiler-receipt.json -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($candidate.source -cne $env:GITHUB_SHA -or $candidate.run -cne $env:GITHUB_RUN_ID -or
-            $candidate.launcher_sha256 -cne $actual -or $candidate.compiler_receipt_sha256 -cne $compiler) {
-          throw 'Candidate launcher source, run or byte identity differs'
+            $candidate.launcher_sha256 -cne $actual -or $candidate.authority_sha256 -cne $authority -or
+            $candidate.compiler_receipt_sha256 -cne $compiler) {
+          throw 'Candidate launcher or authority source, run or byte identity differs'
         }
         $previous = (Get-FileHash dist/gesher-launch.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        $previousAuthority = (Get-FileHash dist/gesher-usb-authority.exe -Algorithm SHA256).Hash.ToLowerInvariant()
         Copy-Item fast-launcher/gesher-launch.exe dist/gesher-launch.exe -Force
+        Copy-Item fast-launcher/gesher-usb-authority.exe dist/gesher-usb-authority.exe -Force
         New-Item -ItemType Directory out -Force | Out-Null
         $reused = (Get-Content -Raw .github/pr644-validation/suppliers.json | ConvertFrom-Json).checkout_sha
         @{ source=$env:GITHUB_SHA; reused_source=$reused;
-           previous_launcher=$previous; candidate_launcher=$actual } |
-          ConvertTo-Json | Set-Content out/launcher-replacement.json
+           previous_launcher=$previous; candidate_launcher=$actual;
+           previous_authority=$previousAuthority; candidate_authority=$authority } |
+          ConvertTo-Json | Set-Content out/native-replacements.json
     - name: Build installer
       id: build_installer
       shell: pwsh
@@ -383,6 +437,7 @@ jobs:
     needs:
     - rebuild-launcher
     - native-token
+    - admin-identity-retirement
     - package-validation
     if: ${{ always() }}
     steps:

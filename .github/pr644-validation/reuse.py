@@ -2,7 +2,7 @@
 
 This does not issue a current-source production supplier receipt. It records
 both sources, verifies the old artifact bytes and successful producers, and
-rejects source changes outside the freshly rebuilt launcher and installer
+rejects source changes outside the freshly rebuilt launcher, authority and installer
 and their executed validation fixtures.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG = json.loads((Path(__file__).parent / "suppliers.json").read_text())
 REBUILT = {
     "compat/shell/gesher_launch.cc",
+    "compat/usb_storage/protected_identity.cc",
+    "tests/native/usb_protected_launch_test.cc",
     "tools/test_portable_launcher.py",
     "tests/portable/PortableLauncherHost.cc.in",
     "tools/package/gesher.iss",
@@ -119,7 +121,7 @@ def verify_reused_runtime():
 
     The regular same-run verifier remains unchanged. This diagnostic lane
     authenticates that verifier's successful original step and its immutable
-    runtime bytes before replacing only the separately rebuilt launcher.
+    runtime bytes before replacing the separately rebuilt launcher and authority.
     """
     directory = ROOT / "dist"
     record = json.loads((directory / "web3-production-role.json").read_text(encoding="utf-8"))
