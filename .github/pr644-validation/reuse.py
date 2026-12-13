@@ -75,14 +75,18 @@ def fetch_artifact(item):
     require(producer["run_id"] == CONFIG["run_id"] and producer["run_attempt"] == CONFIG["run_attempt"] and
             producer["name"] == item["producer_name"] and producer["status"] == "completed" and
             producer["conclusion"] == "success", "Supplier producer is not the pinned successful job")
-    logs = subprocess.check_output(["gh", "api", f"{prefix}/actions/jobs/{item['producer_id']}/logs"], cwd=ROOT)
+    # Raw log bytes are parsed here, never rendered in the terminal. The hosted
+    # CLI otherwise rejects ANSI bytes in successful producer build logs.
+    logs = subprocess.check_output(["gh", "api", "--allow-escape-sequences",
+                                    f"{prefix}/actions/jobs/{item['producer_id']}/logs"], cwd=ROOT)
     require(re.search(rb"(?m)^\S+ " + CONFIG["checkout_sha"].encode() + rb"\r?$", logs),
             "Producer checkout receipt missing: " + item["name"])
     destination = ROOT / "fast-inputs" / item["destination"]
     archive = ROOT / "fast-inputs" / (item["destination"] + ".zip")
     destination.mkdir(parents=True, exist_ok=False)
     with archive.open("wb") as output:
-        subprocess.run(["gh", "api", f"{prefix}/actions/artifacts/{item['id']}/zip"],
+        subprocess.run(["gh", "api", "--allow-escape-sequences",
+                        f"{prefix}/actions/artifacts/{item['id']}/zip"],
                        cwd=ROOT, stdout=output, check=True)
     require(archive.stat().st_size == item["size"] and "sha256:" + sha(archive) == item["digest"],
             "Downloaded artifact digest mismatch: " + item["name"])
