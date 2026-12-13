@@ -10,6 +10,7 @@ import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyNotYetValidException;
 import android.security.keystore.KeyProperties;
 import android.security.keystore.KeyProtection;
+import android.security.keystore.KeyStoreCryptoOperation;
 import android.security.keystore.UserAuthArgs;
 
 import java.io.DataInputStream;
@@ -49,6 +50,17 @@ import static android.security.keystore.KeyProperties.*;
 /** In-process software operations for symmetric keys stored with an Android authorization. */
 final class AndroidKeyStoreSecretKeys {
     private AndroidKeyStoreSecretKeys() {}
+
+    private static final SecureRandom HANDLE_RANDOM = new SecureRandom();
+
+    /** A fresh non-zero operation handle so a CryptoObject's getOpId() works (ADR 0099). */
+    static long newHandle() {
+        long h;
+        do {
+            h = HANDLE_RANDOM.nextLong();
+        } while (h == 0);
+        return h;
+    }
 
     private static final String[] HMAC_ALGORITHMS = {
         KEY_ALGORITHM_HMAC_SHA1, KEY_ALGORITHM_HMAC_SHA224, KEY_ALGORITHM_HMAC_SHA256,
@@ -155,6 +167,18 @@ final class AndroidKeyStoreSecretKeys {
     static void checkUserAuthentication(UserAuthArgs auth) {
         if (!auth.isUserAuthenticationRequired()) return;
         int type = auth.getUserAuthenticationType();
+        // ADR 0099: when this process's AndroidKeyStore is TPM-wrapped, Gesher honors a
+        // key bound to a STRONG biometric and/or the device credential. Windows Hello
+        // (ADR 0091) provides both authenticators, the key material is hardware-protected
+        // under the TPM-held master key, and the app's own BiometricPrompt enforces the
+        // authentication, so the key is created instead of refused. A binding Gesher still
+        // cannot provide (a specific secure user id) falls through to the refusals below.
+        if (AndroidKeyStore.isHardwareBacked()
+                && auth.getBoundToSpecificSecureUserId() == 0
+                && type != 0
+                && (type & ~(AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)) == 0) {
+            return;
+        }
         if (type == (AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)) {
             if (auth.getBoundToSpecificSecureUserId() != 0) {
                 throw new IllegalStateException("The Gesher software keystore cannot bind a key to"
@@ -542,7 +566,10 @@ final class AndroidKeyStoreSecretKeys {
         }
     }
 
-    public abstract static class AesCipher extends CipherSpi {
+    public abstract static class AesCipher extends CipherSpi implements KeyStoreCryptoOperation {
+        private final long operationHandle = newHandle();
+        @Override public long getOperationHandle() { return operationHandle; }
+
         private final String mode;
         private final String padding;
         private Cipher delegate;
@@ -773,7 +800,10 @@ final class AndroidKeyStoreSecretKeys {
         public Gcm() { super(BLOCK_MODE_GCM, ENCRYPTION_PADDING_NONE); }
     }
 
-    public abstract static class Hmac extends MacSpi {
+    public abstract static class Hmac extends MacSpi implements KeyStoreCryptoOperation {
+        private final long operationHandle = newHandle();
+        @Override public long getOperationHandle() { return operationHandle; }
+
         private final String algorithm;
         private final String digest;
         private final int length;
