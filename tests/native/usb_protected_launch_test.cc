@@ -3953,7 +3953,7 @@ DWORD AdminIdentityRetirementProbe() {
   };
   try {
     HANDLE raw = nullptr;
-    Require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &raw),
+    Require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_DUPLICATE, &raw),
         "admin-probe-caller-token");
     caller.reset(raw);
     const auto user = User(caller.get());
@@ -4046,12 +4046,54 @@ DWORD AdminIdentityRetirementProbe() {
         "admin-probe-debug-disabled", ERROR_INVALID_DATA);
     std::printf("Admin identity retirement: caller=%ls elevated=%lu debug_incoming=0x%lx debug_measured=0x%lx\n",
         SidText(const_cast<BYTE*>(user.data())).c_str(), elevation.TokenIsElevated, incoming_debug, measured_debug);
-    // Observe the exact production pin without changing its access or caller.
-    observed_process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-        FALSE, state.dwProcessId));
-    const DWORD pin_error = observed_process ? ERROR_SUCCESS : GetLastError();
-    std::printf("Admin identity retirement: preflight_process_access=0x%lx win32=%lu\n",
-        static_cast<unsigned long>(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE), pin_error);
+    constexpr DWORD process_access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    {
+      const Handle ordinary_pin(OpenProcess(process_access, FALSE, state.dwProcessId));
+      const DWORD pin_error = ordinary_pin ? ERROR_SUCCESS : GetLastError();
+      std::printf("Admin identity retirement: preflight_process_access=0x%lx win32=%lu\n", process_access, pin_error);
+    }
+    // Independently retain this exact process for exit verification and cleanup.
+    // This observation token is discarded before the measured production call.
+    {
+      raw = nullptr;
+      Require(DuplicateTokenEx(caller.get(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE,
+          nullptr, SecurityImpersonation, TokenImpersonation, &raw), "admin-probe-observer-token");
+      const Handle observer(raw);
+      TOKEN_PRIVILEGES enabled = disabled;
+      enabled.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+      SetLastError(ERROR_SUCCESS);
+      Require(AdjustTokenPrivileges(observer.get(), FALSE, &enabled, 0, nullptr, nullptr) &&
+          GetLastError() == ERROR_SUCCESS, "admin-probe-observer-privilege");
+      Require(SetThreadToken(nullptr, observer.get()), "admin-probe-bind-observer");
+      const HANDLE opened = OpenProcess(process_access, FALSE, state.dwProcessId);
+      const DWORD opened_error = opened ? ERROR_SUCCESS : GetLastError();
+      if (!RevertToSelf()) std::abort();
+      observed_process.reset(opened);
+      std::printf("Admin identity retirement: observer_process_access=0x%lx win32=%lu\n", process_access, opened_error);
+      Check(opened_error, "admin-probe-observe-exact-process");
+    }
+    wchar_t actual_image[32768]{};
+    DWORD actual_size = static_cast<DWORD>(std::size(actual_image));
+    Require(QueryFullProcessImageNameW(observed_process.get(), 0, actual_image, &actual_size) &&
+        CompareStringOrdinal(actual_image, static_cast<int>(actual_size), image.c_str(),
+            static_cast<int>(image.size()), TRUE) == CSTR_EQUAL,
+        "admin-probe-observed-image", ERROR_ACCESS_DENIED);
+    FILETIME birth{}, exited{}, kernel{}, user_time{};
+    Require(GetProcessTimes(observed_process.get(), &birth, &exited, &kernel, &user_time) &&
+        (birth.dwLowDateTime || birth.dwHighDateTime), "admin-probe-observed-birth", ERROR_INVALID_DATA);
+    SERVICE_STATUS_PROCESS pinned{};
+    Check(query(service.get(), &pinned), "admin-probe-recheck-observed-service");
+    Require(pinned.dwCurrentState == SERVICE_RUNNING && pinned.dwProcessId == state.dwProcessId &&
+        WaitForSingleObject(observed_process.get(), 0) == WAIT_TIMEOUT,
+        "admin-probe-observed-live-identity", ERROR_PROCESS_ABORTED);
+    Require(CaptureAuthorityPrivilegeBytes(caller.get()) == measured_privileges,
+        "admin-probe-observer-preserved-privileges", ERROR_INVALID_DATA);
+    raw = nullptr;
+    const BOOL observer_bound = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &raw);
+    const DWORD observer_context_error = observer_bound ? ERROR_SUCCESS : GetLastError();
+    const Handle observer_context(raw);
+    Require(!observer_bound && observer_context_error == ERROR_NO_TOKEN,
+        "admin-probe-observer-preserved-context", ERROR_ACCESS_DENIED);
     result = storage::UninstallRuntimeIdentityService(image);
     std::printf("Admin identity retirement: production_uninstall_win32=%lu\n", result);
     state = {};
@@ -4068,10 +4110,8 @@ DWORD AdminIdentityRetirementProbe() {
     Check(result, "admin-probe-production-uninstall");
     Check(after_query, "admin-probe-query-retired-service");
     Require(state.dwCurrentState == SERVICE_STOPPED, "admin-probe-production-left-running", ERROR_BUSY);
-    if (observed_process) {
-      holder_exit_verified = WaitForSingleObject(observed_process.get(), 0) == WAIT_OBJECT_0;
-      Require(holder_exit_verified, "admin-probe-production-left-process", ERROR_PROCESS_ABORTED);
-    }
+    holder_exit_verified = WaitForSingleObject(observed_process.get(), 0) == WAIT_OBJECT_0;
+    Require(holder_exit_verified, "admin-probe-production-left-process", ERROR_PROCESS_ABORTED);
     const Service remaining(OpenServiceW(manager.get(), storage::kRuntimeIdentityService, SERVICE_QUERY_STATUS));
     const DWORD remaining_error = remaining ? ERROR_SUCCESS : GetLastError();
     Require(!remaining && (remaining_error == ERROR_SERVICE_MARKED_FOR_DELETE ||
