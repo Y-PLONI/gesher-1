@@ -2979,9 +2979,15 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path $entry.Key) | Out-Null
             [IO.File]::WriteAllText($entry.Key, $entry.Value, [Text.UTF8Encoding]::new($false))
           }
-          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          $upgradeLog = Join-Path $PWD 'out/installed-private-device/gesher-standard-upgrade.log'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $upgradeLog) | Out-Null
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$upgradeLog`"" -Wait -PassThru
           $problems = @()
-          if ($p.ExitCode -ne 0) { $problems += "Setup exit $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) {
+            Write-Host "Upgrade installer log: $upgradeLog"
+            Get-Content -LiteralPath $upgradeLog -Tail 120 -ErrorAction SilentlyContinue | Out-Host
+            $problems += "Setup exit $($p.ExitCode)"
+          }
           if ($holder.HasExited) { $problems += 'Setup closed the process that had gesher_shellext.dll loaded' }
           if (-not (Test-Path "$app\gesher_shellext.dll")) { $problems += 'no gesher_shellext.dll after the update' }
           if (-not (Get-ChildItem "$app\gesher_shellext.*.old" -ErrorAction SilentlyContinue)) { $problems += 'the loaded copy was not moved aside' }

@@ -665,7 +665,6 @@ begin
   if FileExists(Launcher) then
     Exec(ExpandConstant('{cmd}'), '/d /c ""' + Launcher + '" shutdown"', '', SW_HIDE,
       ewWaitUntilTerminated, Code);
-  MoveShellExtAside();
   if not IsPortableInstall() then
   begin
     ExtractTemporaryFile('protected-runtime-setup.exe');
@@ -690,6 +689,7 @@ begin
       Exit;
     end;
   end;
+  MoveShellExtAside();
   Result := '';
 end;
 
