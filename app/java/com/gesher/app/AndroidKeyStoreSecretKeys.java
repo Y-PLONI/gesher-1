@@ -152,11 +152,10 @@ final class AndroidKeyStoreSecretKeys {
     }
 
     /**
-     * User authentication, as Android's KeyStore2ParameterUtils.addUserAuthArgs decides it on
-     * a device without enrolled biometrics and without a secure lock screen (gatekeeper's root
-     * secure user id 0), which is what Gesher reports: no biometric authenticator (ADR 0091)
-     * and {@code KeyguardManager.isDeviceSecure() == false}. Gesher's software keystore
-     * cannot bind a key to an authentication either, so no key requiring one is created:
+     * User authentication remains unsupported by Gesher's software key operations.
+     * Windows Hello can confirm a device credential and the store can be encrypted at
+     * rest, but neither binds an authorization to each operation. No key requiring
+     * authentication is created or imported:
      * a key usable without the authentication would claim a protection that does not exist.
      * KeyGenerator and KeyPairGenerator initialization wrap the exception in an
      * InvalidAlgorithmParameterException, KeyStore.setEntry in a KeyStoreException, as
@@ -167,18 +166,6 @@ final class AndroidKeyStoreSecretKeys {
     static void checkUserAuthentication(UserAuthArgs auth) {
         if (!auth.isUserAuthenticationRequired()) return;
         int type = auth.getUserAuthenticationType();
-        // ADR 0099: when this process's AndroidKeyStore is TPM-wrapped, Gesher honors a
-        // key bound to a STRONG biometric and/or the device credential. Windows Hello
-        // (ADR 0091) provides both authenticators, the key material is hardware-protected
-        // under the TPM-held master key, and the app's own BiometricPrompt enforces the
-        // authentication, so the key is created instead of refused. A binding Gesher still
-        // cannot provide (a specific secure user id) falls through to the refusals below.
-        if (AndroidKeyStore.isHardwareBacked()
-                && auth.getBoundToSpecificSecureUserId() == 0
-                && type != 0
-                && (type & ~(AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)) == 0) {
-            return;
-        }
         if (type == (AUTH_BIOMETRIC_STRONG | AUTH_DEVICE_CREDENTIAL)) {
             if (auth.getBoundToSpecificSecureUserId() != 0) {
                 throw new IllegalStateException("The Gesher software keystore cannot bind a key to"
