@@ -3470,6 +3470,14 @@ jobs:
           & ./dist/storage_policy_host_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: NFC reader mode over PC/SC host contracts
+        if: matrix.shard == 'native'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & ./dist/nfc_reader_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Verify and assemble framework artifact
         shell: pwsh
         run: |
