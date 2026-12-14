@@ -124,6 +124,7 @@ public final class AuthService extends IAuthService.Default {
     private Session mSession;         // guarded by mLock: the prompt being shown
     private long mLockoutUntil;       // guarded by mLock: now(), 0 = none
     private int mReaderFailedAttempts;  // guarded by mLock: across requests and both APIs
+    private final List<Runnable> mReaderLockoutListeners = new ArrayList<>();
     /** One recorded authentication: who confirmed, when, and what it satisfies. */
     private static final class AuthToken {
         final long id;
@@ -291,14 +292,18 @@ public final class AuthService extends IAuthService.Default {
     }
 
     /**
-     * A match through FingerprintManager (FingerprintService): the same reader, so the same
-     * record of the last authentication as a prompt's match.
+     * A match on either API: records its time only while the shared reader is usable.
+     * Returns false for a result arriving during timed lockout.
      */
-    void noteFingerprintVerified(int userId, String packageName) {
+    boolean recordReaderVerified(int userId, String packageName) {
         synchronized (mLock) {
+            // A result from a request already running when lockout began cannot lift it.
+            if (lockedOutLocked()) return false;
             mLockoutUntil = 0;
+            mReaderFailedAttempts = 0;
             mLastFingerprintToken = new AuthToken(mNextTokenId++, userId, packageName,
                     fingerprintStrength(), now());
+            return true;
         }
     }
 
@@ -566,28 +571,29 @@ public final class AuthService extends IAuthService.Default {
         synchronized (mLock) {
             if (mSession != session || !session.fingerprint) return;
         }
-        recordReaderFailedAttempt();
         try {
             session.receiver.onAuthenticationFailed();
         } catch (RemoteException e) {
             SystemServer.log("auth: client gone before a failed attempt: " + e);
         }
+        recordReaderFailedAttempt();
     }
 
     private void fingerprintResult(Session session, int result) {
+        synchronized (mLock) {
+            if (mSession != session || !session.fingerprint) return;
+        }
+        if (result == WindowsFingerprintBackend.LOCKOUT || readerLockedOut()
+                || (result == WindowsFingerprintBackend.VERIFIED
+                        && !recordReaderVerified(session.userId,
+                                session.fingerprintRequest.packageName))) {
+            recordReaderLockout();
+            return;
+        }
         boolean toCredential = result == WindowsFingerprintBackend.USE_CREDENTIAL
                 && session.fingerprintRequest.credentialAllowed;
         synchronized (mLock) {
             if (mSession != session || !session.fingerprint) return;  // ended or switched
-            if (result == WindowsFingerprintBackend.VERIFIED) {
-                mLockoutUntil = 0;
-                mReaderFailedAttempts = 0;
-                mLastFingerprintToken = new AuthToken(mNextTokenId++, session.userId,
-                        session.fingerprintRequest.packageName, fingerprintStrength(), now());
-            }
-            if (result == WindowsFingerprintBackend.LOCKOUT) {
-                lockOutLocked();
-            }
             if (toCredential) {
                 session.fingerprint = false;
                 session.verification = null;
@@ -661,38 +667,56 @@ public final class AuthService extends IAuthService.Default {
         return lockedOut();
     }
 
+    /** Register at service construction; callbacks run on the shared Host.post thread. */
+    void addReaderLockoutListener(Runnable listener) {
+        synchronized (mLock) {
+            mReaderLockoutListeners.add(java.util.Objects.requireNonNull(listener));
+        }
+    }
+
     /** A failed match on either API; locks the reader out once the threshold is reached. */
     void recordReaderFailedAttempt() {
+        boolean lockout = false;
         synchronized (mLock) {
             if (lockedOutLocked()) {
                 return;
             }
             if (++mReaderFailedAttempts >= MAX_FAILED_ATTEMPTS) {
                 lockOutLocked();
+                lockout = true;
             }
         }
-    }
-
-    /** A successful match on either API; clears the shared attempt count and lockout. */
-    void recordReaderVerified() {
-        synchronized (mLock) {
-            mReaderFailedAttempts = 0;
-            mLockoutUntil = 0;
-        }
+        if (lockout) finishReaderLockout();
     }
 
     /** The reader reported a lockout within one session; start the shared timed lockout. */
     void recordReaderLockout() {
         synchronized (mLock) {
-            lockOutLocked();
+            // A second result for the same lockout must not move its deadline.
+            if (!lockedOutLocked()) lockOutLocked();
         }
+        finishReaderLockout();
+    }
+
+    /** Ends active reader requests on both APIs before another queued result is processed. */
+    private void finishReaderLockout() {
+        Session session = null;
+        List<Runnable> listeners;
+        synchronized (mLock) {
+            if (mSession != null && mSession.fingerprint) {
+                session = mSession;
+                mSession = null;
+            }
+            listeners = new ArrayList<>(mReaderLockoutListeners);
+        }
+        // Neither cancellation nor a call into the other service holds this service's lock.
+        if (session != null) end(session, BiometricConstants.BIOMETRIC_ERROR_LOCKOUT);
+        for (Runnable listener : listeners) listener.run();
     }
 
     /**
-     * The clock auth times are recorded on (ADR 0099 phase 2): elapsedRealtime, the
-     * system-wide monotonic clock AOSP's getLastAuthenticationTime returns — not nanoTime,
-     * whose origin is per-JVM and meaningless across processes. The keystore runs in the
-     * app's process and compares against this same clock.
+     * The monotonic clock AOSP's getLastAuthenticationTime returns. These times record
+     * ordinary confirmations; they do not authorize use of a keystore operation.
      */
     private static long now() {
         return SystemClock.elapsedRealtime();
