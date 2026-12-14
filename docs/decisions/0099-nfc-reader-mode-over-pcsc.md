@@ -1,13 +1,14 @@
 # 0099: NFC reader mode over the PC's contactless smart-card reader (devices track)
 
 Status: proposed, 2026-12-14; revised the same day after a test on real hardware showed
-that reader names mislead and that transit cards present a T=0 ATR. Phase 1 (the PC/SC
-layer: reader classification, ISO-DEP and Calypso tag discovery, transceive over T=1 and
-T=0, host contracts and a manual probe) is implemented in `compat/devices/nfc/` and not
-yet linked into the runtime. Phases 2-4 (framework classes, the unprotected runtime, the
-protected-runtime broker) need a maintainer decision on the open questions below before
-they start. Until then `NfcAdapter.getDefaultAdapter` stays `null` and no
-`android.hardware.nfc*` feature is reported.
+that reader names mislead and that transit cards present a T=0 ATR; revised 2026-12-15 with
+phases 2 and 3 implemented on the `feature/nfc-reader-mode` branch, not yet built or run in
+CI (see "Verification"). Phase 1 (the PC/SC layer) is in `compat/devices/nfc/`; phase 2
+(framework classes, the unprotected runtime, foreground dispatch) and phase 3 (the
+protected-runtime broker) are linked into the runtime. The open questions below still need
+a maintainer decision; where the implementation had to choose, it says so ("Chosen pending
+the maintainer"). Without a reader counted as NFC, `NfcAdapter.getDefaultAdapter` stays
+`null` and no `android.hardware.nfc` is reported, as before.
 
 ## Context
 
@@ -156,9 +157,12 @@ back:
   Between two of the app's APDUs another client may still send commands (for example
   select another application), which can break a multi-APDU session such as a secure
   session; Windows ends a transaction that stays idle, so one transaction cannot span an
-  app's whole session. A card reset by another client surfaces as a lost tag. Which mode
-  the runtime uses, and when, is open question 6; discovery in exclusive mode retries every
-  100 ms without sending anything while another process holds the card.
+  app's whole session. A card reset by another client surfaces as a lost tag. Discovery in
+  exclusive mode retries every 100 ms without sending anything while another process holds
+  the card. *Chosen pending the maintainer (open question 6):* the runtime's sessions
+  connect exclusively first and, when that is refused with `SCARD_E_SHARING_VIOLATION`,
+  shared (`TagReader`'s `shared_fallback`); the tag then follows the shared rules. A card
+  someone holds exclusively refuses both, and is tried again 100 ms later.
 - **The card is reset when an exclusively held tag is released** (the app disables reader
   mode, its activity pauses, or it releases the tag), so a selected application or an
   authenticated secure session never outlives the app that set it up. Another app on the
@@ -195,6 +199,23 @@ this must not be widened).
   serial), transceive (serial, APDU) and its answer or error, presence, release. It never
   carries reader names chosen by the app, `SCardControl`, CLA `FF` APDUs or a raw
   `SCARDHANDLE`.
+- **As implemented:** `binder_wire.h` op `kNfc` (39, guests only) and
+  `binder_endpoint::OpenNfc`; `binderd.cc` `ServeNfc` (application role, one session per
+  process, at most 16) asks `capture_policy::Kind::kNfcStart`/`kNfcCheck`/`kNfcFinish`
+  (`kCameraReset`, sent when the policy channel closes, ends NFC sessions too) and relays to
+  the host as `desktop_media_wire::Kind::kNfc` (8) with `Check::kNfcStart`/`kNfcCheck`/
+  `kNfcFinish`. The authority's `LaunchDesktopMedia` accepts that kind only without
+  info-only, owner, label or volume controls, and gives the host, as its last argument, the
+  user's markings it reads from the desktop resources snapshot (`nfc-readers`, published
+  beside `camera-rear`), so neither the app nor the broker names a reader. The host
+  (`ServeBrokeredNfc`, `brokered_nfc.cc`) asks the policy before every command and every
+  50 ms while idle; a refusal ends the session and the card is released (reset when held
+  exclusively). On a developer device binderd, the desktop user's own process, serves the
+  session itself with `GESHER_NFC_READERS`. In system_server `ProtectedNfcPolicy` allows a
+  session for the uid's current installation while it holds `android.permission.NFC` and
+  the top resumed activity (`topResumedUid`) in the foreground Windows process
+  (`ownsForegroundProcess`). The cohost permission host routes non-microphone kinds to the
+  camera policy, which refuses the NFC kinds: NFC is unavailable there.
 
 ### Framework surface (phase 2)
 
@@ -232,6 +253,24 @@ Whether a Type A or Type B card is in the field is not portable PC/SC informatio
 of an ISO-DEP card does not say. Phase 2 therefore reports `IsoDep` without `NfcA`/`NfcB`
 rather than guessing; for a PC/SC Part 3 ISO-DEP card `getHistoricalBytes` returns the ATR's
 historical bytes, for a Calypso-form card `null` (open question 3).
+
+**As implemented (phase 2):** `NfcHost` (hidden) holds the per-activity reader-mode and
+foreground-dispatch state and polls only for the resumed activity that wants tags; after a
+tag is delivered it checks only that the card is present (`EXTRA_READER_PRESENCE_CHECK_DELAY`,
+Android's 125 ms when absent) and polls again once it left. Foreground dispatch is
+implemented now (phase 3 in the plan above): `enableForegroundDispatch` needs a resumed
+activity, ends when it pauses, and sends `ACTION_TECH_DISCOVERED` when a tech list matches,
+else `ACTION_TAG_DISCOVERED` when the filters accept it (or none was given), with
+`EXTRA_TAG` and `EXTRA_ID`; no NDEF message is ever found, so `ACTION_NDEF_DISCOVERED` is
+not sent. `isEnabled()` in an AppContainer app, which cannot ask the Smart Card service, is
+true whenever the adapter exists (the reader found at the device's start); a reader removed
+while such an app runs is noticed only when its session finds no reader.
+`ACTION_ADAPTER_STATE_CHANGED` is not broadcast yet. `IsoDep.setTimeout` is recorded for
+`getTimeout` (0 until set) and imposes no limit: PC/SC has no portable bound for one
+exchange, and the reader applies the card's own frame waiting time. The marking is the
+`nfc-readers` file in the desktop Gesher directory ("+NAME" / "-NAME" lines, exact PC/SC
+names, at most 16 entries and 4 KiB), passed by gesher-app as `GESHER_NFC_READERS`; there
+is no command or Control Center page to edit it yet, and no WinRT `Kind == Nfc` signal.
 
 ### Permissions, consent and lifecycle
 
@@ -298,7 +337,7 @@ historical bytes, for a Calypso-form card `null` (open question 3).
    Calypso tags, T=0 APDU transport, exclusive and shared connections); `tests/native/nfc_reader_test.cc` (CI native shard);
    `tests/native/nfc_reader_probe.cc` (manual developer tool; `--reader-is-nfc` stands in
    for the Control Center marking, `--shared` selects the shared mode).
-2. **Framework and unprotected runtime:** `compat/devices/nfc/nfc_jni.cc` (natives
+2. **Implemented, not yet CI-verified.** Framework and unprotected runtime: `compat/devices/nfc/nfc_jni.cc` (natives
    `nativeReaders`, `nativeStart`, `nativeNextTag`, `nativeTransceive`, `nativePresent`,
    `nativeRelease`, `nativeCancel`, registered from `devices_jni.cc`'s
    `register_gesher_devices`); add the sources to `framework_runtime` in
@@ -314,7 +353,7 @@ historical bytes, for a Calypso-form card `null` (open question 3).
    test-only Java backend; `PackageServiceQueriesTest` keeps `FEATURE_NFC` in its
    never-claimed list only when the probe finds no contactless reader (CI runners have
    none).
-3. **Protected runtime:** `binder_wire.h` opcode, `binder.cc` `OpenNfc`, `binderd.cc`
+3. **Implemented, not yet CI-verified.** Protected runtime: `binder_wire.h` opcode, `binder.cc` `OpenNfc`, `binderd.cc`
    `ServeNfc` (→ `ServeDesktopMedia`), `desktop_media_wire.h` `Kind::kNfc` and `Check`
    values, `desktop_media_host.cc` branch calling a new `ServeBrokeredNfc`
    (`compat/devices/nfc/brokered_nfc.cc`, `#ifdef GESHER_NFC_BROKER_HOST`),
@@ -345,6 +384,29 @@ shared mode exists. The probe's tag mode has not yet connected: in exclusive mod
 because the reader was in use, and its single shared-mode run stopped because no card was on
 the reader at that moment (`EMPTY`). Not yet verified: a connection to a real card and any
 transceive with one, the LLVM-MinGW build, anything in ART.
+
+Phases 2 and 3 (2026-12-15), what was run outside CI: `nfc_reader_test` 128/128 (the
+shared fallback added; forcing it off fails six checks) and `nfc_broker_test` 54/54 (both
+ends of the broker wire over a real Windows pipe, the host over the test's backend;
+starting without the policy's answer fails two checks, not re-asking it fails eight), both
+built with MSVC `/W4 /WX`; `nfc_jni.cc` compiled with MSVC against the JDK's `jni.h` and
+minimal stand-ins for the AOSP headers; the new Java classes and `NfcReaderModeContractTest`
+compiled with JDK 17 against minimal framework stubs, and the fixture run on a host JVM over
+those stubs: 44/44 (two mutations, polling for an activity that is not resumed and
+reporting a removed card as a plain `IOException`, each fail it). Not compiled with the
+project's LLVM-MinGW/AOSP build and not run: binderd, the media host, the authority,
+`services_zygote.cc`, `PackageManagerService`, `Services`, `ProtectedNfcPolicy`, the
+launchers, and every Java class on ART.
+
+On the laptop above, one `nfc_reader_probe --tag 3 --shared --reader-is-nfc ...` run (no
+SELECT) with the Calypso card present: the reader was `PRESENT|INUSE`; the shared connection
+succeeded over T=0 with a 19-byte ATR; the reader's GET DATA (`FF CA 00 00 00`) failed with
+`SCARD_E_COMM_DATA_LOST` (`0x8010002F`), so the tag was delivered with an empty id; the card
+was present, and was released without a reset. Whether that failed GET DATA affects the
+card's answers to the application's next APDUs is not known: a probe that skips GET DATA
+for Calypso-form ATRs has not been run. A reader that presents the card's own ATR rather
+than building a PC/SC Part 3 one may pass class `FF` to the card; skipping GET DATA for such
+tags (id empty, as now) may be the safer discovery and is for the maintainer to decide.
 
 ## Open questions for maintainers
 
