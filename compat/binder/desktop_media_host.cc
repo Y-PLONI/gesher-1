@@ -25,7 +25,7 @@ int wmain(int argc, wchar_t** argv) {
   const unsigned long nfc = static_cast<unsigned long>(Kind::kNfc);
   if (!number(argv[1], &kind) || ((kind < 1 || kind > 3) && kind != nfc) ||
       !number(argv[2], &info) || info > 1 || !number(argv[3], &owner) ||
-      std::wcslen(argv[4]) > (kind == nfc ? gesher::devices::nfc::kMaxMarkingsText : 120) ||
+      std::wcslen(argv[4]) > (kind == nfc ? gesher::devices::nfc::kMaxMarkingsText : size_t{120}) ||
       (kind == nfc && (info != 0 || owner != 0))) return ERROR_INVALID_PARAMETER;
   HANDLE data = GetStdHandle(STD_INPUT_HANDLE), policy = GetStdHandle(STD_OUTPUT_HANDLE);
   if (GetFileType(data) != FILE_TYPE_PIPE || GetFileType(policy) != FILE_TYPE_PIPE) return ERROR_INVALID_HANDLE;
