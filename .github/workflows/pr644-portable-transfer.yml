@@ -83,6 +83,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Portable transfer inventory and retained generation contracts
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $inventoryPowerShell = (Get-Command pwsh -ErrorAction Stop).Source
+          python tools/test_portable_transfer_inventory.py --powershell $inventoryPowerShell
+          if ($LASTEXITCODE -ne 0) { throw 'Portable transfer inventory contracts failed' }
       - name: Authenticate this candidate's actual native fixtures
         shell: pwsh
         run: |

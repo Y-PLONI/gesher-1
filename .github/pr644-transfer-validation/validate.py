@@ -24,6 +24,10 @@ PRODUCT_CHANGES = {
     "compat/usb_storage/private_data_migration.cc",
     "compat/usb_storage/portable_profile.inc",
     "tests/native/portable_data_archive_test.cc",
+    "tests/windows/shell/PortableTransferChecks.ps1",
+    "tests/windows/helpers/PortableTransferInventory.ps1",
+    "tools/test_portable_transfer_inventory.py",
+    ".github/workflows/ci.yml",
 }
 NATIVE_FILES = {
     "gesher-usb-authority.exe", "private_data_migration_test.exe",
@@ -31,6 +35,15 @@ NATIVE_FILES = {
     "private_system_view_acl_test.exe",
     "compiler-receipt.json", "compile_commands.json",
 }
+CI_INVENTORY_STEP = (
+    b"      - name: Portable transfer inventory and retained generation contracts\n"
+    b"        if: ${{ !cancelled() }}\n"
+    b"        shell: pwsh\n"
+    b"        run: |\n"
+    b"          $inventoryPowerShell = (Get-Command pwsh -ErrorAction Stop).Source\n"
+    b"          python tools/test_portable_transfer_inventory.py --powershell $inventoryPowerShell\n"
+    b"          if ($LASTEXITCODE -ne 0) { throw 'Portable transfer inventory contracts failed' }\n"
+)
 
 
 def require(value, message):
@@ -56,11 +69,24 @@ def current_identity():
             "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "workflow": os.environ["GITHUB_WORKFLOW"]}
 
 
+def verify_ci_change(candidate, original):
+    """Allow exactly the new host contract, preserving every supplier recipe."""
+    require(candidate.count(CI_INVENTORY_STEP) == 1 and
+            candidate.replace(CI_INVENTORY_STEP, b"", 1) == original,
+            "Canonical CI changed beyond the exact inventory contract step")
+    job = re.search(rb"(?ms)^  windows-host-contracts:\n.*?(?=^  [A-Za-z0-9_-]+:|\Z)", candidate)
+    require(job is not None and CI_INVENTORY_STEP in job.group(),
+            "Inventory contract is outside the existing Windows host matrix")
+
+
 def check_source():
     require(os.environ.get("GITHUB_REPOSITORY") == CONFIG["repository"] and
             os.environ.get("GITHUB_REPOSITORY_ID") == str(CONFIG["repository_id"]), "Wrong repository")
     require(git("rev-parse", "HEAD") == os.environ.get("GITHUB_SHA"), "Checkout is not this candidate")
     require(not git("diff", "--name-only", "HEAD"), "Tracked source changed after checkout")
+    original_ci = subprocess.check_output(
+        ["git", "show", CONFIG["checkout_sha"] + ":.github/workflows/ci.yml"], cwd=ROOT)
+    verify_ci_change((ROOT / ".github/workflows/ci.yml").read_bytes(), original_ci)
     changed = git("diff", "--name-only", CONFIG["checkout_sha"], "HEAD").splitlines()
     require("compat/usb_storage/private_data_migration.cc" in changed, "Candidate has no authority fix")
     for name in changed:
