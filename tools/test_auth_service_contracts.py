@@ -9,6 +9,8 @@ sensor-less AOSP answers with no backend, and, with isolated backend doubles,
 ordinary confirmation outcomes, refusal of unsupported key binding and Strong claims,
 cancellation, replacement, client death and callback ordering. No Windows/WinBio or
 hardware-backed authentication is exercised.
+WindowsFingerprint's Java ownership is also exercised with only its JNI methods replaced
+by declared blocking boundary doubles; its Session implementation is unchanged.
 Use --source-ref to run the contracts against another revision of the sources.
 """
 from __future__ import annotations
@@ -23,6 +25,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
+    "// PRODUCTION_WINDOWS_FINGERPRINT": ("app/java/com/gesher/server/WindowsFingerprint.java",
+                                        "final class WindowsFingerprint", "final class WindowsFingerprint"),
     "// PRODUCTION_LEGACY_FINGERPRINT": ("app/java/com/gesher/server/FingerprintService.java",
                                        "public final class FingerprintService", "final class FingerprintService"),
     "// PRODUCTION_FINGERPRINT": ("app/java/com/gesher/server/WindowsFingerprintBackend.java",
@@ -58,6 +62,22 @@ def main() -> None:
         # StandIn's extension signatures use fully qualified Android boundary types.
         source = source.replace("android.os.Parcel", "Parcel").replace(
             "android.os.RemoteException", "RemoteException")
+        if marker == "// PRODUCTION_WINDOWS_FINGERPRINT":
+            # Replace JNI declarations only; verify, Session.run and cancel stay production code.
+            declarations = {
+                "int nativeAvailability(int[] hr)": "return FingerprintNative.availability(hr);",
+                "long nativeStart(int pid, String title, String subtitle,\n"
+                "            String description, String negativeText, boolean credentialAllowed, int[] out)":
+                    "return FingerprintNative.start();",
+                "int nativeNext(long handle)": "return FingerprintNative.next(handle);",
+                "void nativeCancel(long handle)": "FingerprintNative.cancel(handle);",
+                "void nativeRelease(long handle)": "FingerprintNative.release(handle);",
+            }
+            for declaration, body in declarations.items():
+                old = "private static native " + declaration + ";"
+                if source.count(old) != 1:
+                    raise SystemExit(f"{relative}: expected one JNI declaration {declaration}")
+                source = source.replace(old, "private static " + declaration + " { " + body + " }")
         if public not in source:
             raise SystemExit(f"{relative}: expected '{public}'")
         harness = harness.replace(marker, source.replace(public, private, 1))
