@@ -155,7 +155,7 @@ jobs:
           if-no-files-found: warn
 
   portable-transfer-source:
-    needs: [transfer-package, native-transfer-primitives]
+    needs: [transfer-package]
     runs-on: windows-2022
     timeout-minutes: 25
     env:
