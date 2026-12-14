@@ -113,14 +113,21 @@ struct Tag {
   std::string reader;
   CardHandle card = 0;
   Protocol protocol = Protocol::kT1;
+  Share share = Share::kExclusive;
   std::vector<uint8_t> id;  // GET DATA UID; empty if the reader did not answer it
   AtrInfo atr;
 };
 
 class TagReader {
  public:
-  explicit TagReader(Backend& backend, ReaderPolicy policy = {})
-      : backend_(backend), policy_(std::move(policy)) {}
+  // `share`: kExclusive keeps other processes off the card while a tag is held;
+  // kShared coexists with the Smart Card service's other clients: every
+  // command sequence (GET DATA at discovery, each transceive with its T=0
+  // GET RESPONSE exchanges) runs in one transaction, and the card is released
+  // without a reset.
+  explicit TagReader(Backend& backend, ReaderPolicy policy = {},
+                     Share share = Share::kExclusive)
+      : backend_(backend), policy_(std::move(policy)), share_(share) {}
   TagReader(const TagReader&) = delete;
   TagReader& operator=(const TagReader&) = delete;
 
@@ -143,7 +150,8 @@ class TagReader {
   // Whether the tag's card is still in the field (Tag presence check).
   int32_t Present(const Tag& tag);
 
-  // Disconnects and resets the tag's card. Idempotent.
+  // Disconnects the tag's card, resetting it when it was connected exclusively.
+  // Idempotent.
   void Release(Tag* tag);
 
   // Ends a NextTag blocked on another thread.
@@ -164,6 +172,7 @@ class TagReader {
 
   Backend& backend_;
   ReaderPolicy policy_;
+  Share share_;
   std::mutex mutex_;  // card operations; NextTag's wait runs without it
   std::vector<Slot> slots_;
   uint32_t pnp_state_ = kStateUnaware;

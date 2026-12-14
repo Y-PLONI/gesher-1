@@ -75,6 +75,7 @@ struct FakeCard {
 struct FakeReader {
   std::string name;
   bool present = false;
+  int other_clients = 0;  // other processes connected shared (reader INUSE)
   FakeCard card;
   uint32_t generation = 1;  // changes whenever the card is inserted or removed
 };
@@ -83,6 +84,8 @@ struct Connection {
   std::string reader;
   uint32_t generation = 0;
   Bytes pending;  // T=0: answer bytes GET RESPONSE has not fetched yet
+  Share share = Share::kExclusive;
+  int depth = 0;  // open transactions
 };
 
 class FakeBackend final : public Backend {
@@ -91,7 +94,12 @@ class FakeBackend final : public Backend {
   std::map<CardHandle, Connection> connections;
   std::vector<std::pair<std::string, Bytes>> transmitted;  // reader, command
   std::vector<std::string> connects;
+  std::vector<Share> shares;
   std::vector<std::pair<CardHandle, bool>> disconnects;  // handle, reset
+  int transactions = 0;
+  int transaction_errors = 0;   // nested, unbalanced, or open at disconnect
+  int outside_transaction = 0;  // commands on a shared connection outside a transaction
+  int32_t begin_error = kScardSuccess;
   bool cancelled = false;
   CardHandle next = 100;
 
@@ -123,7 +131,8 @@ class FakeBackend final : public Backend {
     if (name == kPnpNotification) return static_cast<uint32_t>(readers.size()) << 16;
     FakeReader* reader = Find(name);
     if (reader == nullptr) return kStateUnknown;
-    return (reader->generation << 16) | (reader->present ? kStatePresent : kStateEmpty);
+    return (reader->generation << 16) | (reader->present ? kStatePresent : kStateEmpty) |
+           (reader->other_clients > 0 ? kStateInUse : 0);
   }
 
   int32_t WaitForChange(std::vector<ReaderState>* states, uint32_t timeout_ms) override {
@@ -150,9 +159,10 @@ class FakeBackend final : public Backend {
 
   void Cancel() override { cancelled = true; }
 
-  int32_t Connect(const std::string& name, CardHandle* card, Bytes* atr,
+  int32_t Connect(const std::string& name, Share share, CardHandle* card, Bytes* atr,
                   Protocol* protocol) override {
     connects.push_back(name);
+    shares.push_back(share);
     FakeReader* reader = Find(name);
     if (reader == nullptr) return kScardReaderUnavailable;
     if (!reader->present) return kScardNoSmartcard;
@@ -161,8 +171,9 @@ class FakeBackend final : public Backend {
       return kScardSharingViolation;
     }
     if (reader->card.connect_error != kScardSuccess) return reader->card.connect_error;
+    if (share == Share::kExclusive && reader->other_clients > 0) return kScardSharingViolation;
     *card = next++;
-    connections[*card] = Connection{name, reader->generation, {}};
+    connections[*card] = Connection{name, reader->generation, {}, share, 0};
     *atr = reader->card.atr;
     *protocol = reader->card.protocol;
     return kScardSuccess;
@@ -228,6 +239,9 @@ class FakeBackend final : public Backend {
     if (connection == connections.end()) return kScardInvalidParameter;
     FakeReader* reader = Find(connection->second.reader);
     transmitted.emplace_back(connection->second.reader, command);
+    if (connection->second.share == Share::kShared && connection->second.depth == 0) {
+      ++outside_transaction;
+    }
     if (reader == nullptr || !reader->present || reader->generation != connection->second.generation) {
       return kScardRemovedCard;
     }
@@ -244,6 +258,25 @@ class FakeBackend final : public Backend {
     return kScardSuccess;
   }
 
+  int32_t BeginTransaction(CardHandle card) override {
+    auto connection = connections.find(card);
+    if (connection == connections.end()) return kScardInvalidParameter;
+    if (begin_error != kScardSuccess) return begin_error;
+    if (connection->second.depth != 0) ++transaction_errors;
+    ++connection->second.depth;
+    ++transactions;
+    return kScardSuccess;
+  }
+
+  void EndTransaction(CardHandle card) override {
+    auto connection = connections.find(card);
+    if (connection == connections.end() || connection->second.depth == 0) {
+      ++transaction_errors;
+      return;
+    }
+    --connection->second.depth;
+  }
+
   int32_t Status(CardHandle card) override {
     auto connection = connections.find(card);
     if (connection == connections.end()) return kScardInvalidParameter;
@@ -255,6 +288,8 @@ class FakeBackend final : public Backend {
   }
 
   void Disconnect(CardHandle card, bool reset) override {
+    auto connection = connections.find(card);
+    if (connection != connections.end() && connection->second.depth != 0) ++transaction_errors;
     disconnects.emplace_back(card, reset);
     connections.erase(card);
   }
@@ -549,6 +584,59 @@ void CalypsoOverT0() {
   reader.Release(&tag);
 }
 
+// Other clients of the Smart Card service (certificate propagation, a vendor's
+// security services) keep shared connections to the card: the reader is INUSE.
+void SharedCoexistence() {
+  FakeCard card = CalypsoCard();
+  for (int i = 0; i < 300; ++i) card.t0_answer.push_back(static_cast<uint8_t>(i));
+  card.chunk = 200;
+  {
+    FakeBackend fake;
+    fake.readers.push_back(Reader(kContacted));
+    fake.Insert(kContacted, card);
+    fake.Find(kContacted)->other_clients = 2;
+    TagReader reader(fake, Marked(kContacted));
+    Tag tag;
+    Check(reader.NextTag(150, &tag) == kScardTimeout, "exclusive: no tag while others use the card");
+    Check(!fake.connects.empty() && fake.transmitted.empty(),
+          "exclusive: refused connections send nothing");
+  }
+  FakeBackend fake;
+  fake.readers.push_back(Reader(kContacted));
+  fake.Insert(kContacted, card);
+  fake.Find(kContacted)->other_clients = 2;
+  TagReader reader(fake, Marked(kContacted), Share::kShared);
+  Tag tag;
+  Check(reader.NextTag(200, &tag) == kScardSuccess, "shared: tag beside other clients");
+  Check(tag.share == Share::kShared && fake.shares.size() == 1 && fake.shares[0] == Share::kShared,
+        "shared: connected shared");
+  Check(fake.transactions == 1 && fake.outside_transaction == 0,
+        "shared: GET DATA inside a transaction");
+
+  const Bytes select = {0x00, 0xA4, 0x04, 0x00, 0x03, 0xA0, 0x00, 0x01, 0x00};
+  Bytes response;
+  fake.transmitted.clear();
+  Check(reader.Transceive(tag, select, &response) == kScardSuccess && response.size() == 302,
+        "shared: case 4 over T=0");
+  Check(fake.transmitted.size() == 3 && fake.transactions == 2,
+        "shared: the APDU and its GET RESPONSE exchanges share one transaction");
+  Check(fake.outside_transaction == 0 && fake.transaction_errors == 0,
+        "shared: no command outside a transaction, transactions balanced");
+
+  fake.begin_error = kScardTimeout;
+  const size_t sent = fake.transmitted.size();
+  Check(reader.Transceive(tag, select, &response) == kScardTimeout,
+        "shared: a failed transaction fails the transceive");
+  Check(fake.transmitted.size() == sent, "shared: nothing sent without a transaction");
+  fake.begin_error = kScardSuccess;
+
+  const CardHandle handle = tag.card;
+  reader.Release(&tag);
+  Check(!fake.disconnects.empty() && fake.disconnects.back() == std::make_pair(handle, false),
+        "shared: released without a reset");
+  Check(fake.transaction_errors == 0, "shared: no transaction left open");
+}
+
 void NonDeliverableCards() {
   FakeBackend fake;
   fake.readers.push_back(Reader(kContactless));
@@ -615,6 +703,7 @@ int main() {
   UnmarkedReaderIsNotNfc();
   DiscoveryAndTransceive();
   CalypsoOverT0();
+  SharedCoexistence();
   NonDeliverableCards();
   UidUnavailableAndRetry();
   ReaderArrivalAndCancel();
