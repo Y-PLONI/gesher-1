@@ -3499,6 +3499,8 @@ jobs:
         run: |
           & ./dist/nfc_reader_test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./dist/nfc_broker_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify and assemble framework artifact
         shell: pwsh
