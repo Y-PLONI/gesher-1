@@ -74,5 +74,6 @@ DWORD PreparePrivatePackageTransition(const PrivatePackageTransition&);
 DWORD CommitPrivatePackageTransition(const PrivatePackageTransition&);
 // Trusted native maintenance ONLY, while the exact installation is stopped and
 // its durable native revoke fence is held; rebase roots replaced by clear-data.
-DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition&);
+// A pending isolation journal defers admission. Do not refresh its identities.
+DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition&, bool& deferred);
 }  // namespace gesher::usb_storage

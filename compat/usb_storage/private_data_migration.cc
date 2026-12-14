@@ -967,9 +967,10 @@ DWORD CommitPrivatePackageTransition(const PrivatePackageTransition& spec) try {
 } catch (const Failure& failure) { return failure.code; } catch (...) { return ERROR_NOT_ENOUGH_MEMORY; }
 
 
-DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition& spec) try {
+DWORD RefreshPrivatePackageTransition(const PrivatePackageTransition& spec, bool& deferred) try {
   PackageTransaction transaction(spec, false); auto& state = transaction.state;
-  Need(!state.pending, ERROR_BUSY);
+  deferred = state.pending != 0;
+  if (deferred) return ERROR_SUCCESS;
   if (!transaction.exists || !state.generation) return ERROR_SUCCESS;
   Need(bool(spec.stop_installation), ERROR_INVALID_PARAMETER);
   const DWORD stopped = spec.stop_installation(); Need(stopped == ERROR_SUCCESS, stopped);

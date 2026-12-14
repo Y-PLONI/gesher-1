@@ -1569,10 +1569,13 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
       (request.operation == wire::Operation::kStopInstallation && !already_revoked)) {
     if (options_.persistent_device && request.operation == wire::Operation::kRestoreInstallation) {
       auto transition = Transition(package, owner, false);
-      PrivatePackageMode mode{};
-      status = QueryPrivatePackageTransition(transition, &mode);
-      if (status != ERROR_SUCCESS) return failure(status, "installation.query-data-mode");
-      if (mode == PrivatePackageMode::kPendingPrivate || mode == PrivatePackageMode::kPendingDesktop) {
+      // A committed clear-data legitimately replaces the CE and DE roots.
+      // Refresh must validate and seal those new roots before Query checks
+      // published IDs. Only a genuine pending journal may defer admission.
+      bool deferred = false;
+      status = RefreshPrivatePackageTransition(transition, deferred);
+      if (status != ERROR_SUCCESS) return failure(status, "installation.refresh-data-identities");
+      if (deferred) {
         // An isolation transition that did not finish must not stop the whole
         // device from starting: the system server restores every installation
         // at boot and gives up on the first refusal. Keep this installation
@@ -1582,8 +1585,7 @@ DWORD Session::ChangeInstallation(Entry& entry, const wire::Request& request,
             std::nullopt, {}, nullptr, LifecycleLog::kInstallation);
         return ERROR_SUCCESS;
       }
-      status = RefreshPrivatePackageTransition(transition);
-      if (status != ERROR_SUCCESS) return failure(status, "installation.refresh-data-identities");
+      PrivatePackageMode mode{};
       status = QueryPrivatePackageTransition(transition, &mode);
       if (status != ERROR_SUCCESS) return failure(status, "installation.query-data-mode");
       if (status == ERROR_SUCCESS) status = DesktopGrants(package, mode == PrivatePackageMode::kDesktop);
