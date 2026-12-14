@@ -74,6 +74,14 @@ add_executable(nfc_reader_test ${CMAKE_SOURCE_DIR}/tests/native/nfc_reader_test.
   ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc)
 target_include_directories(nfc_reader_test PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices)
 target_compile_options(nfc_reader_test PRIVATE -Wall -Wextra -Werror)
+# nfc_broker_test: reader-mode sessions and the broker wire, the app side and
+# ServeBrokeredNfc over a real Windows pipe, the host over the test's own backend.
+add_executable(nfc_broker_test ${CMAKE_SOURCE_DIR}/tests/native/nfc_broker_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/brokered_nfc.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_session.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc)
+target_include_directories(nfc_broker_test PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices)
+target_compile_options(nfc_broker_test PRIVATE -Wall -Wextra -Werror)
 add_executable(nfc_reader_probe EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/native/nfc_reader_probe.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/nfc/pcsc_win.cc)
