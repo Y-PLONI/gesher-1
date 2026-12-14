@@ -82,10 +82,6 @@
 #ifdef GESHER_CAMERA_BROKER_HOST
 #include "brokered_camera.h"
 #endif
-#ifdef GESHER_NFC_BROKER_HOST
-#include "nfc/brokered_nfc.h"
-#include <cstdlib>
-#endif
 #ifdef GESHER_RECORD_LOCK_BROKER
 #include "../posix/src/record_lock_descriptors.h"
 #include "../posix/src/record_lock_diagnostics.h"
@@ -2960,7 +2956,7 @@ void ServeNfc(HANDLE pipe, In in) {
     session = 0;
     return stopped;
   };
-  const auto live = [&] { return LiveBroker(process); };
+  [[maybe_unused]] const auto live = [&] { return LiveBroker(process); };
 #ifdef GESHER_PROTECTED_BINDER
   if (g_desktop_media) {
     namespace media = gesher::binder::desktop_media_wire;
@@ -2975,12 +2971,8 @@ void ServeNfc(HANDLE pipe, In in) {
     return;
   }
 #endif
-  const char* markings = std::getenv("GESHER_NFC_READERS");
-  namespace nfc = gesher::devices::nfc;
-  nfc::ServeBrokeredNfc(pipe, nfc::WinScardBackend(), nfc::ParseReaderMarkings(markings ? markings : ""),
-      nfc::BrokerPolicy{live,
-          [&] { return CaptureAuthorized(process, Kind::kNfcStart, session); },
-          [&] { return CaptureAuthorized(process, Kind::kNfcCheck, session); }, finish});
+  // Without the protected desktop host there is nobody to serve PC/SC: binderd
+  // itself carries no Smart Card code (its imports are a fixed, reviewed set).
   finish();
 }
 #endif
