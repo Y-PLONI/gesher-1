@@ -1,0 +1,169 @@
+name: Upload original Gesher 0.4.0 portable
+
+on:
+  push:
+    branches: [release/upload-v0.4.0-portable]
+    paths: [.github/workflows/upload-original-v0.4.0.yml]
+
+permissions: {}
+
+jobs:
+  upload:
+    if: github.repository == 'gesher-runtime/gesher' && github.ref == 'refs/heads/release/upload-v0.4.0-portable'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    concurrency:
+      group: gesher-manual-upload-v0.4.0
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Verify and upload only the original portable asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, stat, subprocess, tempfile, time, zipfile
+          from pathlib import Path
+          
+          REPO = "gesher-runtime/gesher"
+          API = "repos/" + REPO
+          RELEASE = 481545789
+          RUN = 49242298247
+          ARTIFACT = 16731740896
+          HEAD = "73502622ce07f21dff42d33b0e06ea1d7d73ed8b"
+          TAG_OBJECT = "98f247b144f030d3fe778c9c8cbc4e9e3549581d"
+          ARCHIVE_SHA = "a96ddf930cf90f95775a8d22cf911f8188849c3bf70f85b5cb0685a4d176ba83"
+          PORTABLE = "gesher-0.4.0-portable.zip"
+          EXPECTED = {
+              "gesher-setup-0.4.0.exe": (241223872, "128be0f5f511e426ef62398a5479ee1d3b745a05ea3e6b4503681212310bebf7"),
+              PORTABLE: (281101856, "aad3d5704ebdf52ecfca16afb905db402ca2e4728892913da585b671c7cd49d3"),
+              PORTABLE + ".sha256": (93, "34795481d41d5f03518bd7a5dfad336f93cf080956914a301247c2f2ee554d69"),
+              "SHA256SUMS.txt": (183, "05f7714c31ac2935a2c4403f1e4ff4d85926f0c98b505628f645062f8427f5ca"),
+          }
+          
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+          
+          def read(endpoint):
+              result = subprocess.run(["gh", "api", "--method", "GET", endpoint],
+                                      capture_output=True, check=True, timeout=60)
+              return json.loads(result.stdout)
+          
+          def draft():
+              release = read(API + "/releases/" + str(RELEASE))
+              require(release["id"] == RELEASE and release["draft"] is True
+                      and release["prerelease"] is False and release["tag_name"] == "v0.4.0"
+                      and release["name"] == "Gesher 0.4.0"
+                      and release["author"]["login"] == "palmoni5"
+                      and release["author"]["id"] == 216508796, "Release identity changed")
+              found = {}
+              for asset in release["assets"]:
+                  name = asset["name"]
+                  require(name in EXPECTED and name not in found, "Unexpected or repeated release asset")
+                  size, sha = EXPECTED[name]
+                  require(asset["state"] == "uploaded" and asset["size"] == size
+                          and asset["digest"] == "sha256:" + sha, "Existing asset is not an exact verified file")
+                  found[name] = asset
+              require(set(EXPECTED) - set(found) <= {PORTABLE}, "A previously verified asset is missing")
+              return release, found
+          
+          def source():
+              ref = read(API + "/git/ref/tags/v0.4.0")
+              require(ref["ref"] == "refs/tags/v0.4.0" and ref["object"]["type"] == "tag"
+                      and ref["object"]["sha"] == TAG_OBJECT, "Original release tag changed")
+              tag = read(API + "/git/tags/" + TAG_OBJECT)
+              require(tag["object"]["type"] == "commit" and tag["object"]["sha"] == HEAD,
+                      "Original tag target changed")
+              run = read(API + "/actions/runs/" + str(RUN))
+              require(run["id"] == RUN and run["run_attempt"] == 1 and run["head_sha"] == HEAD
+                      and run["head_branch"] == "v0.4.0" and run["event"] == "push"
+                      and run["status"] == "completed" and run["repository"]["id"] == 1426153186
+                      and run["head_repository"]["id"] == 1426153186, "Original source run changed")
+              inventory = read(API + "/actions/runs/" + str(RUN) + "/artifacts?per_page=100")
+              require(inventory["total_count"] == len(inventory["artifacts"]), "Incomplete artifact inventory")
+              matches = [a for a in inventory["artifacts"] if a["name"] == "gesher-setup"]
+              require(len(matches) == 1, "Installer artifact is not unique")
+              artifact = matches[0]
+              require(artifact["id"] == ARTIFACT and artifact["expired"] is False
+                      and artifact["size_in_bytes"] == 521529337
+                      and artifact["digest"] == "sha256:" + ARCHIVE_SHA
+                      and artifact["workflow_run"]["id"] == RUN
+                      and artifact["workflow_run"]["head_sha"] == HEAD
+                      and artifact["workflow_run"]["head_branch"] == "v0.4.0"
+                      and artifact["workflow_run"]["repository_id"] == 1426153186
+                      and artifact["workflow_run"]["head_repository_id"] == 1426153186,
+                      "Original artifact identity changed")
+          
+          def main():
+              initial, existing = draft()
+              source()
+              if PORTABLE in existing:
+                  print("Original portable asset already uploaded and verified; no mutation.")
+                  return
+              with tempfile.TemporaryDirectory(prefix="gesher-upload-") as temp:
+                  root = Path(temp)
+                  archive = root / "artifact.zip"
+                  with archive.open("wb") as output:
+                      result = subprocess.run(["gh", "api", "--method", "GET",
+                                               API + "/actions/artifacts/" + str(ARTIFACT) + "/zip"],
+                                              stdout=output, stderr=subprocess.PIPE, timeout=180)
+                  require(result.returncode == 0, "Original artifact download failed")
+                  with archive.open("rb") as stream:
+                      digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                  require(archive.stat().st_size == 521529337 and digest == ARCHIVE_SHA,
+                          "Original archive size or SHA-256 differs")
+                  payload = root / PORTABLE
+                  with zipfile.ZipFile(archive) as package:
+                      require(package.namelist().count(PORTABLE) == 1, "Portable archive entry is ambiguous")
+                      info = package.getinfo(PORTABLE)
+                      require(not info.is_dir() and not stat.S_ISLNK(info.external_attr >> 16)
+                              and info.file_size == EXPECTED[PORTABLE][0], "Portable entry size or type differs")
+                      with package.open(info) as stream, payload.open("xb") as output:
+                          while chunk := stream.read(4 * 1024 * 1024):
+                              output.write(chunk)
+                  with payload.open("rb") as stream:
+                      digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                  require(payload.stat().st_size == EXPECTED[PORTABLE][0]
+                          and digest == EXPECTED[PORTABLE][1], "Portable bytes differ from the original")
+                  source()
+                  current, existing = draft()
+                  require(current["body"] == initial["body"], "Release notes changed during preparation")
+                  if PORTABLE not in existing:
+                      endpoint = ("https://uploads.github.com/repos/" + REPO + "/releases/"
+                                  + str(RELEASE) + "/assets?name=" + PORTABLE)
+                      # Exactly one upload request. If its outcome is uncertain, reconcile by GET.
+                      try:
+                          subprocess.run(["gh", "api", "--method", "POST", endpoint,
+                                          "--header", "Content-Type: application/zip",
+                                          "--input", str(payload)],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+                      except subprocess.TimeoutExpired:
+                          pass
+                      for attempt in range(7):
+                          try:
+                              current, existing = draft()
+                              require(current["body"] == initial["body"], "Release notes changed during upload")
+                              if PORTABLE in existing:
+                                  break
+                          except (RuntimeError, subprocess.SubprocessError, KeyError, ValueError):
+                              if attempt == 6:
+                                  raise
+                          if attempt < 6:
+                              time.sleep(5)
+                  current, existing = draft()
+                  require(set(existing) == set(EXPECTED), "All four exact assets were not confirmed")
+                  require(current["body"] == initial["body"], "Release notes changed")
+                  print("All four original assets verified. Release remains a draft; no publication was attempted.")
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+                      output.write("Uploaded and verified the original portable ZIP for Gesher 0.4.0. "
+                                   "All four assets match their pinned SHA-256 values. The release remains a draft.\n")
+          
+          if __name__ == "__main__":
+              main()
+          
+          PY
+
