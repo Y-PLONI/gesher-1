@@ -1,10 +1,25 @@
 # ADR 0099: TPM-wrapped AndroidKeyStore master key (phase 1 of ADR 0091 phase 3)
 
-- Status: accepted (phases 1 and 2 implemented; phase 3 open)
+- Status: partial implementation; per-operation authentication remains unavailable
 - Date: 2026-12-04
 - Context: ADR 0091 phase 3 ("Keystore: a real key-bound path"), ADR 0098
   (fingerprint is Class 2, "never a key"), the TPM keystore plan
   (`tpm-keystore-plan.md` in the known-bugs work).
+
+## Current enforced boundary
+
+Wrapping the store protects its bytes at rest; it does not authorize each use of
+the individual software keys. Keys requiring authentication are refused at
+generation and import, and both `BiometricPrompt` and `FingerprintManager`
+refuse nonzero `operationId` requests without opening a verifier. TPM presence
+does not promote the fingerprint reader to `BIOMETRIC_STRONG`, including in
+legacy success callbacks or recorded authentication times.
+
+The phase-2 descriptions and later CryptoObject amendment below are historical
+design notes, not implemented security guarantees. They are superseded by this
+boundary until a reviewed implementation can enforce each key operation. Host
+contract tests validate refusal; they do not establish WinBio hardware quality,
+Windows cancellation behavior or a hardware-backed authorization protocol.
 
 ## Problem
 
@@ -71,7 +86,7 @@ master key that only the TPM can unwrap.
    `setUserAuthenticationRequired` is still not enforced. Those are phase 2
    (below). Claiming STRONG now would be the same lie phase 0 removed.
 
-## Phase 2: auth tokens (implemented)
+## Phase 2: auth tokens (superseded design)
 
 Phase 2 is what makes the fingerprint STRONG, and only when the hardware
 is really there. It has three parts, all gated on a TPM being present and
