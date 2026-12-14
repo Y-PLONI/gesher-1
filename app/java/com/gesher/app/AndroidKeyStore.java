@@ -129,10 +129,9 @@ public final class AndroidKeyStore extends Provider {
     /**
      * Whether this process's AndroidKeyStore is TPM-wrapped (ADR 0099): its file is a
      * GKSE envelope encrypted under a master key that only this machine's TPM can
-     * unwrap, so the stored keys are hardware-protected. When true, a key bound to a
-     * STRONG biometric or the device credential may be created (Windows Hello enforces
-     * it at the app's BiometricPrompt); when false, such a key is refused, as on a
-     * device without a secure lock screen.
+     * unwrap. This describes encryption at rest only. The individual key operations
+     * still run in software and cannot enforce authentication at each use; keys that
+     * require authentication remain unavailable regardless of the wrapping provider.
      */
     static boolean isHardwareBacked() {
         return Store.isHardwareBacked();
@@ -787,9 +786,11 @@ public final class AndroidKeyStore extends Provider {
                 // Recoverable or unclassified: missing natives, an unreadable wrap file, a
                 // canceled prompt or a transient TPM error. The keys may still be recoverable
                 // on a later attempt (a new process re-reads the files), so preserve the store
-                // and the wrap file and fail this load instead of deleting them.
-                throw new UnreadableStore(
-                        "Cannot unwrap AndroidKeyStore: the TPM wrapping key is unavailable", null);
+                // and the wrap file and fail this load instead of deleting them. This is an
+                // I/O failure, not malformed store content: UnreadableStore would make load()
+                // and update() quarantine the otherwise valid envelope and start an empty store.
+                throw new IOException(
+                        "Cannot unwrap AndroidKeyStore: the TPM wrapping key is unavailable");
             }
             try {
                 return parse(store, cached, modified, bytes.length);
