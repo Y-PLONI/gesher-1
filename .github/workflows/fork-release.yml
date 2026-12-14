@@ -1,0 +1,38 @@
+name: fork-release
+
+# Test-build release for a personal fork only. It publishes the gesher-setup
+# artifact of an existing ci run as a pre-release. It never runs upstream.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ci run id that holds the gesher-setup artifact
+        required: true
+      tag:
+        description: tag to create (not starting with v)
+        required: true
+
+permissions: {}
+
+jobs:
+  release:
+    if: github.repository == 'Y-PLONI/gesher-1'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download the artifact and publish it as a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in v*) echo "tag must not start with v"; exit 1;; esac
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n gesher-setup -D dl
+          ls -l dl
+          (cd dl && sha256sum * > SHA256SUMS.txt)
+          gh release create "$TAG" dl/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "Fork test build $TAG" \
+            --notes "Unofficial test build from a personal fork (ci run $RUN_ID), with the isolated-transition fix for gesher-runtime/gesher#836. Not an official release."
