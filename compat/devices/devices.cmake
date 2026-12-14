@@ -64,3 +64,19 @@ target_compile_definitions(camera_metadata PRIVATE LOG_NDEBUG=1)
 target_compile_options(camera_metadata PRIVATE
   -include ${CMAKE_SOURCE_DIR}/compat/devices/camera_metadata_compat.h)
 target_link_libraries(framework_runtime PUBLIC camera_metadata)
+
+# NFC reader mode over PC/SC (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
+# The reader logic and the winscard backend are not linked into framework_runtime
+# yet: the JNI, the framework classes and the protected-runtime broker follow.
+# nfc_reader_test runs the logic over a backend defined in the test itself;
+# nfc_reader_probe (manual) runs the production winscard backend on a real PC.
+add_executable(nfc_reader_test ${CMAKE_SOURCE_DIR}/tests/native/nfc_reader_test.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc)
+target_include_directories(nfc_reader_test PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices)
+target_compile_options(nfc_reader_test PRIVATE -Wall -Wextra -Werror)
+add_executable(nfc_reader_probe EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/native/nfc_reader_probe.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/pcsc_win.cc)
+target_include_directories(nfc_reader_probe PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices)
+target_compile_options(nfc_reader_probe PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(nfc_reader_probe PRIVATE winscard)
