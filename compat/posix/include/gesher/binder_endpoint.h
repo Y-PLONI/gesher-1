@@ -176,6 +176,8 @@ HANDLE OpenAudioCapture(bool info_only);
 // Exact private SystemServer publishes its live permission owner pipe.
 bool AttachCapturePolicy(HANDLE source_pipe);
 HANDLE OpenCamera(bool info_only);
+// Guests only: an authenticated reader-mode NFC connection (brokered_nfc.h).
+HANDLE OpenNfc();
 HANDLE OpenDropWorker();
 // The host retains the exact PC-local endpoint. The returned byte/half-close
 // request pipe is authenticated and owned by the caller; no socket crosses it.

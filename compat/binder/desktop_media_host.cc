@@ -1,13 +1,19 @@
 // Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
 // A closed WTS-user host. Only media bytes, policy replies and read-only volume
 // state cross this boundary: no private process or token handle is inherited.
+// Kind kNfc serves one app's NFC reader-mode session over the desktop user's
+// PC/SC reader (docs/decisions/0099-nfc-reader-mode-over-pcsc.md); its last
+// argument is the user's reader markings, which the authority read from the
+// desktop resources snapshot, never anything the app chose.
 #include "desktop_media_wire.h"
 #include "../devices/brokered_camera.h"
+#include "../devices/nfc/brokered_nfc.h"
 #include "../media/audio/brokered_audio.h"
 #include "../media/audio/shared_state.h"
 #include <gesher/binder_bootstrap.h>
 #include <cwchar>
 #include <mutex>
+#include <string>
 int wmain(int argc, wchar_t** argv) {
   using namespace gesher::binder::desktop_media_wire;
   if (argc != 5) return ERROR_INVALID_PARAMETER;
@@ -16,8 +22,11 @@ int wmain(int argc, wchar_t** argv) {
     return *text && end && !*end;
   };
   unsigned long kind = 0, info = 0, owner = 0;
-  if (!number(argv[1], &kind) || kind < 1 || kind > 3 || !number(argv[2], &info) || info > 1 ||
-      !number(argv[3], &owner) || std::wcslen(argv[4]) > 120) return ERROR_INVALID_PARAMETER;
+  const unsigned long nfc = static_cast<unsigned long>(Kind::kNfc);
+  if (!number(argv[1], &kind) || ((kind < 1 || kind > 3) && kind != nfc) ||
+      !number(argv[2], &info) || info > 1 || !number(argv[3], &owner) ||
+      std::wcslen(argv[4]) > (kind == nfc ? gesher::devices::nfc::kMaxMarkingsText : 120) ||
+      (kind == nfc && (info != 0 || owner != 0))) return ERROR_INVALID_PARAMETER;
   HANDLE data = GetStdHandle(STD_INPUT_HANDLE), policy = GetStdHandle(STD_OUTPUT_HANDLE);
   if (GetFileType(data) != FILE_TYPE_PIPE || GetFileType(policy) != FILE_TYPE_PIPE) return ERROR_INVALID_HANDLE;
   DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
@@ -35,7 +44,18 @@ int wmain(int argc, wchar_t** argv) {
   };
   const auto live = [&] { return check(Check::kLive); };
   if (!live()) return ERROR_ACCESS_DENIED;
-  if (kind == 1) {
+  if (kind == nfc) {
+    namespace nfc_broker = gesher::devices::nfc;
+    const int length = WideCharToMultiByte(CP_UTF8, 0, argv[4], -1, nullptr, 0, nullptr, nullptr);
+    if (length <= 0) return ERROR_INVALID_PARAMETER;
+    std::string markings(static_cast<size_t>(length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, argv[4], -1, markings.data(), length, nullptr, nullptr);
+    markings.resize(static_cast<size_t>(length) - 1);
+    nfc_broker::ServeBrokeredNfc(data, nfc_broker::WinScardBackend(),
+        nfc_broker::ParseReaderMarkings(markings), nfc_broker::BrokerPolicy{live,
+            [&] { return check(Check::kNfcStart); }, [&] { return check(Check::kNfcCheck); },
+            [&] { return check(Check::kNfcFinish); }});
+  } else if (kind == 1) {
     gesher::devices::camera::ServeBrokeredCamera(data, info != 0, live,
         [&](const auto& attribution) { return check(Check::kCameraStart, attribution); },
         [&] { return check(Check::kCameraCheck); }, [&] { return check(Check::kCameraFinish); }, true);

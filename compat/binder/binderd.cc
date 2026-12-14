@@ -83,6 +83,10 @@
 #ifdef GESHER_CAMERA_BROKER_HOST
 #include "brokered_camera.h"
 #endif
+#ifdef GESHER_NFC_BROKER_HOST
+#include "nfc/brokered_nfc.h"
+#include <cstdlib>
+#endif
 #ifdef GESHER_RECORD_LOCK_BROKER
 #include "../posix/src/record_lock_descriptors.h"
 #include "../posix/src/record_lock_diagnostics.h"
@@ -2207,7 +2211,8 @@ peer::OwnedHandle g_capture_policy;
                                         gesher::capture_policy::Kind kind,
                                         uint64_t session = 0,
                                         gesher::capture_policy::Attribution attribution = {}) {
-  const bool finish = kind == gesher::capture_policy::Kind::kCameraFinish;
+  const bool finish = kind == gesher::capture_policy::Kind::kCameraFinish ||
+      kind == gesher::capture_policy::Kind::kNfcFinish;
   if (!process || process->role != peer::Role::kApplication ||
       (!finish && !LiveBroker(process))) return false;
   std::lock_guard<std::mutex> lock(g_capture_policy_lock);
@@ -2680,6 +2685,9 @@ void ServeInstalledMedia(HANDLE pipe, In in) {
     if (query.check == media::Check::kLive) answer = live();
     else if (query.check >= media::Check::kMicrophone && query.check <= media::Check::kCameraFinish)
       answer = allowed(query.check, query.attribution);
+    else if (kind == media::Kind::kNfc && query.check >= media::Check::kNfcStart &&
+             query.check <= media::Check::kNfcFinish)
+      answer = allowed(query.check, query.attribution);
 #ifdef GESHER_AUDIO_RENDER_BROKER
     else if (query.check == media::Check::kSessionVolume && kind == media::Kind::kRender &&
         query.stream >= 0 && query.stream < gesher::audio_state::kStreamCount &&
@@ -2932,6 +2940,67 @@ void ServeCamera(HANDLE pipe, In in) {
         return CaptureAuthorized(process, Kind::kCameraStart, session, attribution);
       },
       [&] { return CaptureAuthorized(process, Kind::kCameraCheck, session); }, finish, session != 0);
+  finish();
+}
+#endif
+
+#ifdef GESHER_NFC_BROKER_HOST
+std::mutex g_nfc_lock;
+std::set<std::pair<DWORD, uint64_t>> g_nfc_sessions;
+uint64_t g_nfc_next_session = 1;
+
+// One application process's NFC reader-mode session
+// (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). The policy is asked for
+// the authenticated uid and installation (android.permission.NFC, the top
+// resumed activity) before the session starts and while it lasts. The PC/SC
+// work runs in the closed desktop-user host; a developer device's broker is
+// the desktop user's own and serves it here.
+void ServeNfc(HANDLE pipe, In in) {
+  uint32_t version = 0, reserved = 0;
+  if (!in.Get(&version) || version != wire::kVersion ||
+      !in.Get(&reserved) || reserved != 0 || in.p != in.end) return;
+  const auto process = AuthenticateBroker(pipe);
+  if (!process || process->role != peer::Role::kApplication) return;
+  const auto identity = std::pair{process->generation.pid, process->generation.birth};
+  uint64_t session = 0;
+  {
+    std::lock_guard lock(g_nfc_lock);
+    // NfcAdapter holds one session per process; keep the broker bounded even
+    // if a guest makes raw requests.
+    if (g_nfc_sessions.size() < 16 && g_nfc_next_session &&
+        g_nfc_sessions.insert(identity).second) session = g_nfc_next_session++;
+  }
+  if (!session) return;
+  using Kind = gesher::capture_policy::Kind;
+  auto finish = [&] {
+    if (!session) return false;
+    const bool stopped = CaptureAuthorized(process, Kind::kNfcFinish, session);
+    std::lock_guard lock(g_nfc_lock);
+    g_nfc_sessions.erase(identity);
+    session = 0;
+    return stopped;
+  };
+  const auto live = [&] { return LiveBroker(process); };
+#ifdef GESHER_PROTECTED_BINDER
+  if (g_desktop_media) {
+    namespace media = gesher::binder::desktop_media_wire;
+    ServeDesktopMedia(pipe, media::Kind::kNfc, false, live,
+        [&](media::Check check, const gesher::capture_policy::Attribution&) {
+          if (check == media::Check::kNfcFinish) return finish();
+          if (!session) return false;
+          if (check == media::Check::kNfcStart) return CaptureAuthorized(process, Kind::kNfcStart, session);
+          return check == media::Check::kNfcCheck && CaptureAuthorized(process, Kind::kNfcCheck, session);
+        });
+    finish();
+    return;
+  }
+#endif
+  const char* markings = std::getenv("GESHER_NFC_READERS");
+  namespace nfc = gesher::devices::nfc;
+  nfc::ServeBrokeredNfc(pipe, nfc::WinScardBackend(), nfc::ParseReaderMarkings(markings ? markings : ""),
+      nfc::BrokerPolicy{live,
+          [&] { return CaptureAuthorized(process, Kind::kNfcStart, session); },
+          [&] { return CaptureAuthorized(process, Kind::kNfcCheck, session); }, finish});
   finish();
 }
 #endif
@@ -5831,6 +5900,10 @@ void Serve(HANDLE pipe) {
       } else if (op == wire::kCamera) {
         ServeCamera(pipe, in);
 #endif
+#ifdef GESHER_NFC_BROKER_HOST
+      } else if (op == wire::kNfc) {
+        ServeNfc(pipe, in);
+#endif
 #endif
       } else if (!g_record_only) {
         if (op == wire::kHelloProc || op == wire::kHelloOperator) {
@@ -5899,6 +5972,10 @@ void Serve(HANDLE pipe) {
 #ifdef GESHER_CAMERA_BROKER_HOST
       } else if (op == wire::kCamera) {
         ServeCamera(pipe, in);
+#endif
+#ifdef GESHER_NFC_BROKER_HOST
+      } else if (op == wire::kNfc) {
+        ServeNfc(pipe, in);
 #endif
 #endif
 #ifdef GESHER_PROTECTED_BINDER
