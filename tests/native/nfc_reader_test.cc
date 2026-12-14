@@ -116,6 +116,9 @@ class FakeBackend final : public Backend {
 
   int32_t WaitForChange(std::vector<ReaderState>* states, uint32_t timeout_ms) override {
     if (cancelled) return kScardCancelled;
+    for (const auto& state : *states) {
+      if (state.reader != kPnpNotification && Find(state.reader) == nullptr) return kScardUnknownReader;
+    }
     bool changed = false;
     for (auto& state : *states) {
       const uint32_t actual = Actual(state.reader);
@@ -388,6 +391,13 @@ void ReaderArrivalAndCancel() {
   fake.readers.push_back(Reader(kContactless));
   fake.Insert(kContactless, IsoDepCard());
   Check(reader.NextTag(200, &tag) == kScardSuccess, "reader arrival is noticed");
+  reader.Release(&tag);
+  fake.readers.clear();
+  Check(reader.NextTag(30, &tag) == kScardNoReadersAvailable, "reader removal is noticed");
+  fake.readers.push_back(Reader(kContactless));
+  fake.Insert(kContactless, IsoDepCard());
+  Check(reader.NextTag(200, &tag) == kScardSuccess && tag.serial == 2,
+        "a returning reader's card is a new tag");
   reader.Release(&tag);
   reader.Cancel();
   Check(reader.NextTag(1000, &tag) == kScardCancelled, "cancel ends the wait");
