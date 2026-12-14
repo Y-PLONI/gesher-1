@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / "inputs.json").read_text())
 PRODUCT_CHANGES = {
     "compat/usb_storage/private_data_migration.cc",
+    "compat/usb_storage/portable_profile.inc",
     "tests/native/portable_data_archive_test.cc",
 }
 NATIVE_FILES = {

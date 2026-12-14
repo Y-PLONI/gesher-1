@@ -77,7 +77,7 @@ void PinnedPackageTransition(const std::wstring& base, HANDLE token, const Secur
     state.generation = 1; state.desktop = 1; state.target_desktop = 1;
     for (size_t i = 0; i < 2; ++i) {
       Phase("pinned-capture-published-directory", i);
-      Chain parent(transaction.ParentPath(i), FILE_LIST_DIRECTORY | READ_CONTROL);
+      Chain parent(transaction.ParentPath(i), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES);
       auto directory = transaction.Directory(parent.get(), spec.package);
       state.published[i] = Id(directory.value); state.step[i] = 3;
     }
@@ -100,7 +100,7 @@ void PinnedPackageTransition(const std::wstring& base, HANDLE token, const Secur
       Phase("pinned-open-negative-journal");
       PackageTransaction transaction(spec, false);
       Phase("pinned-open-negative-parent");
-      Chain parent(transaction.ParentPath(0), FILE_LIST_DIRECTORY | READ_CONTROL);
+      Chain parent(transaction.ParentPath(0), FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES);
       Phase("pinned-refuse-mutating-open");
       try { auto writer = transaction.Directory(parent.get(), spec.package); Check(false); }
       catch (const Failure& failure) { Check(failure.code == ERROR_SHARING_VIOLATION); }
