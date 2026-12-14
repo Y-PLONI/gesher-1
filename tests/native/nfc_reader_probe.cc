@@ -153,6 +153,10 @@ bool ParseHex(const char* text, std::vector<uint8_t>* out) {
   return true;
 }
 
+// CLA of the SELECT sent by --select-aid. Calypso cards (the Israeli public-transport card
+// among them) answer 6D00 to the ISO 7816 class 00 and take the Calypso class 94.
+uint8_t g_select_cla = 0x00;
+
 int ReadTag(unsigned seconds, const ReaderPolicy& policy, Share share, const char* aid_hex) {
   std::vector<uint8_t> aid;
   if (aid_hex != nullptr && !ParseHex(aid_hex, &aid)) {
@@ -191,7 +195,8 @@ int ReadTag(unsigned seconds, const ReaderPolicy& policy, Share share, const cha
          tag.protocol == Protocol::kT0 ? 0 : 1,
          tag.share == Share::kShared ? "shared" : "exclusive", tag.id.size());
   if (!aid.empty()) {
-    std::vector<uint8_t> select = {0x00, 0xA4, 0x04, 0x00, static_cast<uint8_t>(aid.size())};
+    std::vector<uint8_t> select = {g_select_cla, 0xA4, 0x04, 0x00,
+                                   static_cast<uint8_t>(aid.size())};
     select.insert(select.end(), aid.begin(), aid.end());
     select.push_back(0x00);
     std::vector<uint8_t> response;
@@ -225,10 +230,15 @@ int main(int argc, char** argv) {
       share = Share::kShared;
     } else if (strcmp(argv[i], "--select-aid") == 0 && i + 1 < argc) {
       aid = argv[++i];
+    } else if (strcmp(argv[i], "--select-cla") == 0 && i + 1 < argc) {
+      const unsigned long cla = strtoul(argv[++i], nullptr, 16);
+      // 0xFF is the PC/SC pseudo-APDU class; the reader layer refuses it, so refuse it here too.
+      if (cla > 0xFE) return 2;
+      g_select_cla = static_cast<uint8_t>(cla);
     } else {
       fprintf(stderr,
               "usage: nfc_reader_probe [--reader-is-nfc NAME] [--tag SECONDS [--shared] "
-              "[--select-aid HEX]]\n");
+              "[--select-aid HEX [--select-cla HEX]]]\n");
       return 2;
     }
   }
