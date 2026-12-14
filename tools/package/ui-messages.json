@@ -700,6 +700,10 @@
       "en": "Google Play services are not enabled",
       "he": "שירותי Google Play אינם מופעלים"
     },
+    "cp_microg_not_in_device": {
+      "en": "Google Play services (com.google.android.gms) is not loaded in the protected Gesher runtime, so there is nothing to open. See https://github.com/gesher-runtime/gesher/issues/831",
+      "he": "שירותי Google Play (com.google.android.gms) אינם טעונים בסביבת גשר המוגנת, ולכן אין מה לפתוח. ראו https://github.com/gesher-runtime/gesher/issues/831"
+    },
     "cp_btn_enable_microg": {
       "en": "Enable Google Play (1-Click)",
       "he": "הפעל שירותי Google (הגדרה אוטומטית)"

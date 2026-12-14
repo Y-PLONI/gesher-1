@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -299,6 +300,53 @@ void PublishedFiles() {
   Check(RemoveDirectoryW(root.c_str()), "remove empty owned receipt directory");
   std::puts("PASS actual NTFS device receipts: exact identity, guest deletion and replacement refusal");
 }
+// A hidden gesher-launch shows only what a failed protected launch wrote to
+// GESHER_LAUNCH_ERROR_FILE. Real files, IPC stand-in.
+void LaunchFailureFile() {
+  wchar_t temp[32768]{}, path[32768]{};
+  Check(GetTempPathW(static_cast<DWORD>(std::size(temp)), temp) != 0, "launch error fixture root");
+  Check(GetTempFileNameW(temp, L"gle", 0, path) != 0, "launch error fixture file");
+  const auto contents = [&] {
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "open launch error fixture");
+    char bytes[4096]{};
+    DWORD count = 0;
+    Check(ReadFile(file, bytes, sizeof(bytes) - 1, &count, nullptr), "read launch error fixture");
+    CloseHandle(file);
+    return std::string(bytes, count);
+  };
+  const auto fill = [&](const char* text) {
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, TRUNCATE_EXISTING, 0, nullptr);
+    Check(file != INVALID_HANDLE_VALUE, "reset launch error fixture");
+    DWORD count = 0;
+    Check(WriteFile(file, text, static_cast<DWORD>(std::strlen(text)), &count, nullptr), "seed launch error fixture");
+    CloseHandle(file);
+  };
+  transport = ERROR_SUCCESS; response = 1;
+  SetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path);
+  Check(Route({L"launch", L"com.google.android.gms"}) == 1, "failed protected launch keeps its Windows error");
+  const auto reason = contents();
+  Check(reason.find("Windows error 1") != std::string::npos && reason.find("protected") != std::string::npos,
+      "failed protected launch tells the hidden launcher why");
+  fill("seed");
+  Check(Route({L"list"}) == 1 && contents() == "seed", "only a launch writes the launcher's error file");
+  Check(Route({L"--private-elevated", L"launch", L"org.example.app"}) == 1 && contents() == "seed",
+      "the elevated retry never writes to an environment-chosen path");
+  response = ERROR_CANCELLED;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_CANCELLED && contents() == "seed",
+      "a cancelled launch has nothing to report");
+  response = ERROR_SUCCESS;
+  Check(Route({L"launch", L"org.example.app"}) == ERROR_SUCCESS && contents() == "seed",
+      "a successful launch leaves the file alone");
+  Check(DeleteFileW(path), "remove launch error fixture");
+  response = 1;
+  Check(Route({L"launch", L"org.example.app"}) == 1 && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES,
+      "a launch error file that is not there is not created");
+  SetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", nullptr);
+  Check(Route({L"launch", L"org.example.app"}) == 1, "no launch error file is still a plain failure");
+  response = ERROR_SUCCESS;
+  std::puts("PASS launch failure reason reaches the hidden launcher's error file");
+}
 }
 namespace gesher::usb_storage {
 DWORD CallPrivateDevice(const PrivateDeviceRequest& request, PrivateDeviceReply* reply) {
@@ -380,6 +428,7 @@ int wmain(int argc, wchar_t** argv) {
   Check(!Route({L"input.apk", L"--Single-Process"}) && calls == before, "existing case-insensitive cohost flag stays separately supervised");
   Check(!Route({L"input.apk", L"--system-server"}) && calls == before, "explicit scoped mode stays separately supervised");
   StartSynchronization();
+  LaunchFailureFile();
   std::printf("PASS: %d private desktop routing checks (IPC and public-shell helper stand-ins)\n", checks);
   return 0;
 }

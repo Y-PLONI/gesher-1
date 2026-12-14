@@ -15,7 +15,8 @@ $tokens = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 foreach ($name in 'Get-FileStamp', 'Get-PanelAppIcon', 'Get-SeparateWindowApps', 'Get-InstalledApps', 'Update-AppsView', 'Update-AppsFilter',
-        'ConvertTo-ProxyValue', 'Read-ProxyProperties', 'ConvertFrom-PropertiesEscapes', 'Get-ProxySettings', 'Get-ProxyDisplayText') {
+        'ConvertTo-ProxyValue', 'Read-ProxyProperties', 'ConvertFrom-PropertiesEscapes', 'Get-ProxySettings', 'Get-ProxyDisplayText',
+        'Start-GoogleServicesApp') {
     $definitions = @($ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -99,6 +100,56 @@ try {
     Assert-Launch (@($appsList.ItemsSource).Count -eq 2 -and [Object]::ReferenceEquals($appsList.ItemsSource, $script:ViewState.AppItems) -and
         $script:AppSearchView.NoMatches.Visibility -eq [System.Windows.Visibility]::Collapsed -and
         $script:AppSearchView.Placeholder.Visibility -eq [System.Windows.Visibility]::Visible) 'Clearing the search did not restore every app'
+
+    # Google sign-in and the microG settings open com.google.android.gms. With the protected
+    # runtime's device running and the package missing from it (issue #831), the panel says
+    # so instead of starting a hidden launch that fails unseen. Stand-ins replace the device,
+    # the dialog and the process start; the production function and message catalog run.
+    . (Join-Path $repo 'tools/package/gesher-ui.ps1')
+    foreach ($language in 'en', 'he') {
+        $script:GesherUiLanguage = $language
+        $text = Get-GesherText 'cp_microg_not_in_device'
+        Assert-Launch ($text -like '*com.google.android.gms*' -and $text -like '*issues/831*') "The microG device message lost its package or issue reference ($language)"
+    }
+    $script:GesherUiLanguage = 'en'
+    $script:IsBusy = $false
+    $script:PrivateDesktop = $true
+    $script:DeviceStatus = 'ready'
+    $script:ListOutput = @("package`tcom.example.app`t1")
+    $script:ListFails = $false
+    $script:Calls = [Collections.Generic.List[string]]::new()
+    function Get-PrivateDeviceStatus { $script:DeviceStatus }
+    function Invoke-PrivateDesktopCommand([string[]] $Arguments) {
+        $script:Calls.Add('device:' + ($Arguments -join ' '))
+        if ($script:ListFails) { throw 'Private desktop command failed (1)' }
+        $script:ListOutput
+    }
+    function Show-ModernMessageDialog { param([string] $Title, [string] $Message, [bool] $IsError = $false) $script:Calls.Add("dialog:${IsError}:$Message") }
+    function Start-Process { param($FilePath, $ArgumentList, $WindowStyle) $script:Calls.Add('start:' + ($ArgumentList -join ' ')) }
+    function Write-PanelLog([string] $message) { $script:Calls.Add('log') }
+    $here = $scratch
+    $isHe = $false
+    $dialogText = Get-GesherText 'cp_microg_not_in_device'
+    Start-GoogleServicesApp
+    Assert-Launch (($script:Calls -join '|') -ceq "device:list|dialog:True:$dialogText") "A missing com.google.android.gms was launched hidden instead of reported: $($script:Calls -join '|')"
+    $script:Calls.Clear(); $script:ListOutput = @("package`tcom.example.app`t1", "package`tcom.google.android.gms`t240913")
+    Start-GoogleServicesApp
+    Assert-Launch (($script:Calls -join '|') -ceq 'device:list|start:launch com.google.android.gms') "A loaded com.google.android.gms was not launched: $($script:Calls -join '|')"
+    $script:Calls.Clear(); $script:ListOutput = @("package`tcom.google.android.gms.extra`t1")
+    Start-GoogleServicesApp
+    Assert-Launch (($script:Calls -join '|') -ceq "device:list|dialog:True:$dialogText") 'A package that only starts with the same name counted as loaded'
+    $script:Calls.Clear(); $script:DeviceStatus = 'stopped'; $script:ListOutput = @()
+    Start-GoogleServicesApp
+    Assert-Launch (($script:Calls -join '|') -ceq 'start:launch com.google.android.gms') "A stopped device was queried (it would start it): $($script:Calls -join '|')"
+    $script:Calls.Clear(); $script:DeviceStatus = 'ready'; $script:ListFails = $true
+    Start-GoogleServicesApp
+    Assert-Launch (($script:Calls -join '|') -ceq 'device:list|log|start:launch com.google.android.gms') "A failed package query blocked the launch: $($script:Calls -join '|')"
+    $script:Calls.Clear(); $script:ListFails = $false; $script:PrivateDesktop = $false
+    Start-GoogleServicesApp
+    Assert-Launch (($script:Calls -join '|') -ceq 'start:launch com.google.android.gms') 'The non-protected panel queried the private device'
+    $script:Calls.Clear(); $script:PrivateDesktop = $true; $script:IsBusy = $true
+    Start-GoogleServicesApp
+    Assert-Launch ($script:Calls.Count -eq 0) 'A busy panel started a launch'
     "PASS: control panel launch contracts ($script:Checks checks)"
 } finally {
     if (([IO.Path]::GetFullPath($scratch)).StartsWith($scratchRoot, [StringComparison]::OrdinalIgnoreCase)) {

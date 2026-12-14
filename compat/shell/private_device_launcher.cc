@@ -255,6 +255,28 @@ bool PrintObservedExit(const std::string& output, DWORD status) {
   }
   return observed;
 }
+// A hidden gesher-launch (Explorer, the Control Panel) reads no output; it shows
+// only the text in the file named by GESHER_LAUNCH_ERROR_FILE. Without this, a
+// failed protected launch exits silently. The operator's own message stays in
+// the private log (see PrivateDeviceOperator), so this names the Windows error
+// and the usual cause. Only the file gesher-launch already created is rewritten:
+// nothing is created, and the elevated retry never writes to a path the
+// environment chose.
+void WriteLaunchFailureFile(DWORD status) {
+  wchar_t path[32768]{};
+  const DWORD length = GetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path, 32768);
+  if (!length || length >= 32768) return;
+  const std::string text = "Gesher could not start the app in the protected runtime (Windows error " +
+      std::to_string(static_cast<unsigned long>(status)) + ").\n"
+      "The app may not be installed in the protected Gesher device, or it stopped while starting. "
+      "Export the Gesher logs from the Control Panel to see why.";
+  HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+  CloseHandle(file);
+}
 }
 int CompletePrivateApkInfo(const std::wstring& report) {
   HANDLE input = CreateFileW(report.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -490,6 +512,8 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
     if (integrated != ERROR_SUCCESS) std::fprintf(stderr, "Gesher desktop integration failed (Windows error %lu).\n", static_cast<unsigned long>(integrated));
   }
   const bool application_exit = request.operation == PrivateDeviceOperation::kLaunch && PrintObservedExit(reply.output, status);
+  if (status != ERROR_SUCCESS && !application_exit && !elevated_retry && status != ERROR_CANCELLED &&
+      request.operation == PrivateDeviceOperation::kLaunch) WriteLaunchFailureFile(status);
   if (status != ERROR_SUCCESS && !application_exit) std::fprintf(stderr,
       "Gesher private device failed (Windows error %lu). The installed protected runtime is required.\n",
       static_cast<unsigned long>(status));
