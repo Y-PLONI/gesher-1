@@ -190,6 +190,10 @@ int32_t TagReader::NextTag(uint32_t timeout_ms, Tag* tag) {
     }
     const int32_t rc = backend_.WaitForChange(&states, wait);
     if (rc == kScardTimeout) continue;
+    if (rc == kScardUnknownReader) {
+      listed_ = false;  // a reader left between listing and waiting
+      continue;
+    }
     if (rc != kScardSuccess) {
       if (rc != kScardCancelled) listed_ = false;
       return rc;

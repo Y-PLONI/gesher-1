@@ -225,8 +225,8 @@ question 2).
 
 ## Verification
 
-Phase 1: `nfc_reader_test` (66 checks: reader classification, ATR parsing, discovery,
-once-per-arrival delivery, reader arrival, cancel, contact slots never connected, storage
+Phase 1: `nfc_reader_test` (68 checks: reader classification, ATR parsing, discovery,
+once-per-arrival delivery, reader arrival and removal, cancel, contact slots never connected, storage
 and contact cards untouched, transceive forwarding, CLA `FF`/length refusal, lost tags,
 reset on release), built with MSVC and with mutation runs that fail it.
 `nfc_reader_probe` without arguments on a PC whose only reader is a contact slot lists it as

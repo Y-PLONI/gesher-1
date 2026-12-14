@@ -18,6 +18,7 @@ static_assert(kScardSuccess == SCARD_S_SUCCESS);
 static_assert(kScardCancelled == static_cast<int32_t>(SCARD_E_CANCELLED));
 static_assert(kScardInvalidParameter == static_cast<int32_t>(SCARD_E_INVALID_PARAMETER));
 static_assert(kScardInsufficientBuffer == static_cast<int32_t>(SCARD_E_INSUFFICIENT_BUFFER));
+static_assert(kScardUnknownReader == static_cast<int32_t>(SCARD_E_UNKNOWN_READER));
 static_assert(kScardTimeout == static_cast<int32_t>(SCARD_E_TIMEOUT));
 static_assert(kScardSharingViolation == static_cast<int32_t>(SCARD_E_SHARING_VIOLATION));
 static_assert(kScardNoSmartcard == static_cast<int32_t>(SCARD_E_NO_SMARTCARD));

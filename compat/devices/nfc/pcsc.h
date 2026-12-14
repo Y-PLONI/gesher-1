@@ -24,6 +24,7 @@ enum : int32_t {
   kScardCancelled = static_cast<int32_t>(0x80100002),
   kScardInvalidParameter = static_cast<int32_t>(0x80100004),
   kScardInsufficientBuffer = static_cast<int32_t>(0x80100008),
+  kScardUnknownReader = static_cast<int32_t>(0x80100009),
   kScardTimeout = static_cast<int32_t>(0x8010000A),
   kScardSharingViolation = static_cast<int32_t>(0x8010000B),
   kScardNoSmartcard = static_cast<int32_t>(0x8010000C),
