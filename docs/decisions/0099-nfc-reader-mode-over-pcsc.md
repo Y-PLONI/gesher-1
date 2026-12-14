@@ -1,11 +1,13 @@
 # 0099: NFC reader mode over the PC's contactless smart-card reader (devices track)
 
-Status: proposed, 2026-12-14. Phase 1 (the PC/SC layer: reader discovery, ISO-DEP tag
-discovery and transceive, host contracts and a manual probe) is implemented in
-`compat/devices/nfc/` and not yet linked into the runtime. Phases 2-4 (framework classes,
-the unprotected runtime, the protected-runtime broker) need a maintainer decision on the
-open questions below before they start. Until then `NfcAdapter.getDefaultAdapter` stays
-`null` and no `android.hardware.nfc*` feature is reported.
+Status: proposed, 2026-12-14; revised the same day after a test on real hardware showed
+that reader names mislead and that transit cards present a T=0 ATR. Phase 1 (the PC/SC
+layer: reader classification, ISO-DEP and Calypso tag discovery, transceive over T=1 and
+T=0, host contracts and a manual probe) is implemented in `compat/devices/nfc/` and not
+yet linked into the runtime. Phases 2-4 (framework classes, the unprotected runtime, the
+protected-runtime broker) need a maintainer decision on the open questions below before
+they start. Until then `NfcAdapter.getDefaultAdapter` stays `null` and no
+`android.hardware.nfc*` feature is reported.
 
 ## Context
 
@@ -19,59 +21,121 @@ Applications that read contactless cards cannot run their main operation. A user
 case is an Israeli public-transport top-up app (Rav-Kav Online): its Cordova plugin asks
 `isNfcEnabled` right after start and the app then reports that no NFC component exists.
 The app's logs show nothing after that question, so what it uses next (reader mode or
-foreground dispatch, which tag technologies) is not observed; transit cards of this kind
-are publicly described as Calypso cards (ISO/IEC 14443 Type B), which Android apps reach
-through `IsoDep`. That is the minimum this record targets; the app itself still has to be
-observed once an adapter exists.
+foreground dispatch, which tag technologies) is not observed. Its cards are Calypso transit
+cards, which Android apps reach through `IsoDep`. That is the minimum this record targets;
+the app itself still has to be observed once an adapter exists.
 
 What Windows offers:
 
 - **PC/SC (`winscard.dll`, the Smart Card service).** Contactless readers, both USB CCID
-  readers and laptop NFC controllers driven by Windows' NFC class extension, present a card
-  in the field as a smart card. PC/SC Part 3 defines how: the reader builds an ATR
+  readers and laptop NFC controllers, present a card in the field as a smart card. PC/SC
+  Part 3 defines how for most cards: the reader builds an ATR
   (`3B 8n 80 01 <historical bytes> TCK`; storage cards carry RID `A0 00 00 03 06` with a
   standard and card-name byte), answers the `FF CA 00 00 00` GET DATA pseudo-APDU with the
   UID (PUPI for Type B), and exchanges ISO/IEC 7816-4 APDUs with ISO-DEP cards over
-  `SCardTransmit`. This is exactly Android's `IsoDep.transceive` contract.
+  `SCardTransmit`. `SCardGetStatusChange` reports a reader's state and the ATR of a card
+  present without connecting to it.
 - **`Windows.Devices.SmartCards` (WinRT).** The same readers, plus `SmartCardReader.Kind`
   (`Nfc` for NFC class-extension readers) and `SmartCardConnection.TransmitAsync`. It needs
   the `sharedUserCertificates` capability in an AppContainer and adds nothing for
-  transceive; it may help to classify readers (open question 1).
+  transceive.
 - **`Windows.Networking.Proximity` (ProximityDevice).** NDEF publish/subscribe between
   devices and NDEF tag messages. It exposes neither a tag's UID nor APDU exchange, so it
   cannot back reader mode or `IsoDep`; at most it could later back NDEF-only paths. Not used.
 
-Many PCs have no NFC reader Windows can use. A laptop's security chip may expose only a
-contact slot (for example "... Contacted SmartCard 0"), and laptop NFC hardware that is
-present may be off in firmware setup. CONTRIBUTING.md requires that such a PC keeps
-Android's no-NFC behaviour.
+What a real PC showed (read-only: `SCardListReaders`, `SCardGetStatusChange` and the WinRT
+reader enumeration; no connection to the card). A laptop whose security chip exposes a
+single PC/SC reader named "Broadcom Corp Contacted SmartCard 0", which WinRT reports as
+`Kind == Generic`, not `Nfc`, is nevertheless the laptop's contactless interface: with a
+Calypso transit card on the palm rest the reader is `PRESENT` and reports a 19-byte ATR
+`3B 6F 00 00 80 5A ...` (T=0 only, TB1 and TC1, 15 historical bytes: category `80`, the
+compact-TLV object `5A` with ten bytes of Calypso startup information, status `82 90 00`),
+and the transport operator's website reads the card through it. Neither the reader's name
+nor WinRT says the reader is contactless, and the card's ATR is not PC/SC Part 3's.
+
+Other PCs have no NFC reader Windows can use, or one that is off in firmware setup.
+CONTRIBUTING.md requires that such a PC keeps Android's no-NFC behaviour.
 
 ## Decision
 
-### What backs NFC
+### Which readers are the PC's NFC readers
 
-Android's NFC reader mode is backed by the PC's contactless smart-card reader through
-PC/SC. Phase 1 covers ISO/IEC 14443-4 (ISO-DEP) cards, Android's `IsoDep`:
+An NFC adapter exists only while Windows exposes a reader Gesher can justify as the PC's
+contactless reader (`ClassifyReader`). The signals, strongest first:
 
-- **An adapter exists only while Windows exposes a contactless reader.** A reader counts
-  when its PC/SC name identifies a contactless interface: the words "Contactless", "PICC",
-  "NFC" or a "CL" word, and never "Contacted", "Contact" or "SAM"
-  (`IsContactlessReaderName`). A contact slot is never presented as NFC. A contactless
-  reader whose name does not say so is not counted; see open question 1.
-- **Only a contactless ISO-DEP card is a tag.** Discovery connects exclusively over T=1,
-  parses the ATR as PC/SC Part 3 builds it (`ParseAtr`, TCK checked), and delivers a tag
-  only for an ISO/IEC 14443-4 card. Storage cards (MIFARE Classic and Ultralight, FeliCa,
-  ISO 15693) and any non-contactless ATR are left untouched and are not delivered in this
-  phase: Android's `NfcA`/`MifareClassic`/`NfcF`/`NfcV` need raw frames that PC/SC readers
-  expose only through vendor-specific commands.
-- **Discovery sends nothing to the card.** Connecting powers the card, as entering a
-  phone's field does; the only command is the reader's GET DATA for the UID. When a reader
-  does not answer it, the tag's id is empty rather than invented. A card is delivered once
-  per arrival (the reader's insertion count tells a swapped card from the same one) and
-  again only after it leaves and returns.
-- **Transceive is the application's own exchange.** The command APDU goes to the card
-  unchanged and the card's full answer, data and status word, comes back unchanged.
-  Commands with class byte `FF` are refused, not forwarded: PC/SC readers execute that
+1. **An explicit marking**, by exact PC/SC reader name (phase 2 adds the device instance ID
+   from `SCardGetReaderDeviceInstanceId`, which survives renaming): the user's choice in the
+   Control Center ("Use this reader for NFC"), or a maintainer-decided list of known
+   readers. A "not NFC" marking also exists. Markings win over every other signal; like
+   choosing a real camera or describing its mounting, the user describes real hardware.
+2. **The reader's name** says it is contactless: the words "Contactless", "PICC", "NFC" or
+   "CL", and not "SAM" (`HasContactlessName`). A hint only: an absent word proves nothing,
+   so a contact-sounding name is no veto.
+3. **WinRT `SmartCardReader.Kind == Nfc`** (phase 2; read-only, no card access).
+
+A card's ATR is **not** a signal for the adapter. An adapter that appeared only while a card
+lay on the reader would answer `isEnabled()` wrongly for apps that check before the user
+presents the card (Rav-Kav Online asks at start). Instead, Gesher observes readers
+read-only (`ObserveReaders`: `SCardGetStatusChange`, no connection) and, when an unmarked
+reader reports a contactless-card ATR, the Control Center proposes the marking: "A
+contactless card was detected on <reader>. Use this reader for NFC?". The marking is stored
+per PC and takes effect at the next runtime start, when system features are computed.
+Whether a PC/SC Part 3 ATR, which only contactless readers build, may mark a reader without
+asking is open question 1; a Calypso-form ATR may not, because dual-interface cards present
+the same form on a contact slot. `SCardGetAttrib` (vendor name, IFD type) needs a connection
+and has no standard "contactless" attribute; it is diagnostic only.
+
+A reader without a marking, a contactless name or `Kind == Nfc` is not classified, whatever
+card lies on it, and Android apps see no adapter (`null`, no `android.hardware.nfc`).
+Gesher does not guess.
+
+### Which cards are tags
+
+The ATR the Smart Card service reports before any connection decides whether Gesher powers
+the card at all (`ParseAtr`, interface bytes parsed per ISO/IEC 7816-3, TCK checked when
+present):
+
+- **PC/SC Part 3 ISO/IEC 14443-4 ATR** (T=1): an ISO-DEP tag, Android's `IsoDep`.
+- **Calypso-form ATR**: TS `3B`, any interface bytes, historical bytes `80`, then
+  compact-TLV objects that fill them exactly, the first being `5A` (ten bytes of Calypso
+  startup information). Readers present Calypso transit cards so, over T=0 or T=1. The card
+  answers ISO/IEC 7816-4 APDUs, so it is an `IsoDep` tag too. `NfcB` is not reported: the
+  ATR does not say whether the card answered over ISO/IEC 14443 Type B or the older
+  Innovatron (B') protocol, and Gesher has no ATQB to give `NfcB`. `getHistoricalBytes`
+  and `getHiLayerResponse` return `null`: the ATR's bytes are neither an ATS nor an ATTRIB
+  answer. Calypso applications read the startup information from SELECT's answer, as on
+  Android.
+- **Not delivered, never connected:** PC/SC Part 3 storage cards (MIFARE Classic and
+  Ultralight, FeliCa, ISO 15693: Android's `NfcA`/`MifareClassic`/`NfcF`/`NfcV` need raw
+  frames that PC/SC readers expose only through vendor-specific commands), any other ATR
+  (a contact card, or an unknown one), a reader that reports no ATR. The ATR read after
+  connecting is checked again; a mismatch leaves the card untouched.
+
+Discovery sends nothing to the card. Connecting powers it, as entering a phone's field does;
+the only command is the reader's GET DATA for the UID. When the reader does not answer it
+(readers may not for Calypso cards), the tag's id is empty rather than invented. A card is
+delivered once per arrival (the reader's insertion count tells a swapped card from the same
+one) and again only after it leaves and returns.
+
+### Transceive
+
+The application's APDU goes to the card and the card's answer, data and status word, comes
+back:
+
+- **T=1** (ISO-DEP readers): the APDU and the answer pass unchanged.
+- **T=0** (the Calypso reader above): the APDU travels as ISO/IEC 7816-3 (12.2) carries
+  short APDUs over T=0. Case 1 is sent with P3 `00`; case 3 unchanged; case 4 without its Le,
+  and when the card answers `61xx` Gesher fetches the answer with GET RESPONSE
+  (`<CLA> C0 00 00 xx`, in the command's own class so a logical channel or Calypso's class
+  `94` is kept), repeating while the card says `61xx` (at most 256 exchanges and 64 KiB);
+  case 2 answered `6Cxx` is sent again with Le `xx`. The application receives the
+  assembled data and the card's final status word, the same APDU-level result an Android
+  phone's ISO-DEP link gives. Extended-length APDUs cannot travel over T=0 and are refused.
+  A case 4 answered with a warning (`62xx`/`63xx`) is returned as the card gave it, without
+  the GET RESPONSE ISO/IEC 7816-3 then allows. Calypso defines GET RESPONSE for its T=0
+  contact interface; whether a top-up's secure session behaves the same through this
+  reader is not yet verified.
+- Commands with class byte `FF` are refused, not forwarded: PC/SC readers execute that
   class themselves (load keys, change configuration, send raw frames), while `IsoDep`
   addresses the tag. APDUs longer than 261 bytes are refused, and
   `isExtendedLengthApduSupported` stays false, because PC/SC has no portable way to learn a
@@ -80,6 +144,10 @@ PC/SC. Phase 1 covers ISO/IEC 14443-4 (ISO-DEP) cards, Android's `IsoDep`:
   activity pauses, or it releases the tag), so a selected application or an authenticated
   secure session never outlives the app that set it up. Another app on the same card starts
   from a fresh card, as it would after the card left a phone's field.
+- **Exclusive connection.** The receiving app's card is connected exclusively, so no other
+  process interleaves commands with its session. While another process holds the card (the
+  operator's website in a browser does), discovery cannot connect and retries every 100 ms
+  without sending anything; the app sees no tag until the other process lets go.
 
 The PC/SC calls sit behind a `Backend` interface (`compat/devices/nfc/pcsc.h`). The only
 production backend is `WinScardBackend()` (`pcsc_win.cc`). Tests define their own backend
@@ -131,7 +199,8 @@ Replacing the compatibility classes in `app/java/android/nfc/`:
   runs only while some activity of the app holds reader mode. `FLAG_READER_NFC_A` or
   `FLAG_READER_NFC_B` must be requested; tags are delivered on a binder thread, as on
   Android. `FLAG_READER_NO_PLATFORM_SOUNDS` is accepted (Gesher plays none).
-- `Tag`: a real `getId()`, `getTechList()` = `{"android.nfc.tech.IsoDep"}` in phase 2,
+- `Tag`: a real `getId()` (possibly empty, see above), `getTechList()` =
+  `{"android.nfc.tech.IsoDep"}` in phase 2,
   parcelable within the app's process (its parcel names a tag serial that only the
   process's own NFC client resolves).
 - `android.nfc.tech.TagTechnology`, `BasicTagTechnology` and `IsoDep` (`get`, `connect`,
@@ -145,8 +214,8 @@ Replacing the compatibility classes in `app/java/android/nfc/`:
 
 Whether a Type A or Type B card is in the field is not portable PC/SC information: the ATR
 of an ISO-DEP card does not say. Phase 2 therefore reports `IsoDep` without `NfcA`/`NfcB`
-rather than guessing; `getHistoricalBytes` returns the ATR's historical bytes (open
-question 2).
+rather than guessing; for a PC/SC Part 3 ISO-DEP card `getHistoricalBytes` returns the ATR's
+historical bytes, for a Calypso-form card `null` (open question 3).
 
 ### Permissions, consent and lifecycle
 
@@ -164,7 +233,8 @@ question 2).
 
 ### Honesty and failures
 
-- No contactless reader: `getDefaultAdapter` is `null`, no NFC feature. A reader removed
+- No reader justified as NFC (no marking, no contactless name, no `Kind == Nfc`):
+  `getDefaultAdapter` is `null`, no NFC feature, whatever card lies on a reader. A reader removed
   while an app runs: `isEnabled()` becomes false and `ACTION_ADAPTER_STATE_CHANGED`
   (`STATE_OFF`) is broadcast; Gesher never reports `STATE_ON` without a reader.
 - Smart Card service stopped or denied: the adapter is disabled, not faked.
@@ -180,6 +250,14 @@ question 2).
   every app container, and gives an app every reader and `SCardControl`. Rejected.
 - **Counting every PC/SC reader as NFC.** A contact slot would appear as NFC hardware.
   Rejected (CONTRIBUTING.md, honest capabilities).
+- **Trusting reader names alone, in either direction.** The test PC's contactless interface
+  is named "Contacted SmartCard". Names are a positive hint only; markings decide the rest.
+- **An adapter while a contactless-card ATR is present.** The adapter would come and go
+  with the card, and `isEnabled()` would be false when apps ask before the card is
+  presented. Rejected; the ATR only proposes a stable marking.
+- **Passing T=0's `61xx`/`6Cxx` to the application.** Android apps written for an ISO-DEP
+  link expect the whole answer of a case 4 APDU; `61xx` is a T=0 transport detail that
+  ISO/IEC 7816-3 resolves below the APDU layer. Rejected (open question 4).
 - **A fake PC/SC backend selectable by an environment variable**, as Bluetooth has. Kept
   out of production binaries; tests own their backend.
 - **Guessing NfcA/NfcB from the ATR length.** Type A ATS historical bytes can have any
@@ -187,8 +265,11 @@ question 2).
 
 ## Consequences
 
-- On a PC with a contactless PC/SC reader (USB, or laptop NFC enabled in firmware), apps
-  using reader mode with `IsoDep` can read and write ISO-DEP cards through it.
+- On a PC with a contactless PC/SC reader that is named so or marked (USB, or a laptop's
+  NFC interface), apps using reader mode with `IsoDep` can exchange APDUs with ISO-DEP and
+  Calypso cards through it.
+- A laptop whose NFC interface has a misleading name needs one marking (Control Center)
+  before apps see an adapter.
 - On a PC without one, nothing changes for applications.
 - Apps that need `NfcA`/`NfcB` objects, MIFARE, NDEF tags, foreground dispatch (until
   phase 3) or card emulation still find those unavailable.
@@ -196,9 +277,11 @@ question 2).
 
 ## Phases
 
-1. **Done:** `compat/devices/nfc/pcsc.h`, `pcsc_win.cc`, `nfc_reader.h/.cc`;
-   `tests/native/nfc_reader_test.cc` (CI native shard); `tests/native/nfc_reader_probe.cc`
-   (manual).
+1. **Done:** `compat/devices/nfc/pcsc.h`, `pcsc_win.cc`, `nfc_reader.h/.cc`
+   (`ClassifyReader` with a `ReaderPolicy` of markings, `ObserveReaders`, ISO-DEP and
+   Calypso tags, T=0 APDU transport); `tests/native/nfc_reader_test.cc` (CI native shard);
+   `tests/native/nfc_reader_probe.cc` (manual; `--reader-is-nfc` stands in for the
+   Control Center marking).
 2. **Framework and unprotected runtime:** `compat/devices/nfc/nfc_jni.cc` (natives
    `nativeReaders`, `nativeStart`, `nativeNextTag`, `nativeTransceive`, `nativePresent`,
    `nativeRelease`, `nativeCancel`, registered from `devices_jni.cc`'s
@@ -206,7 +289,9 @@ question 2).
    `devices.cmake` and link `winscard`; `app/java/com/gesher/server/WindowsNfc.java`
    (natives); `NfcAdapter`, `NfcManager`, `Tag`, `TagLostException`, `tech/TagTechnology`,
    `tech/BasicTagTechnology`, `tech/IsoDep`; `NfcFrameworkInitializer` moved to `app/java`;
-   `PackageManagerService.addNfcFeatures` (feature `android.hardware.nfc` only, at start);
+   `PackageManagerService.addNfcFeatures` (feature `android.hardware.nfc` only, at start,
+   from the same classification and the stored markings); the Control Center's reader
+   marking and its read-only proposal from `ObserveReaders`; WinRT `Kind == Nfc`;
    `docs/system-features.md` (move the row to Reported), `docs/devices.md`;
    `tests/dex-services/gesher/services/NdefDataContractTest.java` hardware contracts
    updated (null adapter without a reader) and a new `NfcReaderModeContractTest` over a
@@ -225,29 +310,42 @@ question 2).
 
 ## Verification
 
-Phase 1: `nfc_reader_test` (68 checks: reader classification, ATR parsing, discovery,
-once-per-arrival delivery, reader arrival and removal, cancel, contact slots never connected, storage
-and contact cards untouched, transceive forwarding, CLA `FF`/length refusal, lost tags,
-reset on release), built with MSVC and with mutation runs that fail it.
-`nfc_reader_probe` without arguments on a PC whose only reader is a contact slot lists it as
-"not NFC" and reports the adapter absent, connecting to nothing. Not yet verified: the
-LLVM-MinGW build, a contactless reader, a real ISO-DEP card, anything in ART.
+Phase 1: `nfc_reader_test` (107 checks: reader names and markings, ATR parsing for PC/SC
+Part 3 and Calypso forms, APDU cases, read-only observation, discovery, once-per-arrival
+delivery, reader arrival and removal, cancel, unmarked readers and non-deliverable cards
+never connected, T=1 forwarding, T=0 case 1-4 transport with GET RESPONSE and `6Cxx`, CLA
+`FF`/length/extended refusal, lost tags, reset on release), built with MSVC; seven separate
+mutations (Le kept on T=0 case 4, no GET RESPONSE, no pre-connect gate, GET RESPONSE in class
+`00`, markings ignored, CLA `FF` forwarded, no `6Cxx` retry) each fail it.
+
+On the laptop described above, `nfc_reader_probe` (read-only) classifies the reader as not
+NFC without a marking and as NFC with `--reader-is-nfc`, and identifies the card present as
+a Calypso-form ATR of 19 bytes, connecting to nothing. Its tag mode stopped before
+connecting because another process (the operator's website) held the reader. Not yet
+verified: a connection to a real card and any transceive with one, the LLVM-MinGW build,
+anything in ART.
 
 ## Open questions for maintainers
 
-1. **Reader classification.** Name words miss contactless readers that do not say so in
-   their PC/SC name (for example ACS ACR122U, "ACS ACR122 0"). Should Gesher also use
-   WinRT `SmartCardReader.Kind == Nfc`, a list of known reader models, or let the user mark
-   a real reader as contactless in the Control Center (describing real hardware, like a
-   camera's mounting)?
-2. **NfcA/NfcB.** Report `IsoDep` alone, or add `NfcA`/`NfcB` only for readers whose
+1. **Reader marking.** May the Control Center mark a reader as NFC on the user's
+   confirmation after a read-only observation of a contactless-card ATR, as proposed? May a
+   PC/SC Part 3 ATR (built only by contactless readers) mark it without asking? Key by
+   reader name or device instance ID? Should a maintainer list of known readers exist?
+2. **Adapter presence.** This record rejects an adapter that exists only while a card is
+   present and requires a stable classification. Agreed?
+3. **NfcA/NfcB.** Report `IsoDep` alone, or add `NfcA`/`NfcB` only for readers whose
    vendor-specific commands reveal the card type?
-3. **Reset on release.** Resetting the card when a tag is released isolates apps from each
+4. **T=0 transport.** Gesher completes case 2/4 APDUs over T=0 with GET RESPONSE and the
+   `6Cxx` retry (ISO/IEC 7816-3), so apps receive what an ISO-DEP link gives. Is this the
+   desired behaviour, including the GET RESPONSE class rule and leaving `62xx`/`63xx`
+   warnings as they are?
+5. **Reset on release.** Resetting the card when a tag is released isolates apps from each
    other; is a reset acceptable for apps that release and re-acquire the same tag (Android
    keeps the card powered while it stays in the field)?
-4. **Exclusive connection.** Windows' own smart-card plug-and-play may hold a card briefly;
-   discovery retries on sharing violations. Is exclusive access for the receiving app the
-   desired policy?
-5. **Scope.** Is backing `IsoDep` with a USB contactless reader the user attaches "the PC's
-   real equivalent" of a phone's NFC, needing no listed adaptation? (This record assumes
-   yes: the operation, reading the card the user presents, is the same.)
+6. **Exclusive connection and other users of the reader.** A browser using the same reader
+   (the operator's website) holds the card, and the Android app then sees no tag. Should
+   Gesher tell the user, and is exclusive access for the receiving app the desired policy?
+7. **Scope.** Is backing `IsoDep` with the PC's own contactless interface or a USB reader the
+   user attaches "the PC's real equivalent" of a phone's NFC, and is the user's reader
+   marking a description of real hardware that needs no listed adaptation? (This record
+   assumes yes for both.)
