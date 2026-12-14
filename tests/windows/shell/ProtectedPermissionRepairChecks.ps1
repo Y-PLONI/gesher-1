@@ -26,6 +26,42 @@ public static class PermissionRepairFixture {
         return (IDisposable)repairType.GetMethod("Backup", BindingFlags.NonPublic | BindingFlags.Static)
             .Invoke(null, new object[]{root, path, desktop, original});
     }
+    public sealed class SecuritySnapshot {
+        public string Bytes;
+        public string Sddl;
+        public string DaclBytes;
+        public string Flags;
+    }
+    [DllImport("kernel32.dll", EntryPoint="CreateFileW", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle OpenSecurityHandle(string path, uint access, uint share, IntPtr security,
+        uint creation, uint flags, IntPtr template);
+    [DllImport("ntdll.dll")] static extern int NtQuerySecurityObject(SafeFileHandle file, uint information,
+        [Out] byte[] descriptor, uint length, out uint required);
+    [DllImport("ntdll.dll")] static extern uint RtlNtStatusToDosError(int status);
+    public static SafeFileHandle Observe(string path) {
+        SafeFileHandle file = OpenSecurityHandle(path, 0x20000, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (file.IsInvalid) { int error = Marshal.GetLastWin32Error(); file.Dispose(); throw new Win32Exception(error, "Open fixture security observer"); }
+        return file;
+    }
+    public static SecuritySnapshot Snapshot(SafeFileHandle file) {
+        uint required;
+        int status = NtQuerySecurityObject(file, 7, null, 0, out required);
+        if ((status != unchecked((int)0xc0000023) && status != unchecked((int)0x80000005)) || required < 20 || required > 65536)
+            throw new InvalidOperationException("Unexpected native security sizing result: " + status + "/" + required);
+        byte[] bytes = new byte[required];
+        status = NtQuerySecurityObject(file, 7, bytes, (uint)bytes.Length, out required);
+        if (status < 0) throw new Win32Exception((int)RtlNtStatusToDosError(status), "Query fixture raw security");
+        if (required > bytes.Length || required < 20) throw new InvalidOperationException("Invalid native descriptor length");
+        Array.Resize(ref bytes, (int)required);
+        RawSecurityDescriptor descriptor = new RawSecurityDescriptor(bytes, 0);
+        byte[] dacl = new byte[descriptor.DiscretionaryAcl.BinaryLength];
+        descriptor.DiscretionaryAcl.GetBinaryForm(dacl, 0);
+        return new SecuritySnapshot {
+            Bytes = Convert.ToBase64String(bytes), DaclBytes = Convert.ToBase64String(dacl),
+            Sddl = descriptor.GetSddlForm(AccessControlSections.Owner | AccessControlSections.Group | AccessControlSections.Access),
+            Flags = descriptor.ControlFlags.ToString()
+        };
+    }
     [StructLayout(LayoutKind.Sequential, Pack=4)] struct Privilege { public uint Count; public long Luid; public uint Attributes; }
     [StructLayout(LayoutKind.Sequential)] struct Security { public int Length; public IntPtr Descriptor; public int Inherit; }
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
@@ -85,6 +121,11 @@ public static class PermissionRepairFixture {
 }
 '@
 function Assert-Repair([bool] $Condition, [string] $Message) { if (-not $Condition) { throw $Message } }
+function Assert-RawUnchanged($Before, $After, [string] $Stage) {
+    Write-Output ("{0}: native SDDL before: {1}; after: {2}; flags before/after: {3}/{4}" -f $Stage, $Before.Sddl, $After.Sddl, $Before.Flags, $After.Flags)
+    Assert-Repair ($Before.DaclBytes -ceq $After.DaclBytes) "$Stage changed raw DACL bytes. Before: $($Before.Sddl) After: $($After.Sddl)"
+    Assert-Repair ($Before.Bytes -ceq $After.Bytes) "$Stage changed raw owner/group/control/descriptor bytes. Before: $($Before.Sddl) After: $($After.Sddl)"
+}
 $desktop = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $runtime = 'S-1-5-80-3431330174-1621160175-1968007349-1032732374-2992540973'
 $package = 'S-1-15-2-1244526261-198042309-1900378226-2254857800-999549565-4158126535-3692790379'
@@ -109,6 +150,9 @@ function Assert-Refused([string] $Anchor, [string] $Sid = $desktop) {
     Assert-Repair ((Get-Acl -LiteralPath $root).Sddl -ceq $before) 'Refused repair changed root security'
     Assert-Repair (@(Get-ChildItem -LiteralPath $root -Force).Count -eq $filesBefore) 'Refused repair created files'
 }
+$childObserver = $null
+$fileObserver = $null
+$rootObserver = $null
 try {
     $anchor = New-RepairRoot success "O:SYG:SYD:PAI$basic$explorer$runtimeAce"
     $root = Join-Path $anchor 'Gesher Protected Android'
@@ -116,9 +160,18 @@ try {
     [void][IO.Directory]::CreateDirectory($child)
     $document = Join-Path $child 'user-data.bin'
     [IO.File]::WriteAllBytes($document, [byte[]](0..255))
+    # Query the same held objects through ntdll before any named/.NET getter.
+    $childObserver = [PermissionRepairFixture]::Observe($child)
+    $fileObserver = [PermissionRepairFixture]::Observe($document)
+    $rootObserver = [PermissionRepairFixture]::Observe($root)
+    $childRawBefore = [PermissionRepairFixture]::Snapshot($childObserver)
+    $fileRawBefore = [PermissionRepairFixture]::Snapshot($fileObserver)
+    $rootRawBefore = [PermissionRepairFixture]::Snapshot($rootObserver)
     $childBefore = (Get-Acl -LiteralPath $child).Sddl
     $fileBefore = (Get-Acl -LiteralPath $document).Sddl
     $rootBefore = (Get-Acl -LiteralPath $root).Sddl
+    Assert-RawUnchanged $childRawBefore ([PermissionRepairFixture]::Snapshot($childObserver)) 'Initial directory Get-Acl'
+    Assert-RawUnchanged $fileRawBefore ([PermissionRepairFixture]::Snapshot($fileObserver)) 'Initial file Get-Acl'
     $beforeDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new($rootBefore)
     $beforeOwnerDacl = $beforeDescriptor.GetSddlForm([Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
     # Exercise backup creation independently before the DACL mutation so an
@@ -128,8 +181,12 @@ try {
     try {
         $probeOriginal = [PermissionRepairFixture]::Read([GesherPermissionRepair], $backupRoot)
         $probeBackup = [PermissionRepairFixture]::Backup([GesherPermissionRepair], $backupRoot, $root, $desktop, $probeOriginal)
+        Assert-RawUnchanged $childRawBefore ([PermissionRepairFixture]::Snapshot($childObserver)) 'Backup directory before Get-Acl'
+        Assert-RawUnchanged $fileRawBefore ([PermissionRepairFixture]::Snapshot($fileObserver)) 'Backup file before Get-Acl'
         $childAfterBackup = (Get-Acl -LiteralPath $child).Sddl
         $fileAfterBackup = (Get-Acl -LiteralPath $document).Sddl
+        Assert-RawUnchanged $childRawBefore ([PermissionRepairFixture]::Snapshot($childObserver)) 'Backup directory after Get-Acl'
+        Assert-RawUnchanged $fileRawBefore ([PermissionRepairFixture]::Snapshot($fileObserver)) 'Backup file after Get-Acl'
         Assert-Repair ($childAfterBackup -ceq $childBefore) "Backup creation changed descendant directory DACL. Before: $childBefore After: $childAfterBackup"
         Assert-Repair ($fileAfterBackup -ceq $fileBefore) "Backup creation changed descendant file DACL. Before: $fileBefore After: $fileAfterBackup"
     } finally {
@@ -137,6 +194,12 @@ try {
         $backupRoot.Dispose()
     }
     $backup = [GesherPermissionRepair]::RepairAtAnchor($anchor, $desktop, $runtime)
+    $childRawAfter = [PermissionRepairFixture]::Snapshot($childObserver)
+    $fileRawAfter = [PermissionRepairFixture]::Snapshot($fileObserver)
+    $rootRawAfter = [PermissionRepairFixture]::Snapshot($rootObserver)
+    Write-Output ("Native root flags before/after: {0}/{1}; native root SDDL before: {2}; after: {3}" -f $rootRawBefore.Flags, $rootRawAfter.Flags, $rootRawBefore.Sddl, $rootRawAfter.Sddl)
+    Assert-RawUnchanged $childRawBefore $childRawAfter 'Repair directory before Get-Acl'
+    Assert-RawUnchanged $fileRawBefore $fileRawAfter 'Repair file before Get-Acl'
     $after = Get-Acl -LiteralPath $root
     Assert-Repair ($after.Owner -eq 'NT AUTHORITY\SYSTEM' -or $after.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') 'SYSTEM owner changed'
     $aces = @($after.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
@@ -145,8 +208,12 @@ try {
     Assert-Repair $after.AreAccessRulesProtected 'Protected DACL changed'
     $childAfter = (Get-Acl -LiteralPath $child).Sddl
     $fileAfter = (Get-Acl -LiteralPath $document).Sddl
-    Assert-Repair ($childAfter -ceq $childBefore) "Descendant directory DACL changed. Before: $childBefore After: $childAfter"
-    Assert-Repair ($fileAfter -ceq $fileBefore) "Descendant file DACL changed. Before: $fileBefore After: $fileAfter"
+    Assert-RawUnchanged $childRawBefore ([PermissionRepairFixture]::Snapshot($childObserver)) 'Repair directory after Get-Acl'
+    Assert-RawUnchanged $fileRawBefore ([PermissionRepairFixture]::Snapshot($fileObserver)) 'Repair file after Get-Acl'
+    # Only accept a named getter presentation difference after proving that the
+    # actual held objects stayed byte-exact through both the repair and getter.
+    Write-Output ("Directory Get-Acl presentation before: {0}; after: {1}" -f $childBefore, $childAfter)
+    Write-Output ("File Get-Acl presentation before: {0}; after: {1}" -f $fileBefore, $fileAfter)
     Assert-Repair ([Convert]::ToBase64String([IO.File]::ReadAllBytes($document)) -ceq [Convert]::ToBase64String([byte[]](0..255))) 'Application content changed'
     Assert-Repair ([IO.File]::ReadAllText($backup).Contains($beforeOwnerDacl)) 'Exact previous security missing from durable backup'
     $backupAcl = Get-Acl -LiteralPath $backup
@@ -219,4 +286,9 @@ try {
     }
     Write-Output 'Root-relative backup: in-place post-pin reparse mutation did not write outside the pinned directory.'
     Write-Output 'Protected permission repair: exact grant removed; backup, data, descendant ACLs, trust boundaries and reparse refusal passed.'
-} finally { Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue }
+} finally {
+    if ($null -ne $childObserver) { $childObserver.Dispose() }
+    if ($null -ne $fileObserver) { $fileObserver.Dispose() }
+    if ($null -ne $rootObserver) { $rootObserver.Dispose() }
+    Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+}
