@@ -191,7 +191,7 @@ struct Verification {
   HANDLE worker = nullptr;
   HANDLE ready = nullptr;     // set once the prompt is shown (or failed to be)
   bool shown = false;         // written before `ready`, read after it
-  bool controls_ok = false;   // WM_INITDIALOG built every control
+  bool controls_ok = false;   // WM_INITDIALOG built the controls and required owner timer
   HWND dialog = nullptr;      // owned by the prompt's thread
   std::atomic<HWND> dialog_handle{nullptr};
 
@@ -430,10 +430,10 @@ void SetLook(Verification* v, Look look, const wchar_t* status) {
 void Close(Verification* v) {
   if (v->animate && v->alpha > 0) {
     KillTimer(v->dialog, kTimerFadeIn);
-    SetTimer(v->dialog, kTimerFadeOut, kFrameMs, nullptr);
-  } else {
-    DestroyWindow(v->dialog);
+    if (SetTimer(v->dialog, kTimerFadeOut, kFrameMs, nullptr) != 0) return;
   }
+  // A failed animation timer must not prevent a finished prompt from closing.
+  DestroyWindow(v->dialog);
 }
 
 // Centers the prompt over the app's window, inside that monitor's work area.
@@ -535,11 +535,16 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
     if (v->animate) {
       SetWindowLongPtrW(dialog, GWL_EXSTYLE, GetWindowLongPtrW(dialog, GWL_EXSTYLE) | WS_EX_LAYERED);
       SetLayeredWindowAttributes(dialog, 0, 0, LWA_ALPHA);
-      SetTimer(dialog, kTimerFadeIn, kFrameMs, nullptr);
+      if (SetTimer(dialog, kTimerFadeIn, kFrameMs, nullptr) == 0) {
+        v->alpha = 255;
+        SetLayeredWindowAttributes(dialog, 0, 255, LWA_ALPHA);
+      }
     } else {
       v->alpha = 255;
     }
-    SetTimer(dialog, kTimerOwner, 500, nullptr);
+    // The owner watcher is required, unlike animation. PromptThread rejects an
+    // incomplete initialization and destroys this dialog before starting the reader.
+    if (SetTimer(dialog, kTimerOwner, 500, nullptr) == 0) v->controls_ok = false;
     return FALSE;  // focus was set
   }
   if (v == nullptr) return FALSE;
@@ -560,10 +565,10 @@ INT_PTR CALLBACK PromptProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpa
       EnableWindow(GetDlgItem(dialog, kIdCredential), FALSE);
       if (result == kVerified) {
         SetLook(v, Look::kVerified, GesherUiText(v->language, "fingerprint_verified"));
-        SetTimer(dialog, kTimerHold, kHoldVerifiedMs, nullptr);
+        if (SetTimer(dialog, kTimerHold, kHoldVerifiedMs, nullptr) == 0) DestroyWindow(dialog);
       } else if (result == kLockout) {
         SetLook(v, Look::kLockout, GesherUiText(v->language, "fingerprint_lockout"));
-        SetTimer(dialog, kTimerHold, kHoldLockoutMs, nullptr);
+        if (SetTimer(dialog, kTimerHold, kHoldLockoutMs, nullptr) == 0) DestroyWindow(dialog);
       } else {
         DestroyWindow(dialog);  // a cancel: no lingering
       }
