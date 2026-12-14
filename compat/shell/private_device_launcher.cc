@@ -258,23 +258,38 @@ bool PrintObservedExit(const std::string& output, DWORD status) {
 // A hidden gesher-launch (Explorer, the Control Panel) reads no output; it shows
 // only the text in the file named by GESHER_LAUNCH_ERROR_FILE. Without this, a
 // failed protected launch exits silently. The operator's own message stays in
-// the private log (see PrivateDeviceOperator), so this names the Windows error
-// and the usual cause. Only the file gesher-launch already created is rewritten:
-// nothing is created, and the elevated retry never writes to a path the
-// environment chose.
+// the private log (see PrivateDeviceOperator), so report the actual status and
+// where to find details. Fill only an existing empty caller-supplied file; keep
+// any more specific reason. The elevated retry never calls this function.
 void WriteLaunchFailureFile(DWORD status) {
   wchar_t path[32768]{};
   const DWORD length = GetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path, 32768);
   if (!length || length >= 32768) return;
-  const std::string text = "Gesher could not start the app in the protected runtime (Windows error " +
-      std::to_string(static_cast<unsigned long>(status)) + ").\n"
-      "The app may not be installed in the protected Gesher device, or it stopped while starting. "
-      "Export the Gesher logs from the Control Panel to see why.";
-  HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      nullptr, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  std::wstring message = GesherUiText(GesherUiCurrentLanguage(), "protected_launch_failed");
+  const auto marker = message.find(L"{0}");
+  if (marker == std::wstring::npos) return;
+  message.replace(marker, 3, std::to_wstring(static_cast<unsigned long>(status)));
+  const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, message.data(),
+      static_cast<int>(message.size()), nullptr, 0, nullptr, nullptr);
+  if (size <= 0) return;
+  std::string text(static_cast<size_t>(size), '\0');
+  if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, message.data(),
+      static_cast<int>(message.size()), text.data(), size, nullptr, nullptr) != size) return;
+  HANDLE file = CreateFileW(path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+      nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (file == INVALID_HANDLE_VALUE) return;
-  DWORD written = 0;
-  WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info) &&
+      !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+      info.nNumberOfLinks == 1 && !info.nFileSizeHigh && !info.nFileSizeLow) {
+    DWORD written = 0;
+    if (!WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
+        written != text.size()) {
+      // Do not leave a truncated UTF-8 reason if the write could not finish.
+      LARGE_INTEGER beginning{};
+      if (SetFilePointerEx(file, beginning, nullptr, FILE_BEGIN)) SetEndOfFile(file);
+    }
+  }
   CloseHandle(file);
 }
 }
@@ -383,9 +398,14 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   request.profile.assign(reinterpret_cast<const char16_t*>(profile.data()), profile.size());
   wchar_t display[25]{};
   const DWORD display_length = GetEnvironmentVariableW(L"GESHER_DISPLAY", display, std::size(display));
-  if (display_length >= std::size(display)) return ERROR_INVALID_PARAMETER;
-  request.presentation.display.assign(reinterpret_cast<const char16_t*>(display), display_length);
-  if (!usb_storage::private_device_wire::ValidDisplay(request.presentation.display)) return ERROR_INVALID_PARAMETER;
+  if (display_length < std::size(display))
+    request.presentation.display.assign(reinterpret_cast<const char16_t*>(display), display_length);
+  if (display_length >= std::size(display) ||
+      !usb_storage::private_device_wire::ValidDisplay(request.presentation.display)) {
+    if (!elevated_retry && (command == L"launch" || ApkPath(std::u16string(command.begin(), command.end()))))
+      WriteLaunchFailureFile(ERROR_INVALID_PARAMETER);
+    return ERROR_INVALID_PARAMETER;
+  }
   request.presentation.surface_trace = GetEnvironmentVariableW(L"GESHER_SURFACE_TRACE_INVALIDATION", nullptr, 0) != 0;
   request.presentation.window_debug = GetEnvironmentVariableW(L"GESHER_WINDOW_DEBUG", nullptr, 0) != 0;
   int first_argument = start + 1;

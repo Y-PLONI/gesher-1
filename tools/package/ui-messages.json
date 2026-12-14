@@ -400,6 +400,10 @@
       "en": "The Android application could not be opened.\n\n{0}",
       "he": "לא ניתן לפתוח את יישום ה־Android.\n\n{0}"
     },
+    "protected_launch_failed": {
+      "en": "Gesher could not start the app in the protected device (Windows error {0}).\nExport the Gesher logs from the Control Center for details.",
+      "he": "גשר לא הצליח להפעיל את היישום במכשיר המוגן (שגיאת Windows מספר {0}).\nלפרטים נוספים, ייצא את יומני גשר דרך לוח הבקרה."
+    },
     "install_update_incompatible": {
       "en": "The application ⁨{0}⁩ is already installed, but signed with a different signing key than this file.\n\nTo install this file, first remove the installed application (in the Gesher Control Center, or: gesher-app uninstall {0}). Its app data will be deleted.",
       "he": "היישום ⁨{0}⁩ כבר מותקן, אבל חתום במפתח חתימה שונה מזה של הקובץ הזה.\n\nכדי להתקין את הקובץ, יש להסיר קודם את היישום המותקן (בלוח הבקרה של גשר, או: gesher-app uninstall {0}). נתוני היישום יימחקו."
@@ -699,10 +703,6 @@
     "cp_microg_disabled": {
       "en": "Google Play services are not enabled",
       "he": "שירותי Google Play אינם מופעלים"
-    },
-    "cp_microg_not_in_device": {
-      "en": "Google Play services (com.google.android.gms) is not loaded in the protected Gesher runtime, so there is nothing to open. See https://github.com/gesher-runtime/gesher/issues/831",
-      "he": "שירותי Google Play (com.google.android.gms) אינם טעונים בסביבת גשר המוגנת, ולכן אין מה לפתוח. ראו https://github.com/gesher-runtime/gesher/issues/831"
     },
     "cp_btn_enable_microg": {
       "en": "Enable Google Play (1-Click)",

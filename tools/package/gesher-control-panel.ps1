@@ -213,32 +213,15 @@ $btnEnableMicrog.Add_Click({
     [void](Start-PanelAction 'Microg' @{ Enable = $true } (Get-GesherText 'cp_staging'))
 })
 
-# Google sign-in and the microG settings are the launcher activity of
-# com.google.android.gms. Get-MicrogStatus only sees the files staged in the desktop
-# profile, but the protected runtime's device loads addons from its own tree, so the
-# package can be missing from the device while the panel shows microG as enabled
-# (issue #831). Say so before starting a launch that cannot succeed. The check runs
-# only while the device is already running: `list` must not start it (or ask for
-# administrator approval) just to answer a button press.
-function Start-GoogleServicesApp {
+$btnGoogleLogin.Add_Click({
     if ($script:IsBusy) { return }
-    if ($script:PrivateDesktop -and (Get-PrivateDeviceStatus) -eq 'ready') {
-        $loaded = $true
-        try {
-            $loaded = [bool](@(Invoke-PrivateDesktopCommand @('list')) |
-                Where-Object { $_ -match '^package\tcom\.google\.android\.gms\t' })
-        } catch { Write-PanelLog "microg: package query failed: $($_.Exception.Message)" }
-        if (-not $loaded) {
-            Show-ModernMessageDialog -Title (Get-GesherText 'cp_title') -Message (Get-GesherText 'cp_microg_not_in_device') -IsError $true
-            return
-        }
-    }
     Start-Process -FilePath (Join-Path $here 'gesher-launch.exe') -ArgumentList 'launch', 'com.google.android.gms' -WindowStyle Hidden
-}
+})
 
-$btnGoogleLogin.Add_Click({ Start-GoogleServicesApp })
-
-$btnMicrogSettings.Add_Click({ Start-GoogleServicesApp })
+$btnMicrogSettings.Add_Click({
+    if ($script:IsBusy) { return }
+    Start-Process -FilePath (Join-Path $here 'gesher-launch.exe') -ArgumentList 'launch', 'com.google.android.gms' -WindowStyle Hidden
+})
 
 # Accounts, runtime actions, installing apps, per-app actions and support.
 . (Join-Path $here 'gesher-panel-accounts.ps1')
