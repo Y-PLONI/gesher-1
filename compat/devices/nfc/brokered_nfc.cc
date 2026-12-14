@@ -247,7 +247,10 @@ void Serve(HANDLE pipe, Backend& backend, const ReaderPolicy& readers, const Bro
       }
       const ULONGLONG reply = GetTickCount64() + kExchangeMs;
       if (!Transfer(pipe, status, true, reply)) return;
-      if (status == kAccessDenied) return AwaitAck(pipe);
+      if (status == kAccessDenied) {
+        AwaitAck(pipe);
+        return;
+      }
       if (status != kScardSuccess) continue;
       uint32_t type = static_cast<uint32_t>(tag.type);
       if (!Transfer(pipe, tag.serial, true, reply) || !Transfer(pipe, type, true, reply) ||
@@ -271,7 +274,10 @@ void Serve(HANDLE pipe, Backend& backend, const ReaderPolicy& readers, const Bro
       if (status == kAccessDenied) session.Release(serial);
       const ULONGLONG reply = GetTickCount64() + kExchangeMs;
       if (!Transfer(pipe, status, true, reply) || !SendBytes(pipe, response, reply)) return;
-      if (status == kAccessDenied) return AwaitAck(pipe);
+      if (status == kAccessDenied) {
+        AwaitAck(pipe);
+        return;
+      }
     } else if (op == kPresent || op == kRelease) {
       uint64_t serial = 0;
       if (!Transfer(pipe, serial, false, deadline)) return;
