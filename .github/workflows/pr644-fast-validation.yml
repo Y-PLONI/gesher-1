@@ -325,6 +325,7 @@ jobs:
         path: identity-retirement.log
         if-no-files-found: error
   package-validation:
+    needs: rebuild-app-boot
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -389,11 +390,6 @@ jobs:
           }
         }
         'Machine WebView2 runtime verified for the protected service account' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-    - name: Wait for the candidate app and its matching boot extension
-      shell: pwsh
-      run: |
-        python tools/ci/wait_for_job.py --job rebuild-app-boot --timeout 1500 --interval 10
-        if ($LASTEXITCODE -ne 0) { throw 'Candidate app or app boot extension build failed' }
     - uses: actions/download-artifact@v4
       with:
         name: pr644-candidate-app-boot
