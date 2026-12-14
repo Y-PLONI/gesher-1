@@ -430,6 +430,12 @@ jobs:
            previous_launcher=$previous; candidate_launcher=$actual;
            previous_authority=$previousAuthority; candidate_authority=$authority } |
           ConvertTo-Json | Set-Content out/native-replacements.json
+    - name: Actual portable packager and installer-only manifest contracts
+      shell: pwsh
+      run: |
+        $env:GESHER_POWERSHELL = (Get-Command powershell.exe -ErrorAction Stop).Source
+        python tools/tests/test_portable_package.py
+        if ($LASTEXITCODE -ne 0) { throw 'Production portable packager contracts failed' }
     - name: Build installer
       id: build_installer
       shell: pwsh

@@ -30,6 +30,8 @@ REBUILT = {
     "tools/package/gesher.iss",
     "tools/package/gesher-app.ps1",
     "tools/package/gesher-standalone-retirement.ps1",
+    "tools/package/package-portable.ps1",
+    "tools/tests/test_portable_package.py",
     "tests/windows/shell/NativeAppLauncherChecks.ps1",
     "tests/windows/helpers/PortableRuntimeProcess.cs",
     "app/java/com/gesher/server/CohostOwnerService.java",
