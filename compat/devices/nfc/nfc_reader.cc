@@ -229,7 +229,15 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   CardHandle card = 0;
   std::vector<uint8_t> atr;
   Protocol protocol = Protocol::kT1;
-  int32_t rc = backend_.Connect(slot->reader, share_, &card, &atr, &protocol);
+  Share share = share_;
+  int32_t rc = backend_.Connect(slot->reader, share, &card, &atr, &protocol);
+  if (rc == kScardSharingViolation && shared_fallback_) {
+    // Another client keeps a shared connection to every card (the reader is
+    // INUSE): share the card with it rather than never delivering the tag. A
+    // card someone holds exclusively refuses this too, and is retried later.
+    share = Share::kShared;
+    rc = backend_.Connect(slot->reader, share, &card, &atr, &protocol);
+  }
   if (rc != kScardSuccess) return rc;
   AtrInfo info = ParseAtr(atr);
   if (!Deliverable(info.type)) {
@@ -242,7 +250,7 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   std::vector<uint8_t> command(std::begin(kGetUid), std::end(kGetUid));
   std::vector<uint8_t> response;
   std::vector<uint8_t> id;
-  if (share_ == Share::kShared) {
+  if (share == Share::kShared) {
     rc = backend_.BeginTransaction(card);
     if (rc != kScardSuccess) {
       backend_.Disconnect(card, false);
@@ -250,7 +258,7 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
     }
   }
   rc = backend_.Transmit(card, protocol, command, &response);
-  if (share_ == Share::kShared) backend_.EndTransaction(card);
+  if (share == Share::kShared) backend_.EndTransaction(card);
   if (rc == kScardSuccess && StatusWord(response) == 0x9000) {
     id.assign(response.begin(), response.end() - 2);
   } else if (rc == kScardRemovedCard || rc == kScardResetCard) {
@@ -262,7 +270,7 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   tag->reader = slot->reader;
   tag->card = card;
   tag->protocol = protocol;
-  tag->share = share_;
+  tag->share = share;
   tag->id = std::move(id);
   tag->atr = std::move(info);
   return kScardSuccess;

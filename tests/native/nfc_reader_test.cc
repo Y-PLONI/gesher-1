@@ -637,6 +637,60 @@ void SharedCoexistence() {
   Check(fake.transaction_errors == 0, "shared: no transaction left open");
 }
 
+// Exclusive first, shared only when another client holds a shared connection.
+void SharedFallback() {
+  {
+    FakeBackend fake;
+    fake.readers.push_back(Reader(kContacted));
+    fake.Insert(kContacted, CalypsoCard());
+    fake.Find(kContacted)->other_clients = 1;
+    TagReader reader(fake, Marked(kContacted), Share::kExclusive, true);
+    Tag tag;
+    Check(reader.NextTag(200, &tag) == kScardSuccess, "fallback: tag beside another client");
+    Check(fake.shares.size() == 2 && fake.shares[0] == Share::kExclusive &&
+              fake.shares[1] == Share::kShared,
+          "fallback: exclusive tried first, then shared");
+    Check(tag.share == Share::kShared, "fallback: the tag says it is shared");
+    Check(fake.transactions == 1 && fake.outside_transaction == 0,
+          "fallback: GET DATA inside a transaction");
+    const Bytes select = {0x00, 0xA4, 0x04, 0x00, 0x03, 0xA0, 0x00, 0x01};
+    Bytes response;
+    Check(reader.Transceive(tag, select, &response) == kScardSuccess &&
+              fake.outside_transaction == 0 && fake.transaction_errors == 0,
+          "fallback: transceive inside a transaction");
+    const CardHandle handle = tag.card;
+    reader.Release(&tag);
+    Check(!fake.disconnects.empty() && fake.disconnects.back() == std::make_pair(handle, false),
+          "fallback: a shared card is not reset on release");
+  }
+  {
+    FakeBackend fake;
+    fake.readers.push_back(Reader(kContacted));
+    fake.Insert(kContacted, CalypsoCard());
+    TagReader reader(fake, Marked(kContacted), Share::kExclusive, true);
+    Tag tag;
+    Check(reader.NextTag(200, &tag) == kScardSuccess && tag.share == Share::kExclusive &&
+              fake.shares.size() == 1,
+          "fallback: exclusive when no other client uses the card");
+    const CardHandle handle = tag.card;
+    reader.Release(&tag);
+    Check(!fake.disconnects.empty() && fake.disconnects.back() == std::make_pair(handle, true),
+          "fallback: an exclusive card is reset on release");
+  }
+  {
+    FakeBackend fake;
+    fake.readers.push_back(Reader(kContacted));
+    fake.Insert(kContacted, CalypsoCard());
+    fake.Find(kContacted)->other_clients = 1;
+    TagReader reader(fake, Marked(kContacted), Share::kShared, true);
+    Tag tag;
+    Check(reader.NextTag(200, &tag) == kScardSuccess && fake.shares.size() == 1 &&
+              fake.shares[0] == Share::kShared,
+          "fallback: ignored for a shared reader");
+    reader.Release(&tag);
+  }
+}
+
 void NonDeliverableCards() {
   FakeBackend fake;
   fake.readers.push_back(Reader(kContactless));
@@ -704,6 +758,7 @@ int main() {
   DiscoveryAndTransceive();
   CalypsoOverT0();
   SharedCoexistence();
+  SharedFallback();
   NonDeliverableCards();
   UidUnavailableAndRetry();
   ReaderArrivalAndCancel();
