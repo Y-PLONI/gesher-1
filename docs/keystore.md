@@ -39,9 +39,9 @@ boundary between processes of the same Windows user.
   `isInsideSecureHardware() == false`, and no user authentication.
 
 User authentication (`setUserAuthenticationRequired`, `setUserAuthenticationParameters`)
-is refused as Android refuses it on a device without enrolled biometrics and without a
-secure lock screen, which is what Gesher reports (`KeyguardManager.isDeviceSecure()` is
-false and no biometric authenticator exists, ADR 0091): `KeyGenerator.init` and
+is refused because the software key operations cannot enforce it at each use. A TPM-wrapped
+store and a successful Windows Hello credential confirmation do not provide that binding.
+`KeyGenerator.init` and
 `KeyPairGenerator.initialize` throw an `InvalidAlgorithmParameterException`, and
 `KeyStore.setEntry` a `KeyStoreException`, caused by an `IllegalStateException` with
 Android's message ("At least one biometric must be enrolled ..." when a Strong biometric
