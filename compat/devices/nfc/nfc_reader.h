@@ -125,9 +125,14 @@ class TagReader {
   // command sequence (GET DATA at discovery, each transceive with its T=0
   // GET RESPONSE exchanges) runs in one transaction, and the card is released
   // without a reset.
+  // `shared_fallback` (with kExclusive): when the exclusive connection is
+  // refused because another client holds a shared connection to the card
+  // (Windows' certificate propagation, a vendor's security service), connect
+  // shared instead, with the shared rules above. The tag says which it got.
   explicit TagReader(Backend& backend, ReaderPolicy policy = {},
-                     Share share = Share::kExclusive)
-      : backend_(backend), policy_(std::move(policy)), share_(share) {}
+                     Share share = Share::kExclusive, bool shared_fallback = false)
+      : backend_(backend), policy_(std::move(policy)), share_(share),
+        shared_fallback_(shared_fallback && share == Share::kExclusive) {}
   TagReader(const TagReader&) = delete;
   TagReader& operator=(const TagReader&) = delete;
 
@@ -173,6 +178,7 @@ class TagReader {
   Backend& backend_;
   ReaderPolicy policy_;
   Share share_;
+  bool shared_fallback_;
   std::mutex mutex_;  // card operations; NextTag's wait runs without it
   std::vector<Slot> slots_;
   uint32_t pnp_state_ = kStateUnaware;
