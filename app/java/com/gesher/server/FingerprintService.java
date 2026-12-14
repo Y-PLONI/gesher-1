@@ -60,6 +60,7 @@ public final class FingerprintService extends IFingerprintService.Default {
         mHost = host;
         mBackend = backend;
         mAuth = auth;
+        mAuth.addReaderLockoutListener(this::readerLockedOut);
     }
 
     /** One authenticate call: its client, and the prompt once it is shown. */
@@ -282,25 +283,42 @@ public final class FingerprintService extends IFingerprintService.Default {
         synchronized (mLock) {
             if (mSession != session) return;
         }
-        mAuth.recordReaderFailedAttempt();
         try {
             session.receiver.onAuthenticationFailed();
         } catch (RemoteException e) {
             SystemServer.log("fingerprint: client gone before a failed attempt: " + e);
         }
+        mAuth.recordReaderFailedAttempt();
+    }
+
+    /** AuthService and this service share the Host.post queue and the reader's lockout. */
+    private void readerLockedOut() {
+        Session session;
+        synchronized (mLock) {
+            session = mSession;
+        }
+        if (session != null) end(session, true, ERROR_LOCKOUT);
     }
 
     private void result(Session session, int result) {
         synchronized (mLock) {
             if (mSession != session) return;  // ended, replaced or its client died
+        }
+        if (result == WindowsFingerprintBackend.LOCKOUT || mAuth.readerLockedOut()
+                || (result == WindowsFingerprintBackend.VERIFIED
+                        && !mAuth.recordReaderVerified(session.userId,
+                                session.request.packageName))) {
+            mAuth.recordReaderLockout();
+            return;
+        }
+        synchronized (mLock) {
+            if (mSession != session) return;
             mSession = null;
             session.verification = null;
         }
         session.token.unlinkToDeath(session, 0);
         SystemServer.log("fingerprint: request " + session.requestId + " result " + result);
         if (result == WindowsFingerprintBackend.VERIFIED) {
-            mAuth.recordReaderVerified();
-            mAuth.noteFingerprintVerified(session.userId, session.request.packageName);
             try {
                 session.receiver.onAuthenticationSucceeded(anonymous(), session.userId,
                         false /* No per-operation key authorization: never STRONG. */);
@@ -308,9 +326,6 @@ public final class FingerprintService extends IFingerprintService.Default {
                 SystemServer.log("fingerprint: client gone before its result: " + e);
             }
             return;
-        }
-        if (result == WindowsFingerprintBackend.LOCKOUT) {
-            mAuth.recordReaderLockout();
         }
         error(session, toError(result));
     }
