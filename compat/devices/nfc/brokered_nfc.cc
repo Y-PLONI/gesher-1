@@ -1,0 +1,330 @@
+// Copyright (C) 2026 The Gesher Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Gesher (devices track, docs/decisions/0099-nfc-reader-mode-over-pcsc.md): see
+// brokered_nfc.h. Both ends use the pipe nonblocking with deadlines, as the
+// brokered camera does, so a peer that stops answering cannot hold the other.
+//
+// Wire (native little-endian, fixed sizes):
+//   app -> host: Hello {magic, version, flags}          <- {status:i32}
+//   then commands {op:u8} and their payloads:
+//   kNext {timeout_ms:u32}                              <- {status:i32}[, Found]
+//     Found = {serial:u64, type:u32, id_len:u32, id, historical_len:u32, historical}
+//   kTransceive {serial:u64, length:u32, APDU}          <- {status:i32, length:u32, answer}
+//   kPresent {serial:u64}                               <- {status:i32}
+//   kRelease {serial:u64}                               <- {status:i32}
+//   kStop                                               <- {status:i32}
+// A reply with kAccessDenied (or a refused Hello) ends the session; the app
+// then writes one acknowledgement byte, so the reply is read before the host
+// returns and the broker disconnects the pipe.
+
+#include "brokered_nfc.h"
+
+#include <algorithm>
+
+namespace gesher::devices::nfc {
+namespace {
+
+constexpr ULONGLONG kExchangeMs = 5000;
+constexpr ULONGLONG kAckMs = 1500;
+constexpr ULONGLONG kAuthorizationProbeMs = 50;
+constexpr DWORD kCommandPollMs = 5;
+
+constexpr uint8_t kNext = 1;
+constexpr uint8_t kTransceive = 2;
+constexpr uint8_t kPresent = 3;
+constexpr uint8_t kRelease = 4;
+constexpr uint8_t kStop = 5;
+constexpr uint8_t kAck = 0x41;
+
+struct Hello {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t flags;
+};
+
+bool TransferBytes(HANDLE pipe, void* data, DWORD size, bool write, ULONGLONG deadline) {
+  auto* bytes = static_cast<BYTE*>(data);
+  while (size) {
+    if (GetTickCount64() >= deadline) return false;
+    DWORD moved = 0;
+    const BOOL ok = write ? WriteFile(pipe, bytes, size, &moved, nullptr)
+                          : ReadFile(pipe, bytes, size, &moved, nullptr);
+    // A nonblocking read with nothing to read fails with ERROR_NO_DATA; a write
+    // fails so only when the other end is closing (a full pipe writes 0 bytes).
+    if (!ok && (write || GetLastError() != ERROR_NO_DATA)) return false;
+    if (!moved) {
+      Sleep(1);
+      continue;
+    }
+    bytes += moved;
+    size -= moved;
+  }
+  return true;
+}
+
+template <typename T>
+bool Transfer(HANDLE pipe, T& value, bool write, ULONGLONG deadline) {
+  return TransferBytes(pipe, &value, sizeof(value), write, deadline);
+}
+
+bool SendBytes(HANDLE pipe, const std::vector<uint8_t>& bytes, ULONGLONG deadline) {
+  uint32_t length = static_cast<uint32_t>(bytes.size());
+  return Transfer(pipe, length, true, deadline) &&
+         TransferBytes(pipe, const_cast<uint8_t*>(bytes.data()), length, true, deadline);
+}
+
+bool ReceiveBytes(HANDLE pipe, size_t limit, std::vector<uint8_t>* bytes, ULONGLONG deadline) {
+  uint32_t length = 0;
+  if (!Transfer(pipe, length, false, deadline) || length > limit) return false;
+  bytes->resize(length);
+  return TransferBytes(pipe, bytes->data(), length, false, deadline);
+}
+
+bool Nonblocking(HANDLE pipe) {
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  return SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr) != FALSE;
+}
+
+// --- the app side ---------------------------------------------------------------------
+
+class BrokeredSession final : public Session {
+ public:
+  explicit BrokeredSession(HANDLE pipe) : pipe_(pipe) {}
+
+  ~BrokeredSession() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!lost_) {
+      const ULONGLONG deadline = GetTickCount64() + kAckMs;
+      uint8_t op = kStop;
+      int32_t status = 0;
+      uint8_t ack = kAck;
+      if (Transfer(pipe_, op, true, deadline) && Transfer(pipe_, status, false, deadline)) {
+        Transfer(pipe_, ack, true, deadline);
+      }
+    }
+    CloseHandle(pipe_);
+  }
+
+  int32_t NextTag(uint32_t timeout_ms, TagInfo* tag) override {
+    *tag = TagInfo{};
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (lost_) return kBrokerLost;
+    uint32_t wait = (std::min)(timeout_ms, kMaxPollMs);
+    const ULONGLONG deadline = GetTickCount64() + wait + kExchangeMs;
+    uint8_t op = kNext;
+    int32_t status = 0;
+    if (!Transfer(pipe_, op, true, deadline) || !Transfer(pipe_, wait, true, deadline) ||
+        !Transfer(pipe_, status, false, deadline)) {
+      return Lost();
+    }
+    if (status == kAccessDenied) return Ended(status);
+    if (status != kScardSuccess) return status;
+    uint64_t serial = 0;
+    uint32_t type = 0;
+    if (!Transfer(pipe_, serial, false, deadline) || !Transfer(pipe_, type, false, deadline) ||
+        !ReceiveBytes(pipe_, kMaxIdLength, &tag->id, deadline) ||
+        !ReceiveBytes(pipe_, kMaxHistoricalLength, &tag->historical, deadline) || serial == 0 ||
+        (type != static_cast<uint32_t>(CardType::kIso14443_4) &&
+         type != static_cast<uint32_t>(CardType::kCalypso))) {
+      *tag = TagInfo{};
+      return Lost();
+    }
+    tag->serial = serial;
+    tag->type = static_cast<CardType>(type);
+    return kScardSuccess;
+  }
+
+  int32_t Transceive(uint64_t serial, const std::vector<uint8_t>& command,
+                     std::vector<uint8_t>* response) override {
+    response->clear();
+    // The host enforces these too; refusing here keeps a refused command off the wire.
+    if (command.empty() || command.size() > kMaxTransceiveLength || command[0] == 0xFF) {
+      return kScardInvalidParameter;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (lost_) return kBrokerLost;
+    const ULONGLONG deadline = GetTickCount64() + kExchangeMs;
+    uint8_t op = kTransceive;
+    int32_t status = 0;
+    if (!Transfer(pipe_, op, true, deadline) || !Transfer(pipe_, serial, true, deadline) ||
+        !SendBytes(pipe_, command, deadline) || !Transfer(pipe_, status, false, deadline) ||
+        !ReceiveBytes(pipe_, kMaxResponseLength, response, deadline)) {
+      response->clear();
+      return Lost();
+    }
+    if (status == kAccessDenied) return Ended(status);
+    if (status != kScardSuccess) response->clear();
+    return status;
+  }
+
+  int32_t Present(uint64_t serial) override { return Simple(kPresent, serial); }
+
+  void Release(uint64_t serial) override { Simple(kRelease, serial); }
+
+ private:
+  int32_t Simple(uint8_t op, uint64_t serial) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (lost_) return kBrokerLost;
+    const ULONGLONG deadline = GetTickCount64() + kExchangeMs;
+    int32_t status = 0;
+    if (!Transfer(pipe_, op, true, deadline) || !Transfer(pipe_, serial, true, deadline) ||
+        !Transfer(pipe_, status, false, deadline)) {
+      return Lost();
+    }
+    if (status == kAccessDenied) return Ended(status);
+    return status;
+  }
+
+  int32_t Lost() {
+    lost_ = true;
+    return kBrokerLost;
+  }
+
+  // The host ended the session after this reply: acknowledge it.
+  int32_t Ended(int32_t status) {
+    uint8_t ack = kAck;
+    Transfer(pipe_, ack, true, GetTickCount64() + kAckMs);
+    lost_ = true;
+    return status;
+  }
+
+  HANDLE pipe_;
+  std::mutex mutex_;  // one exchange at a time
+  bool lost_ = false;
+};
+
+// --- the host side --------------------------------------------------------------------
+
+// Waits for the app's next command, asking the policy every 50 ms meanwhile.
+bool AwaitCommand(HANDLE pipe, uint8_t* op, const std::function<bool()>& allowed) {
+  ULONGLONG next_check = 0;
+  for (;;) {
+    const ULONGLONG now = GetTickCount64();
+    if (now >= next_check) {
+      if (!allowed()) return false;
+      next_check = now + kAuthorizationProbeMs;
+    }
+    DWORD ready = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &ready, nullptr)) return false;
+    if (ready) return allowed() && Transfer(pipe, *op, false, now + kExchangeMs);
+    Sleep(kCommandPollMs);
+  }
+}
+
+void AwaitAck(HANDLE pipe) {
+  uint8_t ack = 0;
+  Transfer(pipe, ack, false, GetTickCount64() + kAckMs);
+}
+
+void Serve(HANDLE pipe, Backend& backend, const ReaderPolicy& readers, const BrokerPolicy& policy) {
+  Hello hello{};
+  int32_t status = kAccessDenied;
+  if (!Transfer(pipe, hello, false, GetTickCount64() + kExchangeMs) ||
+      hello.magic != kBrokerMagic || hello.version != kBrokerVersion) {
+    return;
+  }
+  const bool started = policy.live() && policy.start();
+  if (started) status = kScardSuccess;
+  if (!Transfer(pipe, status, true, GetTickCount64() + kExchangeMs)) return;
+  if (!started) {
+    AwaitAck(pipe);
+    return;
+  }
+  const auto allowed = [&] { return policy.live() && policy.authorized(); };
+  DirectSession session(backend, readers, hello.flags);
+  uint8_t op = 0;
+  while (AwaitCommand(pipe, &op, allowed)) {
+    const ULONGLONG deadline = GetTickCount64() + kExchangeMs;
+    if (op == kNext) {
+      uint32_t wait = 0;
+      if (!Transfer(pipe, wait, false, deadline)) return;
+      TagInfo tag;
+      status = session.NextTag((std::min)(wait, kMaxPollMs), &tag);
+      if (status == kScardSuccess && !allowed()) {
+        session.Release(tag.serial);
+        status = kAccessDenied;
+      }
+      const ULONGLONG reply = GetTickCount64() + kExchangeMs;
+      if (!Transfer(pipe, status, true, reply)) return;
+      if (status == kAccessDenied) return AwaitAck(pipe);
+      if (status != kScardSuccess) continue;
+      uint32_t type = static_cast<uint32_t>(tag.type);
+      if (!Transfer(pipe, tag.serial, true, reply) || !Transfer(pipe, type, true, reply) ||
+          !SendBytes(pipe, tag.id, reply) || !SendBytes(pipe, tag.historical, reply)) {
+        return;
+      }
+    } else if (op == kTransceive) {
+      uint64_t serial = 0;
+      std::vector<uint8_t> command;
+      // A command longer than IsoDep's limit is a protocol violation, not a request.
+      if (!Transfer(pipe, serial, false, deadline) ||
+          !ReceiveBytes(pipe, kMaxTransceiveLength, &command, deadline)) {
+        return;
+      }
+      std::vector<uint8_t> response;
+      status = allowed() ? session.Transceive(serial, command, &response) : kAccessDenied;
+      if (status != kScardSuccess || response.size() > kMaxResponseLength) {
+        if (status == kScardSuccess) status = kScardInvalidParameter;
+        response.clear();
+      }
+      if (status == kAccessDenied) session.Release(serial);
+      const ULONGLONG reply = GetTickCount64() + kExchangeMs;
+      if (!Transfer(pipe, status, true, reply) || !SendBytes(pipe, response, reply)) return;
+      if (status == kAccessDenied) return AwaitAck(pipe);
+    } else if (op == kPresent || op == kRelease) {
+      uint64_t serial = 0;
+      if (!Transfer(pipe, serial, false, deadline)) return;
+      if (op == kRelease) {
+        session.Release(serial);
+        status = kScardSuccess;
+      } else {
+        status = session.Present(serial);
+      }
+      if (!Transfer(pipe, status, true, deadline)) return;
+    } else if (op == kStop) {
+      status = kScardSuccess;
+      if (Transfer(pipe, status, true, deadline)) AwaitAck(pipe);
+      return;
+    } else {
+      return;  // not a command of this protocol
+    }
+  }
+  // The policy refused (or the app went away): the session's destructor
+  // releases the card, resetting it when it was held exclusively.
+}
+
+}  // namespace
+
+std::unique_ptr<Session> OpenBrokeredSession(HANDLE pipe, uint32_t flags, int32_t* status) {
+  *status = kBrokerLost;
+  if (pipe == nullptr || pipe == INVALID_HANDLE_VALUE) return nullptr;
+  if (!Nonblocking(pipe)) {
+    CloseHandle(pipe);
+    return nullptr;
+  }
+  const ULONGLONG deadline = GetTickCount64() + kExchangeMs;
+  Hello hello{kBrokerMagic, kBrokerVersion, flags};
+  int32_t answer = kBrokerLost;
+  if (!Transfer(pipe, hello, true, deadline) || !Transfer(pipe, answer, false, deadline)) {
+    CloseHandle(pipe);
+    return nullptr;
+  }
+  if (answer != kScardSuccess) {
+    uint8_t ack = kAck;
+    Transfer(pipe, ack, true, GetTickCount64() + kAckMs);
+    CloseHandle(pipe);
+    *status = answer == kAccessDenied ? kAccessDenied : kBrokerLost;
+    return nullptr;
+  }
+  *status = kScardSuccess;
+  return std::make_unique<BrokeredSession>(pipe);
+}
+
+void ServeBrokeredNfc(HANDLE pipe, Backend& backend, const ReaderPolicy& readers,
+                      const BrokerPolicy& policy) {
+  if (Nonblocking(pipe) && policy.live()) Serve(pipe, backend, readers, policy);
+  policy.finish();
+}
+
+}  // namespace gesher::devices::nfc
