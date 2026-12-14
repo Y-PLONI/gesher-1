@@ -19,8 +19,8 @@ jobs:
       - name: Download the artifact and publish it as a pre-release
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: '49383252803'  # ci run that holds the gesher-setup artifact
-          TAG: fork-test-isolation-1  # must not start with v
+          RUN_ID: '49397769520'  # ci run that holds the gesher-setup artifact
+          TAG: fork-test-isolation-2  # must not start with v
         run: |
           set -euo pipefail
           case "$TAG" in v*) echo "tag must not start with v"; exit 1;; esac
