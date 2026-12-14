@@ -6,9 +6,26 @@ Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Reflection;
+using System.Security.AccessControl;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 public static class PermissionRepairFixture {
+    // Typed CLR entry points let PowerShell unwrap pipeline PSObjects before
+    // MethodInfo.Invoke sees its object[] arguments. Reflection's default binder
+    // does not perform PowerShell's normal parameter conversions itself.
+    public static SafeFileHandle Pin(Type repairType, string path, bool writable) {
+        return (SafeFileHandle)repairType.GetMethod("Pin", BindingFlags.NonPublic | BindingFlags.Static)
+            .Invoke(null, new object[]{path, writable});
+    }
+    public static RawSecurityDescriptor Read(Type repairType, SafeFileHandle root) {
+        return (RawSecurityDescriptor)repairType.GetMethod("Read", BindingFlags.NonPublic | BindingFlags.Static)
+            .Invoke(null, new object[]{root});
+    }
+    public static IDisposable Backup(Type repairType, SafeFileHandle root, string path, string desktop, RawSecurityDescriptor original) {
+        return (IDisposable)repairType.GetMethod("Backup", BindingFlags.NonPublic | BindingFlags.Static)
+            .Invoke(null, new object[]{root, path, desktop, original});
+    }
     [StructLayout(LayoutKind.Sequential, Pack=4)] struct Privilege { public uint Count; public long Luid; public uint Attributes; }
     [StructLayout(LayoutKind.Sequential)] struct Security { public int Length; public IntPtr Descriptor; public int Inherit; }
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
@@ -106,15 +123,11 @@ try {
     $beforeOwnerDacl = $beforeDescriptor.GetSddlForm([Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
     # Exercise backup creation independently before the DACL mutation so an
     # inheritance regression identifies which production operation changed it.
-    $privateStatic = [Reflection.BindingFlags]::NonPublic -bor [Reflection.BindingFlags]::Static
-    $pinMethod = [GesherPermissionRepair].GetMethod('Pin', $privateStatic)
-    $readMethod = [GesherPermissionRepair].GetMethod('Read', $privateStatic)
-    $backupMethod = [GesherPermissionRepair].GetMethod('Backup', $privateStatic)
-    $backupRoot = $pinMethod.Invoke($null, @($root, $true))
+    $backupRoot = [PermissionRepairFixture]::Pin([GesherPermissionRepair], $root, $true)
     $probeBackup = $null
     try {
-        $probeOriginal = $readMethod.Invoke($null, @($backupRoot))
-        $probeBackup = $backupMethod.Invoke($null, @($backupRoot, $root, $desktop, $probeOriginal))
+        $probeOriginal = [PermissionRepairFixture]::Read([GesherPermissionRepair], $backupRoot)
+        $probeBackup = [PermissionRepairFixture]::Backup([GesherPermissionRepair], $backupRoot, $root, $desktop, $probeOriginal)
         $childAfterBackup = (Get-Acl -LiteralPath $child).Sddl
         $fileAfterBackup = (Get-Acl -LiteralPath $document).Sddl
         Assert-Repair ($childAfterBackup -ceq $childBefore) "Backup creation changed descendant directory DACL. Before: $childBefore After: $childAfterBackup"
@@ -179,22 +192,20 @@ try {
     $outsideMarker = Join-Path $outside 'untouched.txt'
     [IO.File]::WriteAllText($outsideMarker, 'Unrelated outside content')
     $outsideAcl = (Get-Acl -LiteralPath $outside).Sddl
-    $privateStatic = [Reflection.BindingFlags]::NonPublic -bor [Reflection.BindingFlags]::Static
-    $pinMethod = [GesherPermissionRepair].GetMethod('Pin', $privateStatic)
-    $readMethod = [GesherPermissionRepair].GetMethod('Read', $privateStatic)
-    $backupMethod = [GesherPermissionRepair].GetMethod('Backup', $privateStatic)
-    $heldRoot = $pinMethod.Invoke($null, @($mutableRoot, $true))
+    $heldRoot = [PermissionRepairFixture]::Pin([GesherPermissionRepair], $mutableRoot, $true)
     $heldBackup = $null
     $converted = $false
     try {
-        $original = $readMethod.Invoke($null, @($heldRoot))
+        $original = [PermissionRepairFixture]::Read([GesherPermissionRepair], $heldRoot)
         [PermissionRepairFixture]::SetJunction($heldRoot, $outside)
         $converted = $true
         Assert-Repair ([IO.File]::ReadAllText((Join-Path $mutableRoot 'untouched.txt')) -ceq 'Unrelated outside content') 'Fixture reparse mutation did not redirect absolute path lookup'
         try {
-            $heldBackup = $backupMethod.Invoke($null, @($heldRoot, $mutableRoot, $desktop, $original))
-        } catch [Reflection.TargetInvocationException] {
-            if ($_.Exception.InnerException -isnot [ComponentModel.Win32Exception]) { throw }
+            $heldBackup = [PermissionRepairFixture]::Backup([GesherPermissionRepair], $heldRoot, $mutableRoot, $desktop, $original)
+        } catch {
+            $cause = $_.Exception
+            while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
+            if ($cause -isnot [ComponentModel.Win32Exception]) { throw }
             # OBJ_DONT_REPARSE may refuse the converted root entirely. Success
             # is also safe if native relative lookup remains on the held object.
         }
