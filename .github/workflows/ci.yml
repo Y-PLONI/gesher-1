@@ -1268,6 +1268,7 @@ jobs:
           python3 tools/test_camera2_capture_dispatch.py --java-home "$JAVA_HOME"
           python3 tools/test_recorder_camera_ready.py --java-home "$JAVA_HOME" --negative-controls
           python3 tools/test_dexopt_work.py --java-home "$JAVA_HOME"
+          python3 tools/test_cohost_retirement.py --java-home "$JAVA_HOME"
 
       - name: Validate user interface translations
         if: matrix.group == 'platform'
@@ -2990,20 +2991,77 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path $entry.Key) | Out-Null
             [IO.File]::WriteAllText($entry.Key, $entry.Value, [Text.UTF8Encoding]::new($false))
           }
-          $upgradeLog = Join-Path $PWD 'out/installed-private-device/gesher-standard-upgrade.log'
-          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $upgradeLog) | Out-Null
-          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$upgradeLog`"" -Wait -PassThru
+          $cohostProcesses = [Collections.Generic.List[object]]::new()
           $problems = @()
-          if ($p.ExitCode -ne 0) {
-            Write-Host "Upgrade installer log: $upgradeLog"
-            Get-Content -LiteralPath $upgradeLog -Tail 120 -ErrorAction SilentlyContinue | Out-Host
-            $problems += "Setup exit $($p.ExitCode)"
+          try {
+            # Refresh the real standalone owner immediately before the update;
+            # an earlier owner's idle expiry must not satisfy this regression.
+            $out = Invoke-InstalledGesher "$app\lifecycle.apk" --single-process 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $out
+            if ($code -ne 0 -or $out -notmatch 'gesher-app: done|(?m)^launched\t' -or $out -notmatch 'stand-in services in this process') {
+              throw "The standalone upgrade prerequisite failed (exit $code)"
+            }
+            $cohostProfile = Join-Path $env:LOCALAPPDATA 'Gesher'
+            $cohostRecord = Join-Path $cohostProfile 'data/system/gesher-cohost-owner'
+            $cohostEvidence = Join-Path $PWD 'out/installed-private-device/standalone-upgrade'
+            New-Item -ItemType Directory -Force -Path $cohostEvidence | Out-Null
+            $cohostLines = @(Get-Content -LiteralPath $cohostRecord)
+            if (@($cohostLines | Where-Object { $_ -ceq 'protected_binder=true' }).Count -ne 1) {
+              throw 'The standalone upgrade prerequisite has no protected owner record'
+            }
+            Copy-Item -LiteralPath $cohostRecord, "$cohostRecord.ready" -Destination $cohostEvidence
+            Copy-Item -LiteralPath (Join-Path $cohostProfile 'logs/cohost-owner') -Destination $cohostEvidence -Recurse
+            $cohostState = @{}
+            foreach ($line in $cohostLines) {
+              if ($line -match '^(system_server|servicemanager|binderd)(\.start)?=(\d+)$') {
+                $key = $Matches[1] + $Matches[2]
+                if ($cohostState.ContainsKey($key)) { throw "Duplicate standalone process identity $key" }
+                $cohostState[$key] = $Matches[3]
+              }
+            }
+            foreach ($role in ([ordered]@{ binderd='binderd.exe'; servicemanager='servicemanager.exe'; system_server='dalvikvm.exe' }).GetEnumerator()) {
+              $cohostPid = [uint32]$cohostState[$role.Key]
+              $cohostBirth = [long]$cohostState["$($role.Key).start"]
+              $retained = [PortableRuntimeProcess]::Retain($cohostPid, $cohostBirth)
+              if (-not $retained) { throw "The recorded standalone $($role.Key) is not alive before Setup" }
+              $cohostProcesses.Add([pscustomobject]@{ Role=$role.Key; Pid=$cohostPid; Process=$retained })
+              if (-not [string]::Equals([IO.Path]::GetFullPath($retained.Image), (Join-Path $app $role.Value), [StringComparison]::OrdinalIgnoreCase)) {
+                throw "The standalone $($role.Key) does not use the installed image: $($retained.Image)"
+              }
+            }
+            if (@($cohostProcesses | ForEach-Object Pid | Sort-Object -Unique).Count -ne 3) {
+              throw 'The standalone owner did not publish three distinct process identities'
+            }
+            $cohostProcesses | ForEach-Object {
+              [ordered]@{ Role=$_.Role; Pid=$_.Pid; Birth=$_.Process.Birth; Image=$_.Process.Image; Exited=$_.Process.HasExited }
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $cohostEvidence 'before-setup.json') -Encoding utf8NoBOM
+            foreach ($record in $cohostProcesses) {
+              if ($record.Process.HasExited) { throw "The retained standalone $($record.Role) exited before Setup" }
+            }
+            $upgradeLog = Join-Path $PWD 'out/installed-private-device/gesher-standard-upgrade.log'
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $upgradeLog) | Out-Null
+            $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$upgradeLog`"" -Wait -PassThru
+            if ($p.ExitCode -ne 0) {
+              Write-Host "Upgrade installer log: $upgradeLog"
+              Get-Content -LiteralPath $upgradeLog -Tail 120 -ErrorAction SilentlyContinue | Out-Host
+              $problems += "Setup exit $($p.ExitCode)"
+            }
+            $cohostProcesses | ForEach-Object {
+              [ordered]@{ Role=$_.Role; Pid=$_.Pid; Birth=$_.Process.Birth; Image=$_.Process.Image; Exited=$_.Process.HasExited }
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $cohostEvidence 'after-setup.json') -Encoding utf8NoBOM
+            foreach ($record in $cohostProcesses) {
+              if (-not $record.Process.HasExited) { $problems += "the retained standalone $($record.Role) process $($record.Pid) survived Setup" }
+            }
+            if ($holder.HasExited) { $problems += 'Setup closed the process that had gesher_shellext.dll loaded' }
+            if (-not (Test-Path "$app\gesher_shellext.dll")) { $problems += 'no gesher_shellext.dll after the update' }
+            if (-not (Get-ChildItem "$app\gesher_shellext.*.old" -ErrorAction SilentlyContinue)) { $problems += 'the loaded copy was not moved aside' }
+          } finally {
+            foreach ($record in $cohostProcesses) { $record.Process.Dispose() }
+            Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
           }
-          if ($holder.HasExited) { $problems += 'Setup closed the process that had gesher_shellext.dll loaded' }
-          if (-not (Test-Path "$app\gesher_shellext.dll")) { $problems += 'no gesher_shellext.dll after the update' }
-          if (-not (Get-ChildItem "$app\gesher_shellext.*.old" -ErrorAction SilentlyContinue)) { $problems += 'the loaded copy was not moved aside' }
-          Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
           if ($problems) { throw "Updating with the icon handler loaded: $($problems -join '; ')" }
+          'PASS  installer: update retires the exact standalone owner, servicemanager and Binder processes before replacing the installed runtime' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           foreach ($name in $legacyHelloLinks) {
             if (Test-Path (Join-Path $programs $name)) { throw "Upgrade left the legacy shortcut: $name" }
           }

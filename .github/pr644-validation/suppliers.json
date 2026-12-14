@@ -5,6 +5,10 @@
   "run_attempt": 1,
   "head_sha": "b7db8816773937e44cb134d0fe96dfa444d2ed56",
   "checkout_sha": "0fcc28a396017885435989aeed5c0481476299c2",
+  "app_source": {
+    "frameworks_base_tag": "android-16.0.0_r4",
+    "frameworks_base_commit": "45034f0663f960d9ee5fb0a101a4732b71f6e2f4"
+  },
   "artifacts": [
     {
       "name": "windows-x64",
@@ -86,6 +90,26 @@
       "producer_id": 151248612549,
       "producer_name": "exec / exec",
       "destination": "exec"
+    }
+  ],
+  "app_artifacts": [
+    {
+      "name": "framework-classes",
+      "id": 16699610534,
+      "size": 56877421,
+      "digest": "sha256:c0980236e2ce3008e352f314a7da9f8b59437ccedde444ef1fd9dc659dc14c88",
+      "producer_id": 151249242791,
+      "producer_name": "framework / framework",
+      "destination": "framework_classes"
+    },
+    {
+      "name": "framework-logs",
+      "id": 16699301427,
+      "size": 198192,
+      "digest": "sha256:9ee508cbbe84eecbd95b89c75156f47b2e506265be449cba8d454b1c5df047c5",
+      "producer_id": 151249242791,
+      "producer_name": "framework / framework",
+      "destination": "framework_logs"
     }
   ],
   "production_validation": {

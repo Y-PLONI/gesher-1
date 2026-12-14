@@ -2,9 +2,10 @@
 
 This does not issue a current-source production supplier receipt. It records
 both sources, verifies the old artifact bytes and successful producers, and
-rejects source changes outside the freshly rebuilt launcher, authority and installer
-and their executed validation fixtures.
+rejects source changes outside the freshly rebuilt launcher, authority, app,
+app boot extension and installer, and their executed validation fixtures.
 """
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
@@ -27,7 +28,15 @@ REBUILT = {
     "tools/test_portable_launcher.py",
     "tests/portable/PortableLauncherHost.cc.in",
     "tools/package/gesher.iss",
+    "tools/package/gesher-app.ps1",
+    "tools/package/gesher-standalone-retirement.ps1",
+    "tests/windows/shell/NativeAppLauncherChecks.ps1",
     "tests/windows/helpers/PortableRuntimeProcess.cs",
+    "app/java/com/gesher/server/CohostOwnerService.java",
+    "app/java/com/gesher/server/SystemServer.java",
+    "app/java/com/gesher/app/Launcher.java",
+    "tools/test_cohost_retirement.py",
+    "tests/standalone/CohostRetirementHost.java.in",
     ".github/workflows/ci.yml",
 }
 
@@ -68,6 +77,28 @@ def check_source():
             "changed_files": {name: sha(ROOT / name) for name in changed}}
 
 
+def extract_archive(archive, destination):
+    """Extract a verified archive without traversal, links or duplicate writes."""
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=False)
+    with zipfile.ZipFile(archive) as package:
+        members = package.infolist()
+        require(len(members) <= 100000 and sum(x.file_size for x in members) <= 12 * 1024**3,
+                "Artifact extraction bound exceeded")
+        for member in members:
+            path = PurePosixPath(member.filename)
+            require(not path.is_absolute() and ".." not in path.parts and
+                    "\\" not in member.filename and ":" not in member.filename and
+                    stat.S_IFMT(member.external_attr >> 16) != stat.S_IFLNK, "Unsafe archive member")
+            target = destination.joinpath(*path.parts)
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with package.open(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+
+
 def fetch_artifact(item):
     prefix = "repos/" + CONFIG["repository"]
     metadata = api(f"{prefix}/actions/artifacts/{item['id']}")
@@ -86,31 +117,17 @@ def fetch_artifact(item):
                                     f"{prefix}/actions/jobs/{item['producer_id']}/logs"], cwd=ROOT)
     require(re.search(rb"(?m)^\S+ " + CONFIG["checkout_sha"].encode() + rb"\r?$", logs),
             "Producer checkout receipt missing: " + item["name"])
+    upload = ("Artifact " + item["name"] + ".zip successfully finalized. Artifact ID " + str(item["id"])).encode()
+    require(upload in logs, "Artifact upload receipt missing from pinned producer: " + item["name"])
     destination = ROOT / "fast-inputs" / item["destination"]
     archive = ROOT / "fast-inputs" / (item["destination"] + ".zip")
-    destination.mkdir(parents=True, exist_ok=False)
     with archive.open("wb") as output:
         subprocess.run(["gh", "api", "--allow-escape-sequences",
                         f"{prefix}/actions/artifacts/{item['id']}/zip"],
                        cwd=ROOT, stdout=output, check=True)
     require(archive.stat().st_size == item["size"] and "sha256:" + sha(archive) == item["digest"],
             "Downloaded artifact digest mismatch: " + item["name"])
-    with zipfile.ZipFile(archive) as package:
-        members = package.infolist()
-        require(len(members) <= 100000 and sum(x.file_size for x in members) <= 12 * 1024**3,
-                "Artifact extraction bound exceeded")
-        for member in members:
-            path = PurePosixPath(member.filename)
-            require(not path.is_absolute() and ".." not in path.parts and
-                    "\\" not in member.filename and ":" not in member.filename and
-                    stat.S_IFMT(member.external_attr >> 16) != stat.S_IFLNK, "Unsafe archive member")
-            target = destination.joinpath(*path.parts)
-            if member.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with package.open(member) as source, target.open("xb") as output:
-                    shutil.copyfileobj(source, output)
+    extract_archive(archive, destination)
     archive.unlink()
     print(f"REUSED {item['name']} artifact={item['id']} digest={item['digest']}", flush=True)
     return item
@@ -165,21 +182,34 @@ def verify_reused_runtime():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check-source", action="store_true")
+    action.add_argument("--verify-runtime", action="store_true")
+    parser.add_argument("--inputs", choices=("package", "app", "boot"), default="package")
+    args = parser.parse_args()
     receipt = check_source()
-    if sys.argv[1:] == ["--check-source"]:
+    if args.check_source:
         print(json.dumps(receipt, sort_keys=True))
         return
-    if sys.argv[1:] == ["--verify-runtime"]:
+    if args.verify_runtime:
         verify_reused_runtime()
         return
-    require(not sys.argv[1:], "Unknown option")
     prefix = "repos/" + CONFIG["repository"]
     run = api(f"{prefix}/actions/runs/{CONFIG['run_id']}")
-    require(run["head_sha"] == CONFIG["head_sha"] and run["path"] == ".github/workflows/ci.yml" and
+    require(run["head_sha"] == CONFIG["head_sha"] and run["status"] == "completed" and
+            run["path"] == ".github/workflows/ci.yml" and
             run["repository"]["id"] == CONFIG["repository_id"], "Wrong original CI run")
+    inventory = CONFIG["artifacts"] + CONFIG["app_artifacts"]
+    names = {"package": {item["name"] for item in CONFIG["artifacts"]},
+             "app": {"framework", "framework-classes", "framework-logs"},
+             "boot": {"windows-x64", "framework", "boot-image"}}[args.inputs]
+    selected = [item for item in inventory if item["name"] in names]
+    require({item["name"] for item in selected} == names, "Missing required supplier")
+    receipt["input_group"] = args.inputs
     (ROOT / "fast-inputs").mkdir(exist_ok=False)
     with ThreadPoolExecutor(max_workers=3) as workers:
-        receipt["artifacts"] = list(workers.map(fetch_artifact, CONFIG["artifacts"]))
+        receipt["artifacts"] = list(workers.map(fetch_artifact, selected))
     (ROOT / "fast-inputs/reuse-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 

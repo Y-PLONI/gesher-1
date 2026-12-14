@@ -68,6 +68,151 @@ jobs:
           out-pthread-cancel/*.log
           out-launcher/CMakeFiles/CMakeConfigureLog.yaml
         if-no-files-found: warn
+  rebuild-app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21.0.13'
+    - name: Verify unchanged reused source closure
+      run: python3 .github/pr644-validation/reuse.py --check-source
+    - name: Actual cohost service retirement contracts
+      run: python3 tools/test_cohost_retirement.py --java-home "$JAVA_HOME"
+    - name: Authenticate the original framework classes, coremod and source inventory
+      run: python3 .github/pr644-validation/reuse.py --inputs app
+    - name: Build the candidate app with the production Java script
+      run: python3 .github/pr644-validation/rebuild_app.py
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pr644-candidate-app
+        path: fast-app/
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      if: ${{ always() }}
+      with:
+        name: pr644-app-build-evidence
+        path: |-
+          out-fast-app/app-build.log
+          out-fast-app/aosp-java-sources.json
+          fast-inputs/reuse-receipt.json
+          fast-app/app-candidate.json
+        if-no-files-found: warn
+  rebuild-app-boot:
+    needs: rebuild-app
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Authenticate the original ART compiler, framework and retained boot images
+      shell: pwsh
+      run: |
+        python .github/pr644-validation/reuse.py --inputs boot
+        if ($LASTEXITCODE -ne 0) { throw 'Original boot compilation inputs failed verification' }
+        foreach ($owner in 'windows_x64', 'framework') {
+          python tools/surface/assemble-artifacts.py --source "fast-inputs/$owner" --destination dist --ledger boot-owners.json --owner $owner
+          if ($LASTEXITCODE -ne 0) { throw "Could not assemble $owner" }
+        }
+    - name: Memory measurement and image format contracts
+      shell: pwsh
+      run: |
+        python tools/test_process_memory.py
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & tests/windows/shell/BootImageFormatChecks.ps1
+    - name: Verify native mmap contracts before ART compaction
+      shell: pwsh
+      run: |
+        python -c @'
+        import os
+        import pathlib
+        import subprocess
+        import sys
+        probe = pathlib.Path('dist/mman_probe.exe').resolve()
+        result = subprocess.run([str(probe)], capture_output=True, text=True, timeout=90)
+        print(result.stdout, end='')
+        print(result.stderr, end='', file=sys.stderr)
+        if result.returncode != 0 or 'mman probe: all passed' not in result.stdout:
+            raise SystemExit('Native mmap contracts failed before boot-image compilation')
+        plain_environment = os.environ.copy()
+        plain_environment['GESHER_MMAP_NO_PLACEHOLDERS'] = '1'
+        plain = subprocess.run([str(probe), '--plain-anonymous'], env=plain_environment,
+                               capture_output=True, text=True, timeout=90)
+        print(plain.stdout, end='')
+        print(plain.stderr, end='', file=sys.stderr)
+        if plain.returncode != 0 or 'mman plain anonymous probe: all passed' not in plain.stdout:
+            raise SystemExit('Native plain anonymous mmap contracts failed before boot-image compilation')
+        '@
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - uses: actions/download-artifact@v4
+      with:
+        name: pr644-candidate-app
+        path: fast-app
+    - name: Compile only the new app boot extension with production flags and deadline
+      shell: pwsh
+      run: |
+        python .github/pr644-validation/app_boot.py prepare
+        if ($LASTEXITCODE -ne 0) { throw 'App boot inputs failed verification' }
+        pwsh -NoProfile -File out-fast-app-boot/tools/boot-image/compile.ps1 -Dist dist -Out candidate-boot -Filter speed-profile -ExtensionFilter speed-profile -AppFilter speed -TimeoutMinutes 15
+        if ($LASTEXITCODE -ne 0) { throw 'Fresh app boot extension compilation failed' }
+        python .github/pr644-validation/app_boot.py finish
+        if ($LASTEXITCODE -ne 0) { throw 'Fresh app boot output verification failed' }
+    - name: Hello on all five boot class path images
+      shell: pwsh
+      run: |
+        function NoDrive([string] $p) { ($p -replace '\\', '/') -replace '^[A-Za-z]:', '' }
+        $root = Join-Path $env:RUNNER_TEMP 'gesher-root'
+        foreach ($d in 'system/framework', 'art', 'data', 'i18n/etc/icu', 'tzdata') { New-Item -ItemType Directory -Force (Join-Path $root $d) | Out-Null }
+        Copy-Item dist/icudt*l.dat (Join-Path $root 'i18n/etc/icu')
+        $env:ANDROID_ROOT = NoDrive "$root/system"
+        $env:ANDROID_ART_ROOT = NoDrive "$root/art"
+        $env:ANDROID_DATA = NoDrive "$root/data"
+        $env:ANDROID_I18N_ROOT = NoDrive "$root/i18n"
+        $env:ANDROID_TZDATA_ROOT = NoDrive "$root/tzdata"
+        $env:GESHER_REQUIRE_BOOT_IMAGE = '1'
+        $env:GESHER_TRACE_FAULTS = '1'
+        $bcp = (('core-oj', 'core-libart', 'core-icu4j', 'framework', 'gesher-app') | ForEach-Object { NoDrive "$PWD/dist/$_.jar" }) -join ':'
+        $out = & dist/dalvikvm.exe "-Xbootclasspath:$bcp" "-Ximage:$(NoDrive "$PWD/candidate-boot/framework/boot.art")" `
+          -Xint '-Xusejit:false' -cp (NoDrive "$PWD/dist/hello.dex") gesher.Hello 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        if ($code -ne 0 -and (Test-Path dist/dalvikvm.map)) {
+          $out | python tools/symbolize.py dist/dalvikvm.map | Out-Host
+        }
+        Write-Host $out
+        if ($code -ne 0 -or -not $out.Contains('Hello from ART on Windows') -or $out -notmatch 'gesher: boot image loaded: 5 spaces') {
+          throw ('Hello did not run on the complete app boot image (exit 0x{0:X8})' -f $code)
+        }
+    - uses: actions/upload-artifact@v4
+      with:
+        name: pr644-candidate-app-boot
+        path: fast-app-boot/
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      if: ${{ always() }}
+      with:
+        name: pr644-app-boot-evidence
+        path: |-
+          out-fast-app-boot/
+          candidate-boot/logs/
+          candidate-boot/root/*.log*
+          fast-inputs/reuse-receipt.json
+          fast-app-boot/app-boot-candidate.json
+          boot-owners.json
+        if-no-files-found: warn
   native-token:
     strategy:
       fail-fast: false
@@ -244,6 +389,20 @@ jobs:
           }
         }
         'Machine WebView2 runtime verified for the protected service account' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+    - name: Wait for the candidate app and its matching boot extension
+      shell: pwsh
+      run: |
+        python tools/ci/wait_for_job.py --job rebuild-app-boot --timeout 1500 --interval 10
+        if ($LASTEXITCODE -ne 0) { throw 'Candidate app or app boot extension build failed' }
+    - uses: actions/download-artifact@v4
+      with:
+        name: pr644-candidate-app-boot
+        path: fast-app-boot
+    - name: Authenticate and substitute the fresh app and complete app boot triplet
+      shell: pwsh
+      run: |
+        python .github/pr644-validation/app_boot.py substitute
+        if ($LASTEXITCODE -ne 0) { throw 'Fresh app and matching boot extension substitution failed' }
     - name: Wait for this candidate launcher and authority build
       shell: pwsh
       run: |-
@@ -427,6 +586,7 @@ jobs:
           fast-inputs/reuse-receipt.json
           fast-inputs/production-reuse.json
           fast-launcher/candidate.json
+          fast-app-boot/*.json
           reused-owners.json
           installer/gesher-runtime-provenance.json
           ${{ runner.temp }}/gesher-authority-setup-*.log
@@ -436,6 +596,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
     - rebuild-launcher
+    - rebuild-app
+    - rebuild-app-boot
     - native-token
     - admin-identity-retirement
     - package-validation

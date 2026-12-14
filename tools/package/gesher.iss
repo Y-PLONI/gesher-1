@@ -68,6 +68,7 @@ Name: "he"; MessagesFile: "compiler:Languages\Hebrew.isl"; InfoBeforeFile: "secu
 ; Every installed app uses the protected machine runtime. The separate signed
 ; elevation boundary retains its Program Files ACL and stable service profile.
 Source: "{#BuildDir}\protected-runtime-setup.exe"; Flags: dontcopy
+Source: "gesher-standalone-retirement.ps1"; Flags: dontcopy
 Source: "{#BuildDir}\protected-runtime-setup.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\dalvikvm.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\gesher-media-host.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -642,10 +643,29 @@ begin
   end;
 end;
 
-// An update replaces files a running Gesher device uses: it is stopped first.
+// Match the installed launcher's explicit profile and portable-marker rules.
+// No profile is created or inspected recursively during this preflight.
+function LauncherProfile(): String;
+begin
+  Result := GetEnv('GESHER_PROFILE');
+  if Result <> '' then
+    Result := ExpandFileName(Result)
+  else if FileExists(PortableRoot() + '\portable.marker') then
+    Result := PortableRoot() + '\Data'
+  else
+  begin
+    Result := GetEnv('LOCALAPPDATA');
+    if Result = '' then
+      Result := GetEnv('USERPROFILE') + '\AppData\Local';
+    Result := ExpandFileName(Result + '\Gesher');
+  end;
+end;
+
+// An update replaces files used by the private device and any standalone
+// policy owner. Both must retire before the machine runtime or files change.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Launcher, RuntimeLog: String;
+  Launcher, Profile, RuntimeLog: String;
   RuntimeLines: TArrayOfString;
   Code, I, FirstLine: Integer;
   RuntimeInstalled: Boolean;
@@ -663,8 +683,29 @@ begin
   end;
   Launcher := ExpandConstant('{app}\gesher-app.cmd');
   if FileExists(Launcher) then
+  begin
     Exec(ExpandConstant('{cmd}'), '/d /c ""' + Launcher + '" shutdown"', '', SW_HIDE,
       ewWaitUntilTerminated, Code);
+    Profile := LauncherProfile();
+    // The candidate observer is independent of the previous launcher version.
+    // It skips definitely stale records, retains every exact live generation,
+    // asks the installed authenticated owner to retire, and waits those same
+    // process objects. It never kills a PID or changes a process's permissions.
+    ExtractTemporaryFile('gesher-standalone-retirement.ps1');
+    Code := -1;
+    if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+        ExpandConstant('{tmp}\gesher-standalone-retirement.ps1') +
+        '" -ProfileDirectory "' + Profile + '" -LauncherPath "' + Launcher + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, Code, nil) or (Code <> 0) then
+    begin
+      Result := 'Gesher could not retire the standalone policy owner (Windows/launcher error ' +
+        IntToStr(Code) + '). Close applications started with --single-process and retry. ' +
+        'If the installed version does not support standalone shutdown, wait for its idle owner to exit. ' +
+        'The machine runtime and installed files have not been changed.';
+      Exit;
+    end;
+  end;
   if not IsPortableInstall() then
   begin
     ExtractTemporaryFile('protected-runtime-setup.exe');
