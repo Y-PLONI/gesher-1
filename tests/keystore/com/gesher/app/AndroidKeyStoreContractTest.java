@@ -582,9 +582,8 @@ public final class AndroidKeyStoreContractTest {
     }
 
     /**
-     * Gesher has no secure lock screen and no biometric (KeyguardManager.isDeviceSecure() is
-     * false, ADR 0091): keys requiring user authentication are refused as on such a device,
-     * never created without the protection.
+     * Credential confirmation and storage wrapping do not provide per-operation key
+     * authorization. Keys requiring it are refused, never created without the protection.
      */
     private static void userAuthentication(File pkcs12) throws Exception {
         String biometric = "At least one biometric must be enrolled to create keys requiring user"
@@ -649,6 +648,36 @@ public final class AndroidKeyStoreContractTest {
         check(!info.isUserAuthenticationRequired() && !info.isInvalidatedByBiometricEnrollment()
                         && !info.isUserAuthenticationValidWhileOnBody(),
                 "Authentication qualifiers without authentication are not reported");
+    }
+
+    /**
+     * Supply only the cached wrapping-provider result. The actual KeyGenerator,
+     * KeyPairGenerator and KeyStore import contracts must still refuse auth requirements.
+     * No TPM, biometric success or authenticated cryptographic operation is claimed.
+     */
+    private static void userAuthenticationWithWrappedStorage(File dir, File pkcs12) throws Exception {
+        String[] names = {"sMasterKey", "sMasterTried", "sWrapped", "sWrappingKeyMissing"};
+        java.lang.reflect.Field[] fields = new java.lang.reflect.Field[names.length];
+        Object[] previous = new Object[names.length];
+        for (int i = 0; i < names.length; ++i) {
+            fields[i] = AndroidKeyStore.Store.class.getDeclaredField(names[i]);
+            fields[i].setAccessible(true);
+            previous[i] = fields[i].get(null);
+        }
+        File isolated = new File(dir, "auth-refusal/.gesher-keystore");
+        Files.createDirectories(isolated.getParentFile().toPath());
+        try {
+            fields[0].set(null, KeystoreWrap.newMasterKey());
+            fields[1].set(null, true);
+            fields[2].set(null, false);
+            fields[3].set(null, false);
+            AndroidKeyStore.Store.useFileForTesting(isolated);
+            check(AndroidKeyStore.isHardwareBacked(), "Fixture supplies an available wrapping provider");
+            userAuthentication(pkcs12);
+        } finally {
+            for (int i = 0; i < names.length; ++i) fields[i].set(null, previous[i]);
+            AndroidKeyStore.Store.useFileForTesting(new File(dir, ".gesher-keystore"));
+        }
     }
 
     // --- the store ---------------------------------------------------------------------
@@ -977,6 +1006,71 @@ public final class AndroidKeyStoreContractTest {
         check(aliases.equals(Set.of("before-crash", "after-crash")), "Both writes are published");
     }
 
+    /**
+     * The production load and update paths must distinguish unavailable wrapping from
+     * malformed store bytes. Only the cached result of the native wrapping boundary is
+     * supplied here; serialization, AES-GCM, publication and all KeyStore calls are real.
+     */
+    private static void recoverableWrappedStore(File dir) throws Exception {
+        File file = new File(dir, "recoverable-wrap/.gesher-keystore");
+        Files.createDirectories(file.getParentFile().toPath());
+        AndroidKeyStore.Store.useFileForTesting(file);
+        KeyStore store = keyStore();
+        KeyProtection protection = new KeyProtection.Builder(PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+                .setBlockModes(BLOCK_MODE_GCM).setEncryptionPaddings(ENCRYPTION_PADDING_NONE).build();
+        store.setEntry("saved", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
+                protection);
+
+        SecretKey master = KeystoreWrap.newMasterKey();
+        byte[] envelope = KeystoreWrap.encrypt(Files.readAllBytes(file.toPath()), master);
+        Files.write(file.toPath(), envelope);
+        File wrapFile = new File(file.getParentFile(), KeystoreWrap.WRAP_FILE);
+        byte[] wrapped = KeystoreWrap.encodeWrapFile(new byte[256]);
+        Files.write(wrapFile.toPath(), wrapped);
+
+        // Host natives cannot unwrap this isolated fixture. The resulting unavailable
+        // master key is also what a canceled or transiently failed native unwrap returns.
+        AndroidKeyStore.Store.useFileForTesting(file);
+        check(!store.containsAlias("saved"), "An unavailable master key does not expose encrypted entries");
+        check(file.exists() && Arrays.equals(envelope, Files.readAllBytes(file.toPath()))
+                        && Arrays.equals(wrapped, Files.readAllBytes(wrapFile.toPath()))
+                        && siblings(file, ".gesher-keystore.unreadable-").length == 0,
+                "A recoverable unwrap failure keeps both files in place without quarantining them");
+        rejects(java.security.KeyStoreException.class, "A write cannot replace an unavailable wrapped store",
+                () -> store.setEntry("new", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[16], "AES")),
+                        protection));
+        rejects(java.security.KeyStoreException.class, "A delete cannot change an unavailable wrapped store",
+                () -> store.deleteEntry("saved"));
+        check(Arrays.equals(envelope, Files.readAllBytes(file.toPath()))
+                        && Arrays.equals(wrapped, Files.readAllBytes(wrapFile.toPath())),
+                "Failed writes and deletes preserve the exact envelope and wrapped master key");
+
+        // Supply the result of a later successful unwrap, then discard the in-memory
+        // snapshot so the production loader must recover the original on-disk entries.
+        java.lang.reflect.Field cachedMaster = AndroidKeyStore.Store.class.getDeclaredField("sMasterKey");
+        cachedMaster.setAccessible(true);
+        Object previousMaster = cachedMaster.get(null);
+        cachedMaster.set(null, master);
+        try {
+            AndroidKeyStore.Store.useFileForTesting(file);
+            check(store.containsAlias("saved") && !store.containsAlias("new"),
+                    "A fresh load after wrapping recovers reads the original entries");
+            SecretKey key = (SecretKey) store.getKey("saved", null);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] sealed = cipher.doFinal(DATA);
+            cipher.init(Cipher.DECRYPT_MODE, key, new javax.crypto.spec.GCMParameterSpec(128, cipher.getIV()));
+            check(Arrays.equals(DATA, cipher.doFinal(sealed)), "The recovered key remains usable");
+            store.setEntry("after-recovery", new KeyStore.SecretKeyEntry(new SecretKeySpec(new byte[32], "AES")),
+                    protection);
+            AndroidKeyStore.Store.useFileForTesting(file);
+            check(store.containsAlias("saved") && store.containsAlias("after-recovery"),
+                    "Updates after recovery preserve the original entry across a fresh load");
+        } finally {
+            cachedMaster.set(null, previousMaster);
+        }
+    }
+
     // --- processes ---------------------------------------------------------------------
 
     private static void writer(File file, String prefix, int count) throws Exception {
@@ -1023,6 +1117,7 @@ public final class AndroidKeyStoreContractTest {
                 symmetricOperations();
                 usageCounts(dir);
                 userAuthentication(pkcs12);
+                userAuthenticationWithWrappedStorage(dir, pkcs12);
                 // The same keys and authorizations after a restart (a fresh read of the file).
                 AndroidKeyStore.Store.useFileForTesting(new File(dir, ".gesher-keystore"));
                 KeyInfo restarted = info(keyStore().getKey("rsa-sign", null));
@@ -1035,6 +1130,7 @@ public final class AndroidKeyStoreContractTest {
                 adoptedLegacyTemporary(dir, pkcs12);
                 earlyKeysKeepHiddenEntries(dir, pkcs12);
                 abandonedTemporaries(dir);
+                recoverableWrappedStore(dir);
                 System.out.println("AndroidKeyStoreContractTest passed: " + checks + " checks");
             }
             case "writer" -> writer(new File(args[2]), args[3], Integer.parseInt(args[4]));
