@@ -30,7 +30,13 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_recognition_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_recognition_win.cc
-  ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc)
+  ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc
+  # NFC reader mode (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/brokered_nfc.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_jni.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_session.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/pcsc_win.cc)
 target_include_directories(framework_runtime PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices
   ${CMAKE_SOURCE_DIR}/compat/bionic/include  # gesher/rgba_buffers.h
   ${AOSP_DIR}/frameworks/native/include)  # android/sensor.h
@@ -60,6 +66,9 @@ target_link_libraries(binderd PRIVATE winscard)
 # Speech recognition (docs/speech-recognition.md): IID_IStream; SAPI's classes are
 # created through COM (sapi.dll), so nothing more is linked.
 target_link_libraries(framework_runtime PUBLIC ws2_32 uuid)
+# NFC reader mode: the Smart Card service (winscard.dll), called by the desktop
+# user's own processes only; an AppContainer app goes through binderd.
+target_link_libraries(framework_runtime PUBLIC winscard)
 
 # libcamera_metadata (system/media/camera/Android.bp): the metadata buffers
 # behind CameraMetadataNative (camera_metadata_jni.cc).
@@ -76,8 +85,8 @@ target_compile_options(camera_metadata PRIVATE
 target_link_libraries(framework_runtime PUBLIC camera_metadata)
 
 # NFC reader mode over PC/SC (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
-# The reader logic and the winscard backend are not linked into framework_runtime
-# yet: the JNI, the framework classes and the protected-runtime broker follow.
+# framework_runtime (above) links the JNI, the sessions and the winscard backend;
+# binderd and gesher-media-host serve brokered sessions.
 # nfc_reader_test runs the logic over a backend defined in the test itself;
 # nfc_reader_probe (manual) runs the production winscard backend on a real PC.
 add_executable(nfc_reader_test ${CMAKE_SOURCE_DIR}/tests/native/nfc_reader_test.cc
