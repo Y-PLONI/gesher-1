@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <winscard.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <mutex>
 
@@ -93,9 +94,12 @@ class WinScard final : public Backend {
     rc = static_cast<int32_t>(SCardGetStatusChangeW(
         context, timeout_ms == UINT32_MAX ? INFINITE : timeout_ms, native.data(),
         static_cast<DWORD>(native.size())));
-    for (size_t i = 0; i < states->size(); ++i) (*states)[i].event = native[i].dwEventState;
-    // The ATR SCardGetStatusChange also returns is not read: discovery reads it
-    // from the connected card, only for a reader that is contactless.
+    for (size_t i = 0; i < states->size(); ++i) {
+      (*states)[i].event = native[i].dwEventState;
+      // The ATR the service reports for a present card, without connecting.
+      const DWORD length = std::min<DWORD>(native[i].cbAtr, sizeof(native[i].rgbAtr));
+      (*states)[i].atr.assign(native[i].rgbAtr, native[i].rgbAtr + length);
+    }
     Forget(rc);
     return rc;
   }
@@ -105,16 +109,18 @@ class WinScard final : public Backend {
     if (context_ != 0) SCardCancel(context_);
   }
 
-  int32_t Connect(const std::string& reader, CardHandle* card, std::vector<uint8_t>* atr) override {
+  int32_t Connect(const std::string& reader, CardHandle* card, std::vector<uint8_t>* atr,
+                  Protocol* protocol) override {
     *card = 0;
     atr->clear();
     SCARDCONTEXT context = 0;
     int32_t rc = Context(&context);
     if (rc != kScardSuccess) return rc;
     SCARDHANDLE handle = 0;
-    DWORD protocol = 0;
+    DWORD active = 0;
     rc = static_cast<int32_t>(SCardConnectW(context, Wide(reader).c_str(), SCARD_SHARE_EXCLUSIVE,
-                                            SCARD_PROTOCOL_T1, &handle, &protocol));
+                                            SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &handle,
+                                            &active));
     if (rc != kScardSuccess) {
       Forget(rc);
       return rc;
@@ -122,24 +128,28 @@ class WinScard final : public Backend {
     BYTE bytes[SCARD_ATR_LENGTH] = {};
     DWORD length = sizeof(bytes);
     DWORD state = 0;
-    rc = static_cast<int32_t>(SCardStatusW(handle, nullptr, nullptr, &state, &protocol, bytes,
+    rc = static_cast<int32_t>(SCardStatusW(handle, nullptr, nullptr, &state, &active, bytes,
                                            &length));
+    if (rc == kScardSuccess && active != SCARD_PROTOCOL_T0 && active != SCARD_PROTOCOL_T1) {
+      rc = kScardProtoMismatch;
+    }
     if (rc != kScardSuccess) {
       SCardDisconnect(handle, SCARD_LEAVE_CARD);
       return rc;
     }
     atr->assign(bytes, bytes + length);
+    *protocol = active == SCARD_PROTOCOL_T0 ? Protocol::kT0 : Protocol::kT1;
     *card = static_cast<CardHandle>(handle);
     return kScardSuccess;
   }
 
-  int32_t Transmit(CardHandle card, const std::vector<uint8_t>& command,
+  int32_t Transmit(CardHandle card, Protocol protocol, const std::vector<uint8_t>& command,
                    std::vector<uint8_t>* response) override {
     response->assign(65538, 0);  // the longest extended-length answer and SW1 SW2
     DWORD length = static_cast<DWORD>(response->size());
     const int32_t rc = static_cast<int32_t>(SCardTransmit(
-        static_cast<SCARDHANDLE>(card), SCARD_PCI_T1, command.data(),
-        static_cast<DWORD>(command.size()), nullptr, response->data(), &length));
+        static_cast<SCARDHANDLE>(card), protocol == Protocol::kT0 ? SCARD_PCI_T0 : SCARD_PCI_T1,
+        command.data(), static_cast<DWORD>(command.size()), nullptr, response->data(), &length));
     response->resize(rc == kScardSuccess ? length : 0);
     return rc;
   }

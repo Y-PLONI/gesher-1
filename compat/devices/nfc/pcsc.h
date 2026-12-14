@@ -58,9 +58,15 @@ struct ReaderState {
   std::string reader;       // UTF-8 reader name, or kPnpNotification
   uint32_t current = kStateUnaware;  // what the caller already knows
   uint32_t event = kStateUnaware;    // filled by WaitForChange
+  // Filled by WaitForChange: the ATR of the card present, as the Smart Card
+  // service reports it without connecting to the card.
+  std::vector<uint8_t> atr;
 };
 
 using CardHandle = uint64_t;
+
+// The transmission protocol negotiated for a connected card.
+enum class Protocol : uint32_t { kT0 = 1, kT1 = 2 };
 
 class Backend {
  public:
@@ -71,19 +77,21 @@ class Backend {
   virtual int32_t ListReaders(std::vector<std::string>* readers) = 0;
 
   // SCardGetStatusChange over `states`. Returns kScardTimeout when nothing
-  // changed within `timeout_ms` and kScardCancelled after Cancel().
+  // changed within `timeout_ms` and kScardCancelled after Cancel(). Never
+  // connects to a card.
   virtual int32_t WaitForChange(std::vector<ReaderState>* states, uint32_t timeout_ms) = 0;
 
   // Ends a WaitForChange blocked on another thread (SCardCancel).
   virtual void Cancel() = 0;
 
-  // Connects exclusively to the card in `reader` over T=1 (contactless readers
-  // present ISO/IEC 14443-4 and storage cards as T=1) and returns its ATR.
+  // Connects exclusively to the card in `reader` over T=0 or T=1, whichever
+  // the reader negotiates, and returns the card's ATR and that protocol.
   virtual int32_t Connect(const std::string& reader, CardHandle* card,
-                          std::vector<uint8_t>* atr) = 0;
+                          std::vector<uint8_t>* atr, Protocol* protocol) = 0;
 
-  // One command APDU to the connected card; `response` receives data and SW1 SW2.
-  virtual int32_t Transmit(CardHandle card, const std::vector<uint8_t>& command,
+  // One command to the connected card over `protocol`, unchanged (for T=0, a
+  // TPDU); `response` receives the answer's data and SW1 SW2.
+  virtual int32_t Transmit(CardHandle card, Protocol protocol, const std::vector<uint8_t>& command,
                            std::vector<uint8_t>* response) = 0;
 
   // Whether the card connected as `card` is still the one in the field.
