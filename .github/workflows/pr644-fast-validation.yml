@@ -431,7 +431,7 @@ jobs:
            previous_authority=$previousAuthority; candidate_authority=$authority } |
           ConvertTo-Json | Set-Content out/native-replacements.json
     - name: Actual portable packager and installer-only manifest contracts
-      shell: pwsh
+      shell: powershell
       run: |
         $env:GESHER_POWERSHELL = (Get-Command powershell.exe -ErrorAction Stop).Source
         python tools/tests/test_portable_package.py
