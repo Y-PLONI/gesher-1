@@ -229,7 +229,7 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   CardHandle card = 0;
   std::vector<uint8_t> atr;
   Protocol protocol = Protocol::kT1;
-  int32_t rc = backend_.Connect(slot->reader, &card, &atr, &protocol);
+  int32_t rc = backend_.Connect(slot->reader, share_, &card, &atr, &protocol);
   if (rc != kScardSuccess) return rc;
   AtrInfo info = ParseAtr(atr);
   if (!Deliverable(info.type)) {
@@ -242,7 +242,15 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   std::vector<uint8_t> command(std::begin(kGetUid), std::end(kGetUid));
   std::vector<uint8_t> response;
   std::vector<uint8_t> id;
+  if (share_ == Share::kShared) {
+    rc = backend_.BeginTransaction(card);
+    if (rc != kScardSuccess) {
+      backend_.Disconnect(card, false);
+      return rc;
+    }
+  }
   rc = backend_.Transmit(card, protocol, command, &response);
+  if (share_ == Share::kShared) backend_.EndTransaction(card);
   if (rc == kScardSuccess && StatusWord(response) == 0x9000) {
     id.assign(response.begin(), response.end() - 2);
   } else if (rc == kScardRemovedCard || rc == kScardResetCard) {
@@ -254,6 +262,7 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   tag->reader = slot->reader;
   tag->card = card;
   tag->protocol = protocol;
+  tag->share = share_;
   tag->id = std::move(id);
   tag->atr = std::move(info);
   return kScardSuccess;
@@ -375,17 +384,27 @@ int32_t TagReader::Transceive(const Tag& tag, const std::vector<uint8_t>& comman
   // change its configuration, send raw frames) instead of the tag. Android's
   // IsoDep addresses the tag only, so such commands are not forwarded.
   if (command[0] == 0xFF) return kScardInvalidParameter;
-  std::lock_guard<std::mutex> lock(mutex_);
+  ApduCase apdu_case = ApduCase::kInvalid;
   if (tag.protocol == Protocol::kT0) {
     // T=0 carries short APDUs only; an extended-length APDU would need
     // ENVELOPE, which the card may not support, so it is refused.
-    const ApduCase apdu_case = ClassifyApdu(command);
+    apdu_case = ClassifyApdu(command);
     if (apdu_case == ApduCase::kInvalid || apdu_case == ApduCase::kExtendedOrInvalid) {
       return kScardInvalidParameter;
     }
-    return TransceiveT0(tag, apdu_case, command, response);
   }
-  return backend_.Transmit(tag.card, tag.protocol, command, response);
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Shared: the APDU and the GET RESPONSE exchanges that carry its answer run
+  // in one transaction, so no other client's command falls between them.
+  if (tag.share == Share::kShared) {
+    const int32_t rc = backend_.BeginTransaction(tag.card);
+    if (rc != kScardSuccess) return rc;
+  }
+  const int32_t rc = tag.protocol == Protocol::kT0
+                         ? TransceiveT0(tag, apdu_case, command, response)
+                         : backend_.Transmit(tag.card, tag.protocol, command, response);
+  if (tag.share == Share::kShared) backend_.EndTransaction(tag.card);
+  return rc;
 }
 
 int32_t TagReader::Present(const Tag& tag) {
@@ -397,7 +416,8 @@ int32_t TagReader::Present(const Tag& tag) {
 void TagReader::Release(Tag* tag) {
   if (tag->card != 0) {
     std::lock_guard<std::mutex> lock(mutex_);
-    backend_.Disconnect(tag->card, true);
+    // A card connected shared is used by other clients too: leave it as it is.
+    backend_.Disconnect(tag->card, tag->share == Share::kExclusive);
   }
   *tag = Tag{};
 }
