@@ -1035,6 +1035,10 @@ HANDLE binder_endpoint::OpenCamera(bool info_only) {
   return OpenRecordDevice(wire::kCamera, info_only);
 }
 
+HANDLE binder_endpoint::OpenNfc() {
+  return OpenRecordDevice(wire::kNfc, false);
+}
+
 HANDLE binder_endpoint::OpenDropWorker() {
   if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
   const std::wstring name = RecordPipeName();

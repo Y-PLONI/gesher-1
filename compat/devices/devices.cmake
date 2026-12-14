@@ -43,6 +43,16 @@ target_sources(binderd PRIVATE
 target_include_directories(binderd PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices)
 target_compile_definitions(binderd PRIVATE GESHER_CAMERA_BROKER_HOST=1)
 target_link_libraries(binderd PRIVATE mfuuid)
+# NFC reader mode (docs/decisions/0099-nfc-reader-mode-over-pcsc.md): binderd
+# authenticates the guest and relays its session to the desktop media host; on
+# a developer device, whose broker is the desktop user's, it serves it itself.
+target_sources(binderd PRIVATE
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/brokered_nfc.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_session.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/pcsc_win.cc)
+target_compile_definitions(binderd PRIVATE GESHER_NFC_BROKER_HOST=1)
+target_link_libraries(binderd PRIVATE winscard)
 # Bluetooth (docs/bluetooth.md): Winsock's AF_BTH sockets and WSASetService for
 # RFCOMM; IID_IUnknown. BluetoothApis.dll and the WinRT classes are found at run time.
 # Speech synthesis (docs/tts.md): IID_IStream; shcore.dll's
