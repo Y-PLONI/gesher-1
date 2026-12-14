@@ -99,9 +99,13 @@ final class WindowsFingerprint implements WindowsFingerprintBackend {
                 listener.onFailedAttempt();
             }
             synchronized (this) {
+                // Wait for any nativeCancel already using the handle, then make later
+                // cancellation a no-op before release can delete the native state.
                 mReleased = true;
-                nativeRelease(mHandle);
             }
+            // WinBioCloseSession may block. A late cancel must not hold up the service
+            // thread waiting for a prompt that has already produced its terminal event.
+            nativeRelease(mHandle);
             listener.onResult(event < VERIFIED || event > NOT_FOREGROUND ? FAILED : event);
         }
 
