@@ -4,9 +4,9 @@
 // Host contracts of the NFC reader-mode logic (compat/devices/nfc/nfc_reader.h,
 // docs/decisions/0099-nfc-reader-mode-over-pcsc.md) over a PC/SC backend that
 // exists only in this test executable. The ATRs, UIDs and APDUs below are
-// synthetic values built from the PC/SC Part 3 and ISO/IEC 7816-4 formats; none
-// comes from a real card. The production backend (pcsc_win.cc) is exercised by
-// nfc_reader_probe, never by this test.
+// synthetic values built from the PC/SC Part 3, ISO/IEC 7816-3/-4 and Calypso
+// ATR formats; none comes from a real card. The production backend
+// (pcsc_win.cc) is exercised by nfc_reader_probe, never by this test.
 
 #include "nfc/nfc_reader.h"
 
@@ -45,6 +45,13 @@ Bytes ContactlessAtr(const Bytes& historical) {
   return atr;
 }
 
+// T=0 only (TB1, TC1, no TD1, no TCK), category 80, compact-TLV 5A with ten
+// synthetic bytes, then the status indicator 82 90 00.
+Bytes CalypsoAtr() {
+  return {0x3B, 0x6F, 0x00, 0x00, 0x80, 0x5A, 0x10, 0x11, 0x12, 0x13,
+          0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x82, 0x90, 0x00};
+}
+
 const Bytes kIsoDepHistorical = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x01};
 const Bytes kStorageHistorical = {0x80, 0x4F, 0x0C, 0xA0, 0x00, 0x00, 0x03, 0x06,
                                   0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
@@ -53,9 +60,16 @@ const Bytes kUid = {0x01, 0x02, 0x03, 0x04};
 
 struct FakeCard {
   Bytes atr;
+  Protocol protocol = Protocol::kT1;
   Bytes uid_answer;  // the reader's answer to GET DATA, SW included
   int sharing_violations = 0;
   int32_t connect_error = kScardSuccess;
+  // T=0 behaviour: the answer a case 4 command produces (fetched by GET
+  // RESPONSE in chunks of at most `chunk` bytes) and the length a case 2
+  // command must ask for.
+  Bytes t0_answer;
+  size_t chunk = 256;
+  uint8_t t0_case2_length = 4;
 };
 
 struct FakeReader {
@@ -68,6 +82,7 @@ struct FakeReader {
 struct Connection {
   std::string reader;
   uint32_t generation = 0;
+  Bytes pending;  // T=0: answer bytes GET RESPONSE has not fetched yet
 };
 
 class FakeBackend final : public Backend {
@@ -77,9 +92,7 @@ class FakeBackend final : public Backend {
   std::vector<std::pair<std::string, Bytes>> transmitted;  // reader, command
   std::vector<std::string> connects;
   std::vector<std::pair<CardHandle, bool>> disconnects;  // handle, reset
-  std::map<std::string, Bytes> answers;  // command hex prefix -> response
   bool cancelled = false;
-  int list_calls = 0;
   CardHandle next = 100;
 
   FakeReader* Find(const std::string& name) {
@@ -101,7 +114,6 @@ class FakeBackend final : public Backend {
   }
 
   int32_t ListReaders(std::vector<std::string>* out) override {
-    ++list_calls;
     out->clear();
     for (const auto& reader : readers) out->push_back(reader.name);
     return out->empty() ? kScardNoReadersAvailable : kScardSuccess;
@@ -122,6 +134,8 @@ class FakeBackend final : public Backend {
     bool changed = false;
     for (auto& state : *states) {
       const uint32_t actual = Actual(state.reader);
+      FakeReader* reader = Find(state.reader);
+      state.atr = reader != nullptr && reader->present ? reader->card.atr : Bytes();
       if ((state.current & ~kStateChanged) != actual) {
         state.event = actual | kStateChanged;
         changed = true;
@@ -136,7 +150,8 @@ class FakeBackend final : public Backend {
 
   void Cancel() override { cancelled = true; }
 
-  int32_t Connect(const std::string& name, CardHandle* card, Bytes* atr) override {
+  int32_t Connect(const std::string& name, CardHandle* card, Bytes* atr,
+                  Protocol* protocol) override {
     connects.push_back(name);
     FakeReader* reader = Find(name);
     if (reader == nullptr) return kScardReaderUnavailable;
@@ -147,12 +162,67 @@ class FakeBackend final : public Backend {
     }
     if (reader->card.connect_error != kScardSuccess) return reader->card.connect_error;
     *card = next++;
-    connections[*card] = Connection{name, reader->generation};
+    connections[*card] = Connection{name, reader->generation, {}};
     *atr = reader->card.atr;
+    *protocol = reader->card.protocol;
     return kScardSuccess;
   }
 
-  int32_t Transmit(CardHandle card, const Bytes& command, Bytes* response) override {
+  // A T=0 card: answers TPDUs as ISO/IEC 7816-3 describes.
+  int32_t AnswerT0(Connection* connection, const FakeCard& card, const Bytes& tpdu, Bytes* out) {
+    if (tpdu.size() < 5) {
+      *out = {0x67, 0x00};  // a T=0 TPDU always has P3
+      return kScardSuccess;
+    }
+    const size_t p3 = tpdu[4];
+    if (tpdu[1] == 0xC0) {  // GET RESPONSE
+      const size_t wanted = p3 == 0 ? 256 : p3;
+      if (connection->pending.empty()) {
+        *out = {0x6F, 0x00};
+        return kScardSuccess;
+      }
+      if (wanted > connection->pending.size()) {
+        *out = {0x6C, static_cast<uint8_t>(connection->pending.size())};
+        return kScardSuccess;
+      }
+      out->assign(connection->pending.begin(), connection->pending.begin() + wanted);
+      connection->pending.erase(connection->pending.begin(), connection->pending.begin() + wanted);
+      const size_t left = std::min(connection->pending.size(), card.chunk);
+      if (left > 0) {
+        out->push_back(0x61);
+        out->push_back(static_cast<uint8_t>(left == 256 ? 0 : left));
+      } else {
+        out->push_back(0x90);
+        out->push_back(0x00);
+      }
+      return kScardSuccess;
+    }
+    if (tpdu.size() == 5 && p3 != 0 && tpdu[1] == 0xB0) {  // case 2: READ BINARY
+      if (p3 != card.t0_case2_length) {
+        *out = {0x6C, card.t0_case2_length};
+        return kScardSuccess;
+      }
+      out->assign(p3, 0xAB);
+      out->push_back(0x90);
+      out->push_back(0x00);
+      return kScardSuccess;
+    }
+    if (tpdu.size() == 5 + p3) {  // case 1 (P3 = 0), case 3, or case 4 without Le
+      if (p3 == 0 || card.t0_answer.empty() || tpdu[1] != 0xA4) {  // only SELECT answers data
+        *out = {0x90, 0x00};
+        return kScardSuccess;
+      }
+      connection->pending = card.t0_answer;
+      const size_t first = std::min(connection->pending.size(), card.chunk);
+      *out = {0x61, static_cast<uint8_t>(first == 256 ? 0 : first)};
+      return kScardSuccess;
+    }
+    *out = {0x67, 0x00};  // e.g. a case 4 TPDU that still carries Le
+    return kScardSuccess;
+  }
+
+  int32_t Transmit(CardHandle card, Protocol protocol, const Bytes& command,
+                   Bytes* response) override {
     response->clear();
     auto connection = connections.find(card);
     if (connection == connections.end()) return kScardInvalidParameter;
@@ -161,11 +231,13 @@ class FakeBackend final : public Backend {
     if (reader == nullptr || !reader->present || reader->generation != connection->second.generation) {
       return kScardRemovedCard;
     }
+    if (protocol != reader->card.protocol) return kScardProtoMismatch;
     if (command == Bytes(std::begin(kGetUid), std::end(kGetUid))) {
       *response = reader->card.uid_answer;
       return kScardSuccess;
     }
-    // Echo the command back followed by 90 00, so forwarding is observable.
+    if (protocol == Protocol::kT0) return AnswerT0(&connection->second, reader->card, command, response);
+    // T=1: echo the command back followed by 90 00, so forwarding is observable.
     *response = command;
     response->push_back(0x90);
     response->push_back(0x00);
@@ -207,29 +279,54 @@ FakeCard Card(const Bytes& atr) {
 }
 
 FakeCard IsoDepCard() {
-  FakeCard card;
-  card.atr = ContactlessAtr(kIsoDepHistorical);
+  FakeCard card = Card(ContactlessAtr(kIsoDepHistorical));
   card.uid_answer = kUid;
   card.uid_answer.push_back(0x90);
   card.uid_answer.push_back(0x00);
   return card;
 }
 
+FakeCard CalypsoCard() {
+  FakeCard card = Card(CalypsoAtr());
+  card.protocol = Protocol::kT0;
+  card.uid_answer = {0x6A, 0x81};  // a reader that does not answer GET DATA for this card
+  return card;
+}
+
 const char kContactless[] = "Example Corp Contactless SmartCard 0";
 const char kContacted[] = "Example Corp Contacted SmartCard 0";
 
+ReaderPolicy Marked(const char* reader) {
+  ReaderPolicy policy;
+  policy.nfc.push_back(reader);
+  return policy;
+}
+
 void ReaderNames() {
-  Check(IsContactlessReaderName("Broadcom Corp Contactless SmartCard 0"), "contactless word");
-  Check(!IsContactlessReaderName("Broadcom Corp Contacted SmartCard 0"), "contacted slot");
-  Check(IsContactlessReaderName("ACS ACR1252 1S CL Reader PICC 0"), "PICC interface");
-  Check(!IsContactlessReaderName("ACS ACR1252 1S CL Reader SAM 0"), "SAM slot of a CL reader");
-  Check(IsContactlessReaderName("Identiv uTrust 3700 F CL Reader 0"), "CL word");
-  Check(IsContactlessReaderName("Example NFC Reader 0"), "NFC word");
-  Check(!IsContactlessReaderName("Generic Smart Card Reader Interface 0"), "generic reader");
-  Check(!IsContactlessReaderName("Example Contact Reader 0"), "contact word");
-  Check(!IsContactlessReaderName("ACS ACR122 0"), "unnamed contactless reader is not claimed");
-  Check(!IsContactlessReaderName("ClearCard Reader 0"), "CL must be a whole word");
-  Check(!IsContactlessReaderName(""), "empty name");
+  Check(HasContactlessName("Broadcom Corp Contactless SmartCard 0"), "contactless word");
+  Check(!HasContactlessName("Broadcom Corp Contacted SmartCard 0"), "contacted: no hint");
+  Check(HasContactlessName("ACS ACR1252 1S CL Reader PICC 0"), "PICC interface");
+  Check(!HasContactlessName("ACS ACR1252 1S CL Reader SAM 0"), "SAM slot of a CL reader");
+  Check(HasContactlessName("Identiv uTrust 3700 F CL Reader 0"), "CL word");
+  Check(HasContactlessName("Example NFC Reader 0"), "NFC word");
+  Check(!HasContactlessName("Generic Smart Card Reader Interface 0"), "generic reader");
+  Check(!HasContactlessName("ACS ACR122 0"), "unnamed contactless reader: no hint");
+  Check(!HasContactlessName("ClearCard Reader 0"), "CL must be a whole word");
+  Check(!HasContactlessName(""), "empty name");
+
+  const ReaderPolicy none;
+  Check(ClassifyReader(kContactless, none) == ReaderClass::kNfc, "name hint classifies");
+  Check(ClassifyReader(kContacted, none) == ReaderClass::kUnknown,
+        "an unhelpful name alone is not NFC");
+  Check(ClassifyReader(kContacted, Marked(kContacted)) == ReaderClass::kNfc,
+        "a marking makes a misleadingly named reader NFC");
+  Check(ClassifyReader("Example Contacted SmartCard 1", Marked(kContacted)) ==
+            ReaderClass::kUnknown,
+        "a marking names one reader exactly");
+  ReaderPolicy denied;
+  denied.not_nfc.push_back(kContactless);
+  Check(ClassifyReader(kContactless, denied) == ReaderClass::kUnknown,
+        "a not-NFC marking wins over the name");
 }
 
 void Atrs() {
@@ -249,6 +346,34 @@ void Atrs() {
   Check(ParseAtr(short_atr).type == CardType::kNotContactless, "length mismatch");
   Check(ParseAtr(kContactAtr).type == CardType::kNotContactless, "contact ATR");
   Check(ParseAtr({}).type == CardType::kNotContactless, "empty ATR");
+
+  AtrInfo calypso = ParseAtr(CalypsoAtr());
+  Check(calypso.type == CardType::kCalypso, "Calypso ATR");
+  Check(calypso.historical.empty(), "Calypso historical bytes are not passed as ISO-DEP's");
+  Bytes calypso_short = CalypsoAtr();
+  calypso_short.pop_back();
+  Check(ParseAtr(calypso_short).type == CardType::kNotContactless, "Calypso ATR length");
+  Bytes calypso_tlv = CalypsoAtr();
+  calypso_tlv[5] = 0x59;  // tag 5 with nine bytes: the TLV objects no longer fill the bytes
+  Check(ParseAtr(calypso_tlv).type == CardType::kNotContactless, "Calypso TLV must be exact");
+  Bytes other_tlv = CalypsoAtr();
+  other_tlv[5] = 0x4A;  // tag 4 with ten bytes: not Calypso startup information
+  Check(ParseAtr(other_tlv).type == CardType::kNotContactless, "first TLV must be tag 5");
+  Bytes inverse = CalypsoAtr();
+  inverse[0] = 0x3F;
+  Check(ParseAtr(inverse).type == CardType::kNotContactless, "inverse convention not taken");
+}
+
+void Apdus() {
+  Check(ClassifyApdu({0x00, 0xA4, 0x04}) == ApduCase::kInvalid, "too short");
+  Check(ClassifyApdu({0x00, 0x84, 0x00, 0x00}) == ApduCase::kCase1, "case 1");
+  Check(ClassifyApdu({0x00, 0xB0, 0x00, 0x00, 0x10}) == ApduCase::kCase2, "case 2");
+  Check(ClassifyApdu({0x00, 0xD6, 0x00, 0x00, 0x01, 0xAA}) == ApduCase::kCase3, "case 3");
+  Check(ClassifyApdu({0x00, 0xA4, 0x04, 0x00, 0x01, 0xAA, 0x00}) == ApduCase::kCase4, "case 4");
+  Check(ClassifyApdu({0x00, 0xB0, 0x00, 0x00, 0x00, 0x01, 0x00}) == ApduCase::kExtendedOrInvalid,
+        "extended");
+  Check(ClassifyApdu({0x00, 0xA4, 0x04, 0x00, 0x02, 0xAA}) == ApduCase::kExtendedOrInvalid,
+        "Lc mismatch");
 }
 
 void NoReaders() {
@@ -261,18 +386,30 @@ void NoReaders() {
   Check(fake.connects.empty(), "no readers: no connect");
 }
 
-void ContactSlotIsNotNfc() {
+void UnmarkedReaderIsNotNfc() {
   FakeBackend fake;
   fake.readers.push_back(Reader(kContacted));
-  FakeCard card = IsoDepCard();  // even a contactless-looking ATR in a contact slot
-  fake.Insert(kContacted, card);
+  fake.Insert(kContacted, CalypsoCard());  // even with a contactless-looking card on it
   TagReader reader(fake);
   std::vector<std::string> list;
   Check(reader.ContactlessReaders(&list) == kScardSuccess && list.empty(),
-        "contact slot: no contactless reader");
+        "unmarked reader: not NFC");
   Tag tag;
-  Check(reader.NextTag(30, &tag) == kScardNoReadersAvailable, "contact slot: no tag");
-  Check(fake.connects.empty() && fake.transmitted.empty(), "contact slot: never connected");
+  Check(reader.NextTag(30, &tag) == kScardNoReadersAvailable, "unmarked reader: no tag");
+  Check(fake.connects.empty() && fake.transmitted.empty(), "unmarked reader: never connected");
+
+  std::vector<Observation> seen;
+  Check(ObserveReaders(fake, ReaderPolicy{}, &seen) == kScardSuccess && seen.size() == 1,
+        "observe");
+  Check(seen[0].reader_class == ReaderClass::kUnknown && !seen[0].name_hint,
+        "observation: unknown reader");
+  Check((seen[0].state & kStatePresent) && seen[0].card == CardType::kCalypso &&
+            seen[0].atr_length == CalypsoAtr().size(),
+        "observation: card type from the reported ATR");
+  Check(fake.connects.empty(), "observing connects to nothing");
+  Check(ObserveReaders(fake, Marked(kContacted), &seen) == kScardSuccess &&
+            seen[0].reader_class == ReaderClass::kNfc,
+        "observation follows the marking");
 }
 
 void DiscoveryAndTransceive() {
@@ -292,6 +429,7 @@ void DiscoveryAndTransceive() {
   Check(reader.NextTag(200, &tag) == kScardSuccess, "tag discovered");
   Check(tag.serial == 1 && tag.reader == kContactless, "tag reader");
   Check(tag.id == kUid, "tag id from GET DATA");
+  Check(tag.protocol == Protocol::kT1, "ISO-DEP tag over T=1");
   Check(tag.atr.type == CardType::kIso14443_4 && tag.atr.historical == kIsoDepHistorical,
         "tag ATR");
   Check(fake.connects.size() == 1 && fake.connects[0] == kContactless,
@@ -344,28 +482,92 @@ void DiscoveryAndTransceive() {
   Check(fake.TransmittedTo(kContacted) == 0, "nothing ever sent to the contact slot");
 }
 
-void NonIsoDepCards() {
+void CalypsoOverT0() {
+  FakeBackend fake;
+  fake.readers.push_back(Reader(kContacted));  // the PC's NFC reader, misleadingly named
+  FakeCard card = CalypsoCard();
+  for (int i = 0; i < 300; ++i) card.t0_answer.push_back(static_cast<uint8_t>(i));
+  card.chunk = 200;  // answered in two GET RESPONSE exchanges
+  fake.Insert(kContacted, card);
+  TagReader reader(fake, Marked(kContacted));
+  Tag tag;
+  Check(reader.NextTag(200, &tag) == kScardSuccess, "Calypso card on a marked reader is a tag");
+  Check(tag.atr.type == CardType::kCalypso && tag.protocol == Protocol::kT0, "Calypso over T=0");
+  Check(tag.id.empty(), "no id when the reader does not answer GET DATA");
+
+  // Case 4: SELECT by AID with Le. Over T=0 it goes out without Le; the answer
+  // comes back through GET RESPONSE and is returned whole.
+  const Bytes select = {0x00, 0xA4, 0x04, 0x00, 0x03, 0xA0, 0x00, 0x01, 0x00};
+  Bytes response;
+  fake.transmitted.clear();
+  Check(reader.Transceive(tag, select, &response) == kScardSuccess, "case 4 over T=0");
+  Bytes expected = card.t0_answer;
+  expected.push_back(0x90);
+  expected.push_back(0x00);
+  Check(response == expected, "case 4 answer assembled from GET RESPONSE");
+  Check(!fake.transmitted.empty() &&
+            fake.transmitted[0].second == Bytes(select.begin(), select.end() - 1),
+        "case 4 TPDU carries no Le");
+  Check(fake.transmitted.size() == 3 && fake.transmitted[1].second ==
+            Bytes({0x00, 0xC0, 0x00, 0x00, 0xC8}),
+        "GET RESPONSE asks for the announced length");
+
+  // GET RESPONSE keeps the command's class (Calypso rev 1 uses CLA 94).
+  fake.transmitted.clear();
+  Bytes select94 = select;
+  select94[0] = 0x94;
+  Check(reader.Transceive(tag, select94, &response) == kScardSuccess && response == expected,
+        "case 4 in class 94");
+  Check(fake.transmitted.size() >= 2 && fake.transmitted[1].second[0] == 0x94,
+        "GET RESPONSE in the command's class");
+
+  // Case 2 with a wrong Le: the card names the length (6Cxx) and the command is
+  // sent again with it.
+  fake.transmitted.clear();
+  Check(reader.Transceive(tag, {0x00, 0xB0, 0x00, 0x00, 0x10}, &response) == kScardSuccess,
+        "case 2 over T=0");
+  Check(response == Bytes({0xAB, 0xAB, 0xAB, 0xAB, 0x90, 0x00}), "6Cxx answered with the right Le");
+  Check(fake.transmitted.size() == 2 && fake.transmitted[1].second[4] == 0x04,
+        "case 2 re-sent with the card's length");
+
+  // Case 3 and case 1 pass as TPDUs; extended APDUs cannot travel over T=0.
+  Check(reader.Transceive(tag, {0x00, 0x20, 0x00, 0x00, 0x01, 0x00}, &response) == kScardSuccess &&
+            response == Bytes({0x90, 0x00}),
+        "case 3 over T=0");
+  fake.transmitted.clear();
+  Check(reader.Transceive(tag, {0x00, 0x84, 0x00, 0x00}, &response) == kScardSuccess &&
+            fake.transmitted.size() == 1 && fake.transmitted[0].second.size() == 5,
+        "case 1 gets P3 = 0");
+  const size_t sent = fake.transmitted.size();
+  Check(reader.Transceive(tag, {0x00, 0xB0, 0x00, 0x00, 0x00, 0x01, 0x00}, &response) ==
+            kScardInvalidParameter,
+        "extended APDU refused over T=0");
+  Check(reader.Transceive(tag, {0xFF, 0xCA, 0x00, 0x00, 0x00}, &response) ==
+            kScardInvalidParameter,
+        "reader class refused over T=0");
+  Check(fake.transmitted.size() == sent, "refused T=0 APDUs never reach the reader");
+  reader.Release(&tag);
+}
+
+void NonDeliverableCards() {
   FakeBackend fake;
   fake.readers.push_back(Reader(kContactless));
   fake.Insert(kContactless, Card(ContactlessAtr(kStorageHistorical)));
   TagReader reader(fake);
   Tag tag;
   Check(reader.NextTag(40, &tag) == kScardTimeout, "storage card is not an IsoDep tag");
-  Check(fake.connects.size() == 1, "storage card connected once");
-  Check(fake.transmitted.empty(), "nothing sent to a storage card");
-  Check(fake.disconnects.size() == 1 && !fake.disconnects[0].second,
-        "storage card left as it was");
+  Check(fake.connects.empty(), "storage card never connected");
 
   fake.Insert(kContactless, Card(kContactAtr));
   Check(reader.NextTag(40, &tag) == kScardTimeout, "contact ATR in a contactless reader");
-  Check(fake.transmitted.empty(), "nothing sent to a contact-ATR card");
+  Check(fake.connects.empty(), "contact-ATR card never connected");
 
   FakeCard mute = IsoDepCard();
   mute.connect_error = kScardUnresponsiveCard;
   fake.Insert(kContactless, mute);
-  const size_t connects = fake.connects.size();
   Check(reader.NextTag(40, &tag) == kScardTimeout, "unresponsive card is not a tag");
-  Check(fake.connects.size() == connects + 1, "unresponsive card powered once");
+  Check(fake.connects.size() == 1, "unresponsive card powered once");
+  Check(fake.transmitted.empty(), "nothing sent to cards that are not tags");
 }
 
 void UidUnavailableAndRetry() {
@@ -408,10 +610,12 @@ void ReaderArrivalAndCancel() {
 int main() {
   ReaderNames();
   Atrs();
+  Apdus();
   NoReaders();
-  ContactSlotIsNotNfc();
+  UnmarkedReaderIsNotNfc();
   DiscoveryAndTransceive();
-  NonIsoDepCards();
+  CalypsoOverT0();
+  NonDeliverableCards();
   UidUnavailableAndRetry();
   ReaderArrivalAndCancel();
   if (g_failures != 0) {

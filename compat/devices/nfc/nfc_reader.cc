@@ -3,8 +3,10 @@
 //
 // Gesher (devices track, docs/decisions/0099-nfc-reader-mode-over-pcsc.md): see
 // nfc_reader.h. Nothing here sends a command to a card on its own initiative:
-// discovery connects (which powers the card, as entering an NFC field does) and
-// asks the reader for the UID; every other byte comes from the application.
+// discovery connects only to a card whose reported ATR is deliverable (which
+// powers it, as entering an NFC field does) and asks the reader for the UID;
+// every other command comes from the application, carried over T=0 by the
+// GET RESPONSE exchanges ISO/IEC 7816-3 defines for its APDU cases.
 
 #include "nfc_reader.h"
 
@@ -24,6 +26,11 @@ constexpr uint32_t kRetryMs = 100;
 
 // An internal result: the present card is not one Gesher delivers as a tag.
 constexpr int32_t kSkipped = 1;
+
+// Bounds of the T=0 GET RESPONSE loop: an answer of at most 64 KiB in at most
+// 256 exchanges (a card that keeps answering 61xx forever is not followed).
+constexpr size_t kMaxResponse = 65536;
+constexpr int kMaxGetResponses = 256;
 
 std::vector<std::string> Words(std::string_view name) {
   std::vector<std::string> words;
@@ -46,48 +53,135 @@ bool Has(const std::vector<std::string>& words, std::string_view word) {
   return std::find(words.begin(), words.end(), word) != words.end();
 }
 
+bool Listed(const std::vector<std::string>& list, std::string_view name) {
+  return std::find(list.begin(), list.end(), name) != list.end();
+}
+
 uint64_t NowMs() {
   return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+bool Deliverable(CardType type) {
+  return type == CardType::kIso14443_4 || type == CardType::kCalypso;
+}
+
+// Calypso cards' historical bytes: category indicator 80, then compact-TLV
+// objects (ISO/IEC 7816-4 8.1.1) whose first is tag 5 with ten bytes, the
+// Calypso startup information. The objects must fill the bytes exactly.
+bool CalypsoHistorical(const uint8_t* bytes, size_t length) {
+  if (length < 12 || bytes[0] != 0x80 || bytes[1] != 0x5A) return false;
+  size_t i = 1;
+  while (i < length) {
+    const size_t object = bytes[i] & 0x0F;
+    if (i + 1 + object > length) return false;
+    i += 1 + object;
+  }
+  return i == length;
+}
+
+uint16_t StatusWord(const std::vector<uint8_t>& response) {
+  if (response.size() < 2) return 0;
+  return static_cast<uint16_t>((response[response.size() - 2] << 8) | response.back());
 }
 
 }  // namespace
 
 AtrInfo ParseAtr(const std::vector<uint8_t>& atr) {
   AtrInfo info;
-  // TS=3B (direct convention), T0=8n (TD1 follows, n historical bytes),
-  // TD1=80 (TD2 follows, T=0), TD2=01 (T=1), historical bytes, TCK.
-  if (atr.size() < 5 || atr[0] != 0x3B || (atr[1] & 0xF0) != 0x80 || atr[2] != 0x80 ||
-      atr[3] != 0x01) {
-    return info;
+  if (atr.size() < 2 || atr[0] != 0x3B) return info;
+  // Interface bytes (ISO/IEC 7816-3 8.2): T0 and each TDi say which of
+  // TA/TB/TC/TD follow; TCK is present when any protocol other than T=0 is
+  // indicated.
+  size_t i = 2;
+  uint8_t present = atr[1] >> 4;
+  bool tck = false;
+  for (;;) {
+    i += (present & 1) + ((present >> 1) & 1) + ((present >> 2) & 1);
+    if (!(present & 8)) break;
+    if (i >= atr.size()) return info;
+    const uint8_t td = atr[i++];
+    if ((td & 0x0F) != 0) tck = true;
+    present = td >> 4;
   }
   const size_t historical = atr[1] & 0x0F;
-  if (atr.size() != 4 + historical + 1) return info;
-  uint8_t check = 0;
-  for (size_t i = 1; i < atr.size(); ++i) check ^= atr[i];  // T0..TCK XOR to zero
-  if (check != 0) return info;
-  const auto begin = atr.begin() + 4;
+  if (atr.size() != i + historical + (tck ? 1 : 0)) return info;
+  if (tck) {
+    uint8_t check = 0;
+    for (size_t j = 1; j < atr.size(); ++j) check ^= atr[j];  // T0..TCK XOR to zero
+    if (check != 0) return info;
+  }
+  const auto begin = atr.begin() + static_cast<std::ptrdiff_t>(i);
   const auto end = begin + static_cast<std::ptrdiff_t>(historical);
-  // Storage cards: 80 4F 0C <RID A0 00 00 03 06> SS NN NN 00 00 00 00.
-  if (historical == 15 && begin[0] == 0x80 && begin[1] == 0x4F && begin[2] == 0x0C &&
-      std::equal(std::begin(kPcscRid), std::end(kPcscRid), begin + 3)) {
-    info.type = CardType::kStorage;
-    info.standard = begin[8];
-    info.name = static_cast<uint16_t>((begin[9] << 8) | begin[10]);
+
+  // PC/SC Part 3: 3B 8n 80 01 <n historical bytes> TCK.
+  if ((atr[1] & 0xF0) == 0x80 && atr[2] == 0x80 && atr[3] == 0x01 && i == 4) {
+    // Storage cards: 80 4F 0C <RID A0 00 00 03 06> SS NN NN 00 00 00 00.
+    if (historical == 15 && begin[0] == 0x80 && begin[1] == 0x4F && begin[2] == 0x0C &&
+        std::equal(std::begin(kPcscRid), std::end(kPcscRid), begin + 3)) {
+      info.type = CardType::kStorage;
+      info.standard = begin[8];
+      info.name = static_cast<uint16_t>((begin[9] << 8) | begin[10]);
+      return info;
+    }
+    info.type = CardType::kIso14443_4;
+    info.historical.assign(begin, end);
     return info;
   }
-  info.type = CardType::kIso14443_4;
-  info.historical.assign(begin, end);
+  if (CalypsoHistorical(atr.data() + i, historical)) info.type = CardType::kCalypso;
   return info;
 }
 
-bool IsContactlessReaderName(std::string_view name) {
+bool HasContactlessName(std::string_view name) {
   const std::vector<std::string> words = Words(name);
-  // A contact slot or a SAM slot of a combined reader is never NFC, whatever
-  // else its name says ("... CL Reader SAM 0", "Contacted SmartCard").
-  if (Has(words, "sam") || Has(words, "contacted") || Has(words, "contact")) return false;
+  if (Has(words, "sam")) return false;  // the SAM slot of a combined reader
   return Has(words, "contactless") || Has(words, "picc") || Has(words, "nfc") ||
          Has(words, "cl");
+}
+
+ReaderClass ClassifyReader(std::string_view name, const ReaderPolicy& policy) {
+  if (Listed(policy.not_nfc, name)) return ReaderClass::kUnknown;
+  if (Listed(policy.nfc, name)) return ReaderClass::kNfc;
+  return HasContactlessName(name) ? ReaderClass::kNfc : ReaderClass::kUnknown;
+}
+
+int32_t ObserveReaders(Backend& backend, const ReaderPolicy& policy,
+                       std::vector<Observation>* observations) {
+  observations->clear();
+  std::vector<std::string> readers;
+  int32_t rc = backend.ListReaders(&readers);
+  if (rc == kScardNoReadersAvailable) return kScardSuccess;
+  if (rc != kScardSuccess) return rc;
+  std::vector<ReaderState> states;
+  for (const std::string& reader : readers) {
+    states.push_back(ReaderState{reader, kStateUnaware, kStateUnaware, {}});
+  }
+  rc = backend.WaitForChange(&states, 0);
+  if (rc != kScardSuccess) return rc;
+  for (const ReaderState& state : states) {
+    Observation observation;
+    observation.reader = state.reader;
+    observation.reader_class = ClassifyReader(state.reader, policy);
+    observation.name_hint = HasContactlessName(state.reader);
+    observation.state = state.event & 0xFFFF & ~kStateChanged;
+    if (state.event & kStatePresent) {
+      observation.card = ParseAtr(state.atr).type;
+      observation.atr_length = state.atr.size();
+    }
+    observations->push_back(observation);
+  }
+  return kScardSuccess;
+}
+
+ApduCase ClassifyApdu(const std::vector<uint8_t>& command) {
+  if (command.size() < 4) return ApduCase::kInvalid;
+  if (command.size() == 4) return ApduCase::kCase1;
+  if (command.size() == 5) return ApduCase::kCase2;
+  const size_t lc = command[4];
+  if (lc == 0) return ApduCase::kExtendedOrInvalid;
+  if (command.size() == 5 + lc) return ApduCase::kCase3;
+  if (command.size() == 6 + lc) return ApduCase::kCase4;
+  return ApduCase::kExtendedOrInvalid;
 }
 
 int32_t TagReader::ContactlessReaders(std::vector<std::string>* readers) {
@@ -97,7 +191,7 @@ int32_t TagReader::ContactlessReaders(std::vector<std::string>* readers) {
   if (rc == kScardNoReadersAvailable) return kScardSuccess;
   if (rc != kScardSuccess) return rc;
   for (const std::string& reader : all) {
-    if (IsContactlessReaderName(reader)) readers->push_back(reader);
+    if (ClassifyReader(reader, policy_) == ReaderClass::kNfc) readers->push_back(reader);
   }
   return kScardSuccess;
 }
@@ -124,16 +218,23 @@ int32_t TagReader::Refresh() {
 }
 
 int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
+  // The ATR the service reported without connecting decides whether Gesher
+  // powers the card at all: storage cards, contact cards and unknown ATRs are
+  // never connected.
+  if (!Deliverable(ParseAtr(slot->atr).type)) {
+    slot->delivered = true;
+    return kSkipped;
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   CardHandle card = 0;
   std::vector<uint8_t> atr;
-  int32_t rc = backend_.Connect(slot->reader, &card, &atr);
+  Protocol protocol = Protocol::kT1;
+  int32_t rc = backend_.Connect(slot->reader, &card, &atr, &protocol);
   if (rc != kScardSuccess) return rc;
   AtrInfo info = ParseAtr(atr);
-  if (info.type != CardType::kIso14443_4) {
-    // Not an ISO-DEP contactless card (a storage card, or a contact card in a
-    // reader that claims to be contactless): not delivered as a tag. Nothing
-    // was sent to it; leave it as it is until it is removed.
+  if (!Deliverable(info.type)) {
+    // The card changed between the report and the connection: not a tag.
+    // Nothing was sent to it; leave it as it is until it is removed.
     backend_.Disconnect(card, false);
     slot->delivered = true;
     return kSkipped;
@@ -141,9 +242,8 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   std::vector<uint8_t> command(std::begin(kGetUid), std::end(kGetUid));
   std::vector<uint8_t> response;
   std::vector<uint8_t> id;
-  rc = backend_.Transmit(card, command, &response);
-  if (rc == kScardSuccess && response.size() >= 2 && response[response.size() - 2] == 0x90 &&
-      response.back() == 0x00) {
+  rc = backend_.Transmit(card, protocol, command, &response);
+  if (rc == kScardSuccess && StatusWord(response) == 0x9000) {
     id.assign(response.begin(), response.end() - 2);
   } else if (rc == kScardRemovedCard || rc == kScardResetCard) {
     backend_.Disconnect(card, false);
@@ -153,6 +253,7 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   tag->serial = ++serial_;
   tag->reader = slot->reader;
   tag->card = card;
+  tag->protocol = protocol;
   tag->id = std::move(id);
   tag->atr = std::move(info);
   return kScardSuccess;
@@ -172,7 +273,8 @@ int32_t TagReader::NextTag(uint32_t timeout_ms, Tag* tag) {
       if (rc == kScardSuccess) return rc;
       if (rc == kScardSharingViolation) {
         retry = true;
-      } else if (rc != kScardNoSmartcard && rc != kScardRemovedCard && rc != kScardResetCard) {
+      } else if (rc != kSkipped && rc != kScardNoSmartcard && rc != kScardRemovedCard &&
+                 rc != kScardResetCard) {
         // A card that would not answer (mute, wrong protocol) is not a tag;
         // do not power it up again until it leaves the field.
         slot.delivered = true;
@@ -184,9 +286,9 @@ int32_t TagReader::NextTag(uint32_t timeout_ms, Tag* tag) {
     if (retry) wait = std::min(wait, kRetryMs);
 
     std::vector<ReaderState> states;
-    states.push_back(ReaderState{kPnpNotification, pnp_state_, kStateUnaware});
+    states.push_back(ReaderState{kPnpNotification, pnp_state_, kStateUnaware, {}});
     for (const Slot& slot : slots_) {
-      states.push_back(ReaderState{slot.reader, slot.state, kStateUnaware});
+      states.push_back(ReaderState{slot.reader, slot.state, kStateUnaware, {}});
     }
     const int32_t rc = backend_.WaitForChange(&states, wait);
     if (rc == kScardTimeout) continue;
@@ -211,9 +313,56 @@ int32_t TagReader::NextTag(uint32_t timeout_ms, Tag* tag) {
       // the high word moved) another card took its place between two waits.
       if (!(event & kStatePresent) || (event >> 16) != (slot.state >> 16)) slot.delivered = false;
       slot.state = event & ~kStateChanged;
+      slot.atr = (event & kStatePresent) ? states[i + 1].atr : std::vector<uint8_t>();
       if (event & (kStateUnknown | kStateUnavailable)) listed_ = false;
     }
   }
+}
+
+// ISO/IEC 7816-3 12.2: an APDU over T=0. Case 4 goes out without Le and its
+// answer is fetched with GET RESPONSE when the card says 61xx; case 2 is sent
+// again with the length the card names in 6Cxx. The data and the final status
+// word are the card's own; Gesher adds no status of its own.
+int32_t TagReader::TransceiveT0(const Tag& tag, ApduCase apdu_case,
+                                const std::vector<uint8_t>& command,
+                                std::vector<uint8_t>* response) {
+  std::vector<uint8_t> tpdu = command;
+  if (apdu_case == ApduCase::kCase1) tpdu.push_back(0x00);  // P3 = 0
+  if (apdu_case == ApduCase::kCase4) tpdu.pop_back();       // Le travels in GET RESPONSE
+  std::vector<uint8_t> answer;
+  int32_t rc = backend_.Transmit(tag.card, tag.protocol, tpdu, &answer);
+  if (rc != kScardSuccess) return rc;
+  if (apdu_case == ApduCase::kCase2 && (StatusWord(answer) >> 8) == 0x6C) {
+    tpdu[4] = answer.back();
+    rc = backend_.Transmit(tag.card, tag.protocol, tpdu, &answer);
+    if (rc != kScardSuccess) return rc;
+  }
+  if (apdu_case != ApduCase::kCase2 && apdu_case != ApduCase::kCase4) {
+    *response = std::move(answer);
+    return kScardSuccess;
+  }
+  std::vector<uint8_t> data(answer.begin(), answer.end() - 2);
+  uint16_t sw = StatusWord(answer);
+  for (int round = 0; (sw >> 8) == 0x61; ++round) {
+    if (round == kMaxGetResponses) break;
+    // GET RESPONSE in the command's own class (its logical channel and
+    // secure-messaging bits), for the length the card announced.
+    std::vector<uint8_t> get = {command[0], 0xC0, 0x00, 0x00, static_cast<uint8_t>(sw & 0xFF)};
+    rc = backend_.Transmit(tag.card, tag.protocol, get, &answer);
+    if (rc != kScardSuccess) return rc;
+    if ((StatusWord(answer) >> 8) == 0x6C) {
+      get[4] = answer.back();
+      rc = backend_.Transmit(tag.card, tag.protocol, get, &answer);
+      if (rc != kScardSuccess) return rc;
+    }
+    if (answer.size() < 2 || data.size() + answer.size() - 2 > kMaxResponse) return kScardInvalidParameter;
+    data.insert(data.end(), answer.begin(), answer.end() - 2);
+    sw = StatusWord(answer);
+  }
+  data.push_back(static_cast<uint8_t>(sw >> 8));
+  data.push_back(static_cast<uint8_t>(sw & 0xFF));
+  *response = std::move(data);
+  return kScardSuccess;
 }
 
 int32_t TagReader::Transceive(const Tag& tag, const std::vector<uint8_t>& command,
@@ -227,7 +376,16 @@ int32_t TagReader::Transceive(const Tag& tag, const std::vector<uint8_t>& comman
   // IsoDep addresses the tag only, so such commands are not forwarded.
   if (command[0] == 0xFF) return kScardInvalidParameter;
   std::lock_guard<std::mutex> lock(mutex_);
-  return backend_.Transmit(tag.card, command, response);
+  if (tag.protocol == Protocol::kT0) {
+    // T=0 carries short APDUs only; an extended-length APDU would need
+    // ENVELOPE, which the card may not support, so it is refused.
+    const ApduCase apdu_case = ClassifyApdu(command);
+    if (apdu_case == ApduCase::kInvalid || apdu_case == ApduCase::kExtendedOrInvalid) {
+      return kScardInvalidParameter;
+    }
+    return TransceiveT0(tag, apdu_case, command, response);
+  }
+  return backend_.Transmit(tag.card, tag.protocol, command, response);
 }
 
 int32_t TagReader::Present(const Tag& tag) {
