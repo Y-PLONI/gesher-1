@@ -51,6 +51,55 @@ std::vector<BYTE> Protected(const char* magic, const std::vector<BYTE>& plain) {
   std::vector<BYTE> result(magic, magic + 4); result.insert(result.end(), encrypted.blob.pbData, encrypted.blob.pbData + encrypted.blob.cbData);
   return result;
 }
+void PinnedPackageTransition(const std::wstring& base, HANDLE token, const Security& security) {
+  const auto root = base + L"\\package-identity";
+  PrivatePackageTransition spec;
+  spec.data_root = root + L"\\data"; spec.journal_directory = root + L"\\journal";
+  spec.package = L"com.gesher.archivefixture"; spec.owner = L"01234567-89ab-cdef-0123-456789abcdef";
+  spec.private_token = token; spec.desktop_token = token;
+  const auto ce = spec.data_root + L"\\data", de = spec.data_root + L"\\user_de";
+  for (const auto& path : {root, spec.data_root, spec.journal_directory, ce, de, de + L"\\0",
+                          ce + L"\\" + spec.package, de + L"\\0\\" + spec.package}) {
+    auto directory = Directory(path, security);
+  }
+  std::wstring journal_leaf;
+  PackageState state;
+  {
+    // This isolated fixture seals a committed journal with the real objects'
+    // identities. Distinct-user DPAPI approval remains the installed test's job.
+    PackageTransaction transaction(spec, true);
+    state.generation = 1; state.desktop = 1; state.target_desktop = 1;
+    for (size_t i = 0; i < 2; ++i) {
+      Chain parent(transaction.ParentPath(i), FILE_LIST_DIRECTORY | READ_CONTROL);
+      auto directory = transaction.Directory(parent.get(), spec.package);
+      state.published[i] = Id(directory.value); state.step[i] = 3;
+    }
+    PackageSave(transaction.journal.value, state);
+    journal_leaf = L"package-identity-" + transaction.suffix + L".journal";
+  }
+  PrivatePackageMode mode{};
+  Success(QueryPrivatePackageTransition(spec, &mode)); Check(mode == PrivatePackageMode::kDesktop);
+  {
+    Chain data(spec.data_root, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL);
+    const auto pinned = Inventory(data.get(), {}, false, {}, nullptr, true);
+    Check(!pinned.empty());
+    Success(QueryPrivatePackageTransition(spec, &mode)); Check(mode == PrivatePackageMode::kDesktop);
+    {
+      PackageTransaction transaction(spec, false);
+      Chain parent(transaction.ParentPath(0), FILE_LIST_DIRECTORY | READ_CONTROL);
+      try { auto writer = transaction.Directory(parent.get(), spec.package); Check(false); }
+      catch (const Failure& failure) { Check(failure.code == ERROR_SHARING_VIOLATION); }
+      auto wrong = state; wrong.published[0].FileId.Identifier[0] ^= 1;
+      PackageSave(transaction.journal.value, wrong);
+    }
+    Check(QueryPrivatePackageTransition(spec, &mode) == ERROR_NOT_SAME_OBJECT);
+  }
+  Win(DeleteFileW((spec.journal_directory + L"\\" + journal_leaf).c_str()));
+  for (const auto& path : {ce + L"\\" + spec.package, de + L"\\0\\" + spec.package,
+                          ce, de + L"\\0", de, spec.data_root, spec.journal_directory, root}) {
+    Win(RemoveDirectoryW(path.c_str()));
+  }
+}
 }
 int wmain() try {
   RestorePrivilege privilege; // Existing elevated CI privilege, restored on exit.
@@ -102,12 +151,32 @@ int wmain() try {
   Put(system.value, L"accounts.sealed", Protected("GAC2", payload), security); system.close();
   std::vector<BYTE> archive;
   {
-    PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), raw);
+    bool identity_requested = false;
+    PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), raw,
+        [&](std::wstring_view, HANDLE*) {
+          identity_requested = true; return DWORD(ERROR_ACCESS_DENIED);
+        });
     std::array<std::byte, 137> buffer{};
     for (;;) { size_t count = 0; Success(encoder.Read(buffer, &count));
       if (!count) break;
       const auto* at = reinterpret_cast<const BYTE*>(buffer.data()); archive.insert(archive.end(), at, at + count);
     }
+    Check(!identity_requested); // Private GKP1/GAC2 success never tries another identity.
+  }
+  {
+    // An actual impersonation failure must not be treated as a wrong-user
+    // DPAPI result or consult the authority's alternate-identity resolver.
+    bool identity_requested = false;
+    PortableTreeSource encoder(Inventory(source.value, {}, false, {}, nullptr, true), nullptr,
+        [&](std::wstring_view, HANDLE*) {
+          identity_requested = true; return DWORD(ERROR_ACCESS_DENIED);
+        });
+    std::array<std::byte, 137> buffer{}; DWORD status = ERROR_SUCCESS;
+    for (;;) {
+      size_t count = 0; status = encoder.Read(buffer, &count);
+      if (status != ERROR_SUCCESS || !count) break;
+    }
+    Check(status == ERROR_INVALID_HANDLE && !identity_requested);
   }
   {
     auto target = Directory(base + L"\\target", security);
@@ -145,6 +214,7 @@ int wmain() try {
   // All paths above are exclusively-created children of this one owned temp
   // root. Remove known leaves only; never enumerate or delete another profile.
   source.close(); root.close();
+  PinnedPackageTransition(base, raw, security);
   for (const auto* directory : {L"source", L"target", L"incomplete", L"invalid-parent"}) {
     const auto path = base + L"\\" + directory;
     for (const auto* leaf : {L"ordinary", L".gesher-keystore", L"system\\accounts.sealed"}) DeleteFileW((path + L"\\" + leaf).c_str());

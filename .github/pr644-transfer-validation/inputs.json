@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "repository": "gesher-runtime/gesher",
+  "repository_id": 1426153186,
+  "run_id": 49189226691,
+  "run_attempt": 1,
+  "head_sha": "1bb5d25f43c59e53e987690f15b848b4a5086f69",
+  "checkout_sha": "59a7678ffdf20ab18c9ed161859506fe506ce498",
+  "production_validation": {
+    "job_id": 151329235316,
+    "step": "Verify installer input is production-only and excludes the query fixture",
+    "runtime_sha256": "c55cefe42eaf7f6545a58f05defe60cff7c6feda29630ce9824f4a4bee291a27"
+  },
+  "artifacts": [
+    {
+      "name": "gesher-setup",
+      "id": 16709330201,
+      "size": 521501862,
+      "digest": "sha256:d09532e2984d0b14e3a0e133f4eb66ddb520c258485e776195109009a2e21248",
+      "producer_id": 151329235316,
+      "producer_name": "package"
+    },
+    {
+      "name": "framework",
+      "id": 16707914537,
+      "size": 63823921,
+      "digest": "sha256:80c53f2be37edbff7dd15fa68b8e5c21ff25855a20281580ad755de628974aec",
+      "producer_id": 151320627596,
+      "producer_name": "framework / framework"
+    },
+    {
+      "name": "filesystem-tools",
+      "id": 16707488440,
+      "size": 15785058,
+      "digest": "sha256:e33b54b353c238f2ebe90909083ef2cf819561bb6895c6957416e1c5dd00de27",
+      "producer_id": 151320263266,
+      "producer_name": "exec / exec"
+    }
+  ]
+}

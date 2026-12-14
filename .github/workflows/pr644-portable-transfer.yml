@@ -1,0 +1,268 @@
+name: PR 644 portable transfer validation
+'on':
+  push:
+    branches: [codex/pr644-transfer-validation]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pr644-portable-transfer-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rebuild-authority:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GESHER_HOST_PTHREAD_SELECTION: publisher-cancel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact source closure against the current package
+        run: python3 .github/pr644-transfer-validation/validate.py check-source
+      - name: Build the pinned production compiler overlay
+        id: compiler
+        run: python3 tools/toolchain/prepare_pthread_cancel.py build
+      - name: Build the production authority and actual migration/archive fixtures
+        env:
+          LLVM_MINGW: ${{ steps.compiler.outputs.compiler_root }}
+          GESHER_PTHREAD_CANCEL_RECEIPT: ${{ steps.compiler.outputs.receipt }}
+          GESHER_PTHREAD_CANCEL_RECEIPT_SHA256: ${{ steps.compiler.outputs.receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 tools/toolchain/prepare_pthread_cancel.py verify "$GESHER_PTHREAD_CANCEL_RECEIPT"
+          cmake -S .github/pr644-transfer-validation -B out-transfer -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/toolchain-llvm-mingw.cmake" \
+            -DLLVM_MINGW="$LLVM_MINGW" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build out-transfer --target gesher-usb-authority private_data_migration_test \
+            portable_data_archive_test portable_data_cipher_test private_system_view_acl_test --parallel 4
+          mkdir transfer-native
+          for target in gesher-usb-authority private_data_migration_test portable_data_archive_test portable_data_cipher_test private_system_view_acl_test; do
+            cp "out-transfer/$target.exe" transfer-native/
+          done
+          cp "$GESHER_PTHREAD_CANCEL_RECEIPT" transfer-native/compiler-receipt.json
+          cp out-transfer/compile_commands.json transfer-native/
+          python3 .github/pr644-transfer-validation/validate.py record-native transfer-native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr644-transfer-native
+          path: transfer-native/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: pr644-transfer-native-build-logs
+          path: |
+            out-pthread-cancel/*.log
+            out-transfer/CMakeFiles/CMakeConfigureLog.yaml
+            transfer-native/candidate.json
+          if-no-files-found: warn
+
+  native-transfer-primitives:
+    needs: rebuild-authority
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Authenticate this candidate's actual native fixtures
+        shell: pwsh
+        run: |
+          python tools/ci/artifact_receipt.py --name pr644-transfer-native --producer rebuild-authority --destination portable-primitives-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/pr644-transfer-validation/validate.py verify-native portable-primitives-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual Windows CNG, independent Java interoperability and NTFS archive contracts
+        shell: pwsh
+        run: |
+          python tools/test_portable_data_cipher.py --fixture portable-primitives-native/portable_data_cipher_test.exe --java-home "$env:JAVA_HOME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./portable-primitives-native/portable_data_archive_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual DPAPI migration and immutable private-system view contracts
+        shell: pwsh
+        run: |
+          & ./portable-primitives-native/private_data_migration_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./portable-primitives-native/private_system_view_acl_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  transfer-package:
+    needs: rebuild-authority
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Authenticate this candidate authority producer
+        shell: pwsh
+        run: |
+          python tools/ci/artifact_receipt.py --name pr644-transfer-native --producer rebuild-authority --destination transfer-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Reconstruct the verified current runtime and retain original provenance
+        shell: pwsh
+        run: |
+          python .github/pr644-transfer-validation/validate.py prepare-package
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual portable packager and installer-only manifest contracts
+        shell: powershell
+        run: |
+          $env:GESHER_POWERSHELL = (Get-Command powershell.exe -ErrorAction Stop).Source
+          python tools/tests/test_portable_package.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build actual authority and main installers plus matching portable ZIP
+        shell: pwsh
+        run: .github/pr644-transfer-validation/build-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr644-transfer-package
+          path: installer/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: pr644-transfer-package-receipts
+          path: |
+            transfer-inputs/*-reuse.json
+            transfer-inputs/reuse.json
+            transfer-native/candidate.json
+            installer/*.json
+          if-no-files-found: warn
+
+  portable-transfer-source:
+    needs: [transfer-package, native-transfer-primitives]
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the fresh candidate runtime and original signed synthetic fixture
+        shell: pwsh
+        run: |
+          python tools/ci/artifact_receipt.py --name pr644-transfer-package --producer transfer-package --destination transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/pr644-transfer-validation/validate.py verify-package transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/pr644-transfer-validation/validate.py fetch-original framework transfer-framework
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Seed a fresh single-APK synthetic profile through actual Android APIs
+        shell: pwsh
+        run: |
+          tests/windows/shell/PortableTransferChecks.ps1 -Mode Source -InstallerDirectory transfer-installer -FixtureApk transfer-framework/portable-transfer.apk -TransferDirectory "$env:RUNNER_TEMP/gesher-synthetic-transfer-export"
+      - name: Verify the actual installed authority matches the fresh native candidate
+        shell: pwsh
+        run: |
+          python .github/pr644-transfer-validation/validate.py verify-installed transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-synthetic-transfer
+          path: ${{ runner.temp }}/gesher-synthetic-transfer-export/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Preserve synthetic source lifecycle evidence
+        if: ${{ always() }}
+        shell: pwsh
+        run: .github/pr644-transfer-validation/collect-evidence.ps1
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: pr644-transfer-source-evidence
+          path: |
+            out/transfer-evidence/
+            transfer-installer/transfer-candidate.json
+            transfer-framework-reuse.json
+          if-no-files-found: warn
+          retention-days: 3
+
+  portable-transfer-target:
+    needs: [transfer-package, portable-transfer-source]
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the same candidate runtime and dedicated synthetic source snapshot
+        shell: pwsh
+        run: |
+          python tools/ci/artifact_receipt.py --name pr644-transfer-package --producer transfer-package --destination transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/pr644-transfer-validation/validate.py verify-package transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/ci/artifact_receipt.py --name portable-synthetic-transfer --producer portable-transfer-source --destination transfer-input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Unlock on another Windows host and use the original keys and account
+        shell: pwsh
+        run: tests/windows/shell/PortableTransferChecks.ps1 -Mode Target -InstallerDirectory transfer-installer -TransferDirectory transfer-input
+      - name: Verify the actual installed authority matches the fresh native candidate
+        shell: pwsh
+        run: |
+          python .github/pr644-transfer-validation/validate.py verify-installed transfer-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve synthetic target lifecycle evidence
+        if: ${{ always() }}
+        shell: pwsh
+        run: .github/pr644-transfer-validation/collect-evidence.ps1
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: pr644-transfer-target-evidence
+          path: |
+            out/transfer-evidence/
+            transfer-installer/transfer-candidate.json
+          if-no-files-found: warn
+          retention-days: 3
+
+  transfer-required:
+    runs-on: ubuntu-24.04
+    needs: [rebuild-authority, native-transfer-primitives, transfer-package, portable-transfer-source, portable-transfer-target]
+    if: ${{ always() }}
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PYCODE'
+          import json, os
+          results = json.loads(os.environ['RESULTS'])
+          assert all(job['result'] == 'success' for job in results.values()), results
+          print('Fresh authority, both Windows primitive suites and original cross-PC portable transfer passed')
+          PYCODE
