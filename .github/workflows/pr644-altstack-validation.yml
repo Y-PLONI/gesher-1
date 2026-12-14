@@ -1,0 +1,110 @@
+name: PR 644 alternate signal stack validation
+'on':
+  push:
+    branches: [codex/pr644-altstack-validation]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pr644-altstack-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  LLVM_MINGW_TAG: '20261006'
+  LLVM_MINGW_NAME: llvm-mingw-20261006-ucrt-ubuntu-22.04-x86_64
+
+jobs:
+  rebuild-signals:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GESHER_HOST_PTHREAD_SELECTION: publisher-cancel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify unchanged reused suppliers and exact fixture additions
+        run: python3 .github/pr644-altstack-validation/validate.py check-source
+      - uses: ./.github/actions/setup-build
+        id: compiler
+        with:
+          ccache-key: runtime
+          pthread-supplier: publisher-cancel
+          pthread-caller: ci/build
+      - name: Build actual baseline and candidate production signal routes
+        env:
+          LLVM_MINGW: ${{ steps.compiler.outputs.production_compiler_root }}
+          GESHER_PTHREAD_CANCEL_RECEIPT: ${{ steps.compiler.outputs.production_receipt }}
+          GESHER_PTHREAD_CANCEL_RECEIPT_SHA256: ${{ steps.compiler.outputs.production_receipt_sha256 }}
+        run: python3 .github/pr644-altstack-validation/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr644-altstack-native
+          path: altstack-native/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: pr644-altstack-build-evidence
+          path: |
+            out-pthread-cancel/*.log
+            out/CMakeFiles/CMakeConfigureLog.yaml
+            out/compile_commands.json
+            altstack-build-evidence/
+          if-no-files-found: warn
+
+  windows-signals:
+    needs: rebuild-signals
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Authenticate fresh native candidate and immutable unchanged guest suppliers
+        shell: pwsh
+        run: |
+          python tools/ci/artifact_receipt.py --name pr644-altstack-native --producer rebuild-signals --destination altstack-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/pr644-altstack-validation/validate.py prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Measure baseline and candidate guarantees and run actual signal contracts
+        shell: pwsh
+        run: |
+          python .github/pr644-altstack-validation/run.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: pr644-altstack-evidence-${{ matrix.os }}
+          path: |
+            altstack-evidence/
+            altstack-inputs/*-reuse.json
+            altstack-native/candidate.json
+          if-no-files-found: warn
+
+  altstack-required:
+    runs-on: ubuntu-24.04
+    needs: [rebuild-signals, windows-signals]
+    if: ${{ always() }}
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PYCODE'
+          import json, os
+          results = json.loads(os.environ['RESULTS'])
+          assert all(job['result'] == 'success' for job in results.values()), results
+          print('Fresh production signals, measured baseline and both Windows signal routes passed')
+          PYCODE

@@ -1,0 +1,22 @@
+{
+  "repository": "gesher-runtime/gesher",
+  "repository_id": 1426153186,
+  "head_sha": "5e61bcc993ed8ac659ba53d510725747daf0725b",
+  "checkout_sha": "9f11141d60012b52be0c1d03e843dce17c2d2f52",
+  "run_id": 49200833144,
+  "run_attempt": 1,
+  "artifacts": [
+    {
+      "name": "exec", "id": 16712088446, "size": 430691,
+      "digest": "sha256:624453cab2573be84ab38ad7ba0dedfeeb7cb24dd44fd894fcd04639e7e37829",
+      "producer_id": 151357828081, "producer_name": "exec / exec",
+      "files": ["altstack-x86_64", "altstack-arm64-v8a", "fault-x86_64"]
+    },
+    {
+      "name": "arm64", "id": 16711584364, "size": 3933511,
+      "digest": "sha256:7fabcdd7bfa236ff0aa734855c23d7d52b8e9f41750e6707f36c439c4638aee0",
+      "producer_id": 151358000916, "producer_name": "arm64 / build",
+      "files": ["gesher_arm64.dll"]
+    }
+  ]
+}

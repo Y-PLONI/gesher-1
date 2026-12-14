@@ -369,6 +369,11 @@ add_executable(bionic_creat_test tests/native/bionic_creat_test.cc)
 target_compile_options(bionic_creat_test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(bionic_creat_test PRIVATE gesher_bionic gesher_elf)
 
+# Actual host and Bionic sigaltstack entry points reserve native fault bootstrap room.
+add_executable(bionic_signal_stack_guarantee_test tests/native/bionic_signal_stack_guarantee_test.cc)
+target_compile_options(bionic_signal_stack_guarantee_test PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(bionic_signal_stack_guarantee_test PRIVATE gesher_bionic gesher_elf)
+
 # Real Bionic stream locks and wide I/O through the exported FILE APIs.
 add_executable(bionic_stdio_contract_test tests/native/bionic_stdio_contract_test.cc)
 target_compile_options(bionic_stdio_contract_test PRIVATE -Wall -Wextra -Werror)

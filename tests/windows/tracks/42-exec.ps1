@@ -25,6 +25,19 @@ foreach ($limitsAbi in 'x86_64', 'arm64-v8a') {
   } @("resource limits ABI: $limitsAbi", 'resource limits: 0 failures')
 }
 
+# Measure actual native exception reserve through both sigaltstack adapters.
+# This deterministic check runs once, without the general check retry policy.
+$stackGuaranteeOutput = & "$Dir/bionic_signal_stack_guarantee_test.exe" 2>&1 | Out-String
+$stackGuaranteeCode = $LASTEXITCODE
+Write-Host $stackGuaranteeOutput
+if ($stackGuaranteeCode -eq 0 -and
+    $stackGuaranteeOutput -match '(?m)^SIGNAL_STACK_GUARANTEE_SUMMARY \{"checks":[1-9][0-9]*,"failures":0\}\r?$') {
+  Write-Host 'PASS  signal stack guarantee: actual host and Bionic native reserve and registration contracts'
+} else {
+  Write-Host "FAIL  signal stack guarantee: actual host and Bionic native reserve and registration contracts (exit $stackGuaranteeCode)"
+  $failed++
+}
+
 # Alternate signal stacks for NDK programs: x86_64 handlers on a switched host
 # stack, ARM64 handlers with the translator's guest stack pointer there
 # (tests/exec/altstack_contract.c, built by exec.yml). Faults reach an x86_64
