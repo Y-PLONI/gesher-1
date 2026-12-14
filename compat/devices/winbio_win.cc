@@ -895,15 +895,12 @@ DWORD WINAPI PromptThread(void* parameter) {
   return 0;
 }
 
-}  // namespace
-
-int Availability(HRESULT* hr) {
+int ReaderAvailability(const WinbioApi* api, HRESULT* hr) {
   *hr = S_OK;
   if (reader_teardown_failed.load()) {
     *hr = HRESULT_FROM_WIN32(ERROR_NOT_READY);
     return -1;
   }
-  const WinbioApi* api = Api();
   if (api == nullptr) return kNoHardware;
   WinbioUnitSchema* units = nullptr;
   SIZE_T count = 0;
@@ -946,9 +943,21 @@ int Availability(HRESULT* hr) {
       answer = -1;
     }
   }
-  api->close_session(session);
+  r = api->close_session(session);
   api->free(units);
+  if (FAILED(r)) {
+    Log("WinBioCloseSession (availability)", r);
+    reader_teardown_failed.store(true);
+    *hr = r;
+    return -1;
+  }
   return answer;
+}
+
+}  // namespace
+
+int Availability(HRESULT* hr) {
+  return ReaderAvailability(Api(), hr);
 }
 
 Verification* Start(DWORD pid, const Prompt& prompt, StartFailure* failure, HRESULT* hr) {

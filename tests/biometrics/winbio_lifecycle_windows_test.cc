@@ -119,6 +119,59 @@ HRESULT WINAPI FreeResult(PVOID result) {
 const WinbioApi kApi = {nullptr, nullptr, nullptr, CloseSession, nullptr, Verify,
                        CancelReader, FreeResult};
 
+int probe_opens = 0, probe_closes = 0, probe_frees = 0;
+HRESULT probe_close_result = S_OK;
+HRESULT WINAPI ProbeUnits(ULONG, WinbioUnitSchema** units, SIZE_T* count) {
+  *units = new WinbioUnitSchema{};
+  (*units)->unit_id = 7;
+  *count = 1;
+  return S_OK;
+}
+HRESULT WINAPI ProbeOpen(ULONG, ULONG, ULONG, ULONG*, SIZE_T, GUID*, ULONG* session) {
+  ++probe_opens;
+  *session = 43;
+  return S_OK;
+}
+HRESULT WINAPI ProbeEnrollments(ULONG, ULONG, WinbioIdentity*, UCHAR** factors, SIZE_T* count) {
+  *factors = nullptr;
+  *count = 1;
+  return S_OK;
+}
+HRESULT WINAPI ProbeClose(ULONG) {
+  ++probe_closes;
+  return probe_close_result;
+}
+HRESULT WINAPI ProbeFree(PVOID units) {
+  ++probe_frees;
+  delete static_cast<WinbioUnitSchema*>(units);
+  return S_OK;
+}
+
+void AvailabilityCloseFailure() {
+  const WinbioApi api = {ProbeUnits, ProbeOpen, nullptr, ProbeClose, ProbeEnrollments,
+                        nullptr, nullptr, ProbeFree};
+  HRESULT hr = E_FAIL;
+  Check(ReaderAvailability(&api, &hr) == kAvailable && hr == S_OK,
+        "an enrolled reader is available after its probe session closes");
+  Check(probe_opens == 1 && probe_closes == 1 && probe_frees == 1,
+        "the availability probe closes its session and frees the unit list");
+  probe_close_result = E_FAIL;
+  Check(ReaderAvailability(&api, &hr) == -1 && hr == E_FAIL,
+        "a failed availability close reports the native error instead of readiness");
+  Check(reader_teardown_failed.load() && probe_frees == 2,
+        "a failed probe close latches unavailable while freeing the unit list");
+  Check(ReaderAvailability(&api, &hr) == -1 && hr == HRESULT_FROM_WIN32(ERROR_NOT_READY)
+            && probe_opens == 2 && probe_closes == 2,
+        "later availability queries do not open more sessions after failed probe cleanup");
+  StartFailure failure = StartFailure::kNone;
+  Prompt prompt{};
+  Check(Start(0, prompt, &failure, &hr) == nullptr && failure == StartFailure::kWindows
+            && hr == HRESULT_FROM_WIN32(ERROR_NOT_READY),
+        "failed availability cleanup also prevents subsequent verification sessions");
+  // The fixture API owns no actual Windows reader session.
+  reader_teardown_failed.store(false);
+}
+
 Verification* NewVerification() {
   boundary.submitting = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   boundary.allow_submission = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -368,6 +421,7 @@ void CompletionWithoutPostMessage() {
 }  // namespace
 
 int main() {
+  AvailabilityCloseFailure();
   CancelBeforeSubmission();
   CancelDuringSubmission();
   CancelFailure();
