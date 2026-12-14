@@ -18,7 +18,7 @@ using Microsoft.Win32.SafeHandles;
 public static class GesherPermissionRepair {
     const uint ReadAttributes = 0x80, ReadControl = 0x20000, MaximumAllowed = 0x02000000;
     const uint DirectoryFlags = 0x02000000 | 0x00200000, ShareReadWrite = 3;
-    const uint OwnerInformation = 1, DaclInformation = 4, ProtectedDacl = 0x80000000;
+    const uint OwnerInformation = 1, DaclInformation = 4;
     const int FullControl = 0x1f01ff, Traverse = 0x1000a0;
     const string Container = "Gesher Protected Android";
     [StructLayout(LayoutKind.Sequential)] struct FileInformation {
@@ -50,8 +50,8 @@ public static class GesherPermissionRepair {
     static extern uint GetSecurityInfo(SafeFileHandle file, uint type, uint information, out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
     [DllImport("advapi32.dll", SetLastError=true)]
     static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
-    [DllImport("advapi32.dll", SetLastError=true)]
-    static extern uint SetSecurityInfo(SafeFileHandle file, uint type, uint information, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+    [DllImport("ntdll.dll")]
+    static extern int NtSetSecurityObject(SafeFileHandle file, uint information, byte[] descriptor);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string text, uint revision, out IntPtr descriptor, out uint size);
 
@@ -224,13 +224,20 @@ public static class GesherPermissionRepair {
             if (before.Owner.Value != original.Owner.Value || before.ControlFlags != original.ControlFlags ||
                 !Equal(Bytes(before.DiscretionaryAcl), Bytes(original.DiscretionaryAcl)))
                 throw new InvalidOperationException("Root security changed during backup; no repair performed. Backup: " + backup);
-            byte[] bytes = Bytes(repaired); var pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned);
-            try {
-                // MAXIMUM_ALLOWED is intentional: Microsoft documents that
-                // SetSecurityInfo then does not propagate ACEs into children.
-                uint error = SetSecurityInfo(root, 1, DaclInformation | ProtectedDacl, IntPtr.Zero, IntPtr.Zero, pinned.AddrOfPinnedObject(), IntPtr.Zero);
-                if (error != 0) throw new Win32Exception((int)error, "Write root DACL. Backup: " + backup);
-            } finally { pinned.Free(); }
+            byte[] bytes = Bytes(repaired);
+            // SetSecurityInfo performs user-mode automatic inheritance over
+            // existing descendants on supported Windows hosts, even though its
+            // handle was requested with MAXIMUM_ALLOWED. The native operation
+            // targets this held object only. No child is opened or rewritten.
+            // Only DACL_SECURITY_INFORMATION is supplied: owner/group/SACL are
+            // not part of this mutation. Retain the original DACL control bits.
+            var controls = ControlFlags.SelfRelative | ControlFlags.DiscretionaryAclPresent |
+                (original.ControlFlags & (ControlFlags.DiscretionaryAclProtected |
+                ControlFlags.DiscretionaryAclAutoInherited | ControlFlags.DiscretionaryAclAutoInheritRequired));
+            var replacement = new RawSecurityDescriptor(controls, original.Owner, original.Group, null, repaired);
+            byte[] descriptor = new byte[replacement.BinaryLength]; replacement.GetBinaryForm(descriptor, 0);
+            int error = NtSetSecurityObject(root, DaclInformation, descriptor);
+            if (error < 0) throw new Win32Exception((int)RtlNtStatusToDosError(error), "Write root DACL. Backup: " + backup);
             var after = Read(root);
             if (after.Owner.Value != original.Owner.Value || (after.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 ||
                 !Equal(Bytes(after.DiscretionaryAcl), bytes))

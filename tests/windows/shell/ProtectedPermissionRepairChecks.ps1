@@ -104,6 +104,25 @@ try {
     $rootBefore = (Get-Acl -LiteralPath $root).Sddl
     $beforeDescriptor = [Security.AccessControl.RawSecurityDescriptor]::new($rootBefore)
     $beforeOwnerDacl = $beforeDescriptor.GetSddlForm([Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access)
+    # Exercise backup creation independently before the DACL mutation so an
+    # inheritance regression identifies which production operation changed it.
+    $privateStatic = [Reflection.BindingFlags]::NonPublic -bor [Reflection.BindingFlags]::Static
+    $pinMethod = [GesherPermissionRepair].GetMethod('Pin', $privateStatic)
+    $readMethod = [GesherPermissionRepair].GetMethod('Read', $privateStatic)
+    $backupMethod = [GesherPermissionRepair].GetMethod('Backup', $privateStatic)
+    $backupRoot = $pinMethod.Invoke($null, @($root, $true))
+    $probeBackup = $null
+    try {
+        $probeOriginal = $readMethod.Invoke($null, @($backupRoot))
+        $probeBackup = $backupMethod.Invoke($null, @($backupRoot, $root, $desktop, $probeOriginal))
+        $childAfterBackup = (Get-Acl -LiteralPath $child).Sddl
+        $fileAfterBackup = (Get-Acl -LiteralPath $document).Sddl
+        Assert-Repair ($childAfterBackup -ceq $childBefore) "Backup creation changed descendant directory DACL. Before: $childBefore After: $childAfterBackup"
+        Assert-Repair ($fileAfterBackup -ceq $fileBefore) "Backup creation changed descendant file DACL. Before: $fileBefore After: $fileAfterBackup"
+    } finally {
+        if ($null -ne $probeBackup) { ([IDisposable]$probeBackup).Dispose() }
+        $backupRoot.Dispose()
+    }
     $backup = [GesherPermissionRepair]::RepairAtAnchor($anchor, $desktop, $runtime)
     $after = Get-Acl -LiteralPath $root
     Assert-Repair ($after.Owner -eq 'NT AUTHORITY\SYSTEM' -or $after.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') 'SYSTEM owner changed'
@@ -111,8 +130,10 @@ try {
     Assert-Repair (@($aces | Where-Object { $_.IdentityReference.Value -eq $desktop }).Count -eq 0) 'Explorer grant remains'
     Assert-Repair (@($aces | Where-Object { $_.IdentityReference.Value -eq $runtime -or $_.IdentityReference.Value -eq $package }).Count -eq 2) 'Runtime or package grant changed'
     Assert-Repair $after.AreAccessRulesProtected 'Protected DACL changed'
-    Assert-Repair ((Get-Acl -LiteralPath $child).Sddl -ceq $childBefore) 'Descendant directory DACL changed'
-    Assert-Repair ((Get-Acl -LiteralPath $document).Sddl -ceq $fileBefore) 'Descendant file DACL changed'
+    $childAfter = (Get-Acl -LiteralPath $child).Sddl
+    $fileAfter = (Get-Acl -LiteralPath $document).Sddl
+    Assert-Repair ($childAfter -ceq $childBefore) "Descendant directory DACL changed. Before: $childBefore After: $childAfter"
+    Assert-Repair ($fileAfter -ceq $fileBefore) "Descendant file DACL changed. Before: $fileBefore After: $fileAfter"
     Assert-Repair ([Convert]::ToBase64String([IO.File]::ReadAllBytes($document)) -ceq [Convert]::ToBase64String([byte[]](0..255))) 'Application content changed'
     Assert-Repair ([IO.File]::ReadAllText($backup).Contains($beforeOwnerDacl)) 'Exact previous security missing from durable backup'
     $backupAcl = Get-Acl -LiteralPath $backup
