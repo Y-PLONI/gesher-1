@@ -225,7 +225,7 @@ promises. Absent (c): nothing implements it.
 | `android.hardware.hardware_keystore`, `.strongbox_keystore`, `.keystore.*`, `.identity_credential*` | c | the AndroidKeyStore is software; a TPM-backed KeyMint would be needed |
 | `android.hardware.fingerprint`, `.biometrics.face`, `.biometrics.iris` | c | BiometricPrompt over Windows Hello |
 | `android.hardware.usb.host`, `.usb.accessory` | c | UsbService has no host or device manager (docs/devices.md) |
-| `android.hardware.nfc*`, `.se.omapi.*` | c | no NFC service; Windows proximity / smart-card APIs could back parts |
+| `android.hardware.nfc*`, `.se.omapi.*` | c | no NFC service; reader mode over a contactless PC/SC reader is proposed in [ADR 0099](decisions/0099-nfc-reader-mode-over-pcsc.md) and would report `android.hardware.nfc` only while such a reader is present |
 | `android.hardware.consumerir`, `.uwb`, `.thread_network`, `.bluetooth_le.channel_sounding` | c | no service |
 | `android.hardware.gamepad` | c | no game controller input (XInput / GameInput to `SOURCE_GAMEPAD`) |
 | `android.hardware.faketouch.multitouch.*` | c | precision touchpad contacts are not delivered as separate pointers |
