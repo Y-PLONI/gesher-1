@@ -14,6 +14,7 @@ Bluetooth, also in compat/devices, has its own page: [bluetooth.md](bluetooth.md
 | framework-location (`LocationManager`, `ILocationManager`...) | not in framework.jar (on a device it is its own boot jar): `app/build.sh` puts the classes the framework build compiled from `frameworks/base/location/java` into gesher-app.jar, replacing app/compat-java's placeholders |
 | Sensors | `compat/devices/sensors_jni.cc` (SystemSensorManager and BaseEventQueue natives, replacing device_standins.cc's), `compat/devices/sensors.cc` (Windows.Devices.Sensors; the stationary accelerometer; GESHER_SENSOR_TEST's sensors; one sampling thread) |
 | Cameras | `compat/devices/camera_mf.cc` (Media Foundation capture devices, NV12 through an IMFSourceReader; GESHER_CAMERA_TEST's camera), `camera_metadata_jni.cc` (CameraMetadataNative over system/media's libcamera_metadata), `camera_frames.cc` (ImageReader, SurfaceUtils, frames into surfaces) |
+| NFC reader mode | `compat/devices/nfc/` (PC/SC reader logic `nfc_reader.cc`, winscard backend `pcsc_win.cc`, sessions `nfc_session.cc`, the broker wire `brokered_nfc.cc`, natives `nfc_jni.cc`), `app/java/android/nfc/` (`NfcAdapter`, `NfcHost`, `Tag`, `tech/IsoDep`), `app/java/com/gesher/server/WindowsNfc.java`, `ProtectedNfcPolicy.java` (see "NFC reader mode" below) |
 | Registration | `compat/devices/devices_jni.cc` (`register_gesher_devices`, a row in `compat/framework/android_runtime.cc` after the device stand-ins); `compat/devices/devices.cmake` (included from CMakeLists.txt) |
 
 All natives are in dalvikvm.exe (libandroid_runtime's builtin library): the
@@ -469,6 +470,77 @@ photograph a document such as a cheque. The Control Center's Camera card has
   also check a two-sided scan with both the dedicated image camera and an image
   selected through a physical camera's source question;
   confirm the second side and a retry each allow selecting a different file.
+
+## NFC reader mode
+
+Design: [ADR 0099](decisions/0099-nfc-reader-mode-over-pcsc.md). Android apps that read
+contactless cards (ISO-DEP and Calypso transit cards) use the PC's contactless PC/SC
+reader: a USB reader, or a laptop's NFC interface that Windows exposes as a smart-card
+reader.
+
+**Which reader.** A reader counts as the PC's NFC reader when the user marked it so, or
+when its PC/SC name says it is contactless ("Contactless", "PICC", "NFC" or "CL", and not
+"SAM"). Names mislead (a laptop's contactless interface may be called "... Contacted
+SmartCard 0"), so a reader with neither is not counted, whatever card lies on it. The
+marking is the `nfc-readers` file in the desktop Gesher directory
+(`%LOCALAPPDATA%\Gesher\nfc-readers`), one entry per line, the exact PC/SC reader name
+after `+` (the PC's NFC reader) or `-` (not NFC, whatever its name):
+
+```
++Broadcom Corp Contacted SmartCard 0
+```
+
+`nfc_reader_probe` lists the readers and shows how each is classified, without connecting
+to any card. The marking takes effect at the next start of the device (`gesher-app
+shutdown`), when system features are computed. No command or Control Center page edits it
+yet (ADR 0099, open question 1).
+
+**What apps see.** With such a reader present when the system server starts,
+`android.hardware.nfc` is reported and `NfcAdapter.getDefaultAdapter` returns an adapter;
+otherwise it is null, Android's answer for a device without NFC. `isEnabled()` is true
+while a counted reader is present (an AppContainer app cannot ask the Smart Card service
+and knows only that the adapter exists). `enableReaderMode` (with `FLAG_READER_NFC_A` or
+`_NFC_B`) and `enableForegroundDispatch` need `android.permission.NFC` and poll only while
+the activity that enabled them is resumed. Cards whose PC/SC answer is a PC/SC Part 3
+ISO/IEC 14443-4 ATR or a Calypso ATR become `Tag`s with `android.nfc.tech.IsoDep` only:
+the answer does not say whether the card used Type A or Type B, so no `NfcA`/`NfcB` is
+claimed. The id is what the reader reports (UID or PUPI), empty when it reports none.
+Storage cards (MIFARE, FeliCa, ISO 15693), contact cards and unknown answers are never
+connected or delivered. `IsoDep.transceive` returns the card's whole answer: over T=0
+Gesher fetches it with GET RESPONSE (61xx) and repeats a command with the length 6Cxx
+names. Class FF APDUs (executed by the reader, not the card) and APDUs longer than 261
+bytes are refused with an IOException; a card that left is a TagLostException.
+`IsoDep.setTimeout` is recorded for `getTimeout` (0 until set); the reader's own timing
+applies, as PC/SC gives no portable bound for one exchange. Card emulation, Beam, NDEF
+tags and the other technologies are not available.
+
+**Connections.** Gesher connects to a card exclusively and resets it when the tag is
+released (reader mode stops, the activity pauses, or a newer card replaces it). When
+another client of the Smart Card service holds a shared connection to the card (Windows'
+Certificate Propagation service, a vendor's security services), it connects shared
+instead: each APDU, with the GET RESPONSE exchanges that carry its answer, runs in one
+PC/SC transaction, and the card is released without a reset. Between two of an app's APDUs
+another client may still send its own commands.
+
+**Where PC/SC is called.** The unprotected runtime's app process (the desktop user's own)
+calls winscard itself. An app in an AppContainer never does: `WindowsNfc` opens an NFC
+connection to binderd (`binder_endpoint::OpenNfc`), which authenticates the process and
+asks the system server (`ProtectedNfcPolicy`: the current installation, `android.permission.NFC`,
+the top resumed activity in the foreground Windows process) before the session starts and
+while it lasts. The PC/SC work runs in the closed desktop-user media host
+(`desktop_media_host.cc`, kind 8), with the markings the authority read from the desktop
+resources snapshot; on a developer device binderd, the desktop user's own process, serves
+it with `GESHER_NFC_READERS`. A refusal ends the session and releases the card. Only
+reader-mode operations cross the pipe: no reader name, `SCardControl`, class FF APDU or
+PC/SC handle.
+
+**Tests.** `nfc_reader_test` (reader logic over a backend defined in the test),
+`nfc_broker_test` (sessions and the broker wire over a real Windows pipe),
+`desktop_media_host_test` (the production host refuses the NFC kind without the policy),
+`NfcReaderModeContractTest` (the Android contracts over a Java backend defined in the
+test) and `PackageServiceQueriesTest` (the feature follows the readers). No fake backend
+is linked into Gesher or selectable at run time. `nfc_reader_probe` (manual, read-only by
+default) exercises the production backend on a real PC.
 
 ## Speech recognition
 
