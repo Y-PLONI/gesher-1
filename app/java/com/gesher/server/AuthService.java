@@ -39,9 +39,8 @@ import java.util.List;
  * whether a biometric or the PIN was used and binds no key, so it is never a biometric
  * sensor. The one biometric sensor is the PC's fingerprint reader through the Windows
  * Biometric Framework ({@link WindowsFingerprintBackend}, ADR 0098): a fingerprint match
- * of the signed-in Windows user. Its strength follows the TPM (ADR 0099 phase 2):
- * Class 2 (BIOMETRIC_WEAK) without one, Class 3 (BIOMETRIC_STRONG) when the machine
- * has one, because only then can a match release a hardware-bound key. The answers are
+ * of the signed-in Windows user. It is offered only as BIOMETRIC_WEAK; TPM-backed
+ * storage alone does not enforce authorization for an individual key operation. The answers are
  * those of AOSP's PreAuthInfo: with no reader (or no backend), biometrics are
  * {@code BIOMETRIC_ERROR_NO_HARDWARE}; a request that needs STRONG finds the WEAK sensor
  * insufficient. The device credential is available exactly when {@code trust} says the
@@ -50,11 +49,9 @@ import java.util.List;
  * With no backend (the natives are not there) a confirmation ends with
  * {@code BIOMETRIC_ERROR_HW_UNAVAILABLE}; nothing succeeds without a real verification.
  *
- * <p>Every confirmation records an auth token (who, when, what kind), and
- * {@link #getLastAuthenticationTime} answers it: that is the channel the keystore uses
- * to release a key that requires authentication (ADR 0099 phase 2). A key-bound request
- * ({@code operationId != 0}) runs like any other (amended 2026-12-07): apps build the
- * CryptoObject and ask once, so requiring an earlier authentication refused them all.
+ * <p>Every confirmation records its time and kind for {@link #getLastAuthenticationTime}.
+ * This observation is not a key authorization. Requests bound to a key operation
+ * ({@code operationId != 0}) are refused until the keystore can enforce that binding.
  *
  * <p>Like BiometricService, one session at a time: a new prompt that can start cancels
  * the current one (BIOMETRIC_ERROR_CANCELED to its client), {@link #cancelAuthentication}
@@ -84,8 +81,8 @@ public final class AuthService extends IAuthService.Default {
         /**
          * Whether this machine has a TPM whose Platform Crypto Provider opens and reports
          * hardware backing (WindowsKeyWrap.status() == READY, ADR 0099 phase 2). The
-         * fingerprint sensor is STRONG only then: only a TPM can hold the key a match
-         * releases. TPM presence does not change at runtime, so the answer may be cached.
+         * result describes storage capability only and must not upgrade biometric
+         * strength or authorize key use.
          */
         boolean isTpmAvailable();
 
@@ -110,18 +107,9 @@ public final class AuthService extends IAuthService.Default {
     private static final int CREDENTIAL_NOT_ENROLLED = 9;
     private static final int MANDATORY_BIOMETRIC_UNAVAILABLE_ERROR = 13;
 
-    /**
-     * The fingerprint reader's strength (ADR 0098, ADR 0099 phase 2): Class 2
-     * (BIOMETRIC_WEAK) on a machine without a TPM, Class 3 (BIOMETRIC_STRONG) when the
-     * machine has one. The sensor is STRONG only when a match can release a
-     * hardware-bound key: phase 1 wraps the keystore's keys in the TPM, and phase 2
-     * releases an auth-bound key only with a fresh auth token. Without a TPM there is
-     * no hardware-bound key, so the sensor stays Class 2 and a request that needs
-     * STRONG finds it insufficient.
-     */
+    /** The reader has no key-operation binding; storage wrapping does not make it STRONG. */
     private int fingerprintStrength() {
-        return mHost.isTpmAvailable() ? Authenticators.BIOMETRIC_STRONG
-                : Authenticators.BIOMETRIC_WEAK;
+        return Authenticators.BIOMETRIC_WEAK;
     }
     /** AOSP's fingerprint timed lockout (LockoutFrameworkImpl): 30 s after it is hit. */
     static final long LOCKOUT_MS = 30_000;
@@ -471,9 +459,12 @@ public final class AuthService extends IAuthService.Default {
             error(session, status[0], toBiometricConstant(status[1]));
             return;
         }
-        // A key-bound request (a CryptoObject) runs like any other (ADR 0099, amended
-        // 2026-12-07): apps build the Cipher and ask once, with no earlier prompt to have
-        // left a token, so requiring one refused every such request (banking apps).
+        // A successful prompt cannot authorize a software key operation. Refuse before
+        // replacing any current prompt or consulting either native verifier.
+        if (session.operationId != 0) {
+            error(session, status[0], BiometricConstants.BIOMETRIC_ERROR_HW_UNAVAILABLE);
+            return;
+        }
         Session previous;
         synchronized (mLock) {
             previous = mSession;
