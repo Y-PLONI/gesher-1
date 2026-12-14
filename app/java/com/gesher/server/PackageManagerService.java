@@ -1273,7 +1273,9 @@ public final class PackageManagerService extends IPackageManager.Default {
      * RTT or Passpoint feature is claimed. Sensors follow the ones SensorManager lists
      * ({@link #addSensorFeatures}). Telephony (docs/telephony.md) is there only when
      * Windows reports a cellular (WWAN) modem at boot: telephony, subscription, radio
-     * access and data, plus GSM for a 3GPP modem; never calling or messaging. Bluetooth
+     * access and data, plus GSM for a 3GPP modem; never calling or messaging. FEATURE_NFC
+     * is there when a reader Gesher counts as the PC's NFC reader is present
+     * ({@link #addNfcFeatures}). Bluetooth
      * (docs/bluetooth.md) is there when the host has a radio: FEATURE_BLUETOOTH with an
      * adapter, FEATURE_BLUETOOTH_LE when Windows reports LE support (apps such as
      * companion apps check it before anything else). Cameras follow the real devices
@@ -1314,6 +1316,11 @@ public final class PackageManagerService extends IPackageManager.Default {
             addBluetoothFeatures(FEATURES, WindowsBluetooth.adapter(0));
         } catch (LinkageError e) {
             // No runtime natives (a host JVM loading the class): no radio to report.
+        }
+        try {
+            addNfcFeatures(FEATURES, WindowsNfc.readers());
+        } catch (LinkageError e) {
+            // No runtime natives (a host JVM loading the class): no reader to report.
         }
         try {
             // The selected-image camera counts while the Control Center's setting is on at
@@ -1739,6 +1746,20 @@ public final class PackageManagerService extends IPackageManager.Default {
         android.content.pm.FeatureInfo f = new android.content.pm.FeatureInfo();
         f.name = name;
         features.put(name, f);
+    }
+
+    /**
+     * FEATURE_NFC while a reader counted as the PC's NFC reader is present when the system
+     * server starts: one the user marked ({@code gesher-app nfc-readers}) or one whose PC/SC
+     * name says it is contactless (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). None
+     * when the Smart Card service cannot be asked ({@code readers} null). Reader mode is the
+     * only NFC operation: no card emulation (FEATURE_NFC_HOST_CARD_EMULATION) or Beam.
+     */
+    public static void addNfcFeatures(
+            android.util.ArrayMap<String, android.content.pm.FeatureInfo> features,
+            List<String> readers) {
+        if (readers == null || readers.isEmpty()) return;
+        addFeature(features, PackageManager.FEATURE_NFC);
     }
 
     /** The Bluetooth features of {@code adapter} (none without a radio). */

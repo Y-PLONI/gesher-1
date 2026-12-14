@@ -1,0 +1,190 @@
+// Copyright (C) 2026 The Gesher Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// com.gesher.server.WindowsNfc (gesher-app.jar): NFC reader mode over the PC's
+// contactless PC/SC reader (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
+// Registered by devices_jni.cc's register_gesher_devices.
+// - The system server lists the readers counted as NFC (android.hardware.nfc).
+// - An app process opens a reader-mode session: DirectSession over winscard in
+//   the unprotected runtime (the desktop user's own process); in an
+//   AppContainer, the session the broker authenticated (brokered_nfc.h), so
+//   the process never calls PC/SC itself.
+// Nothing about a card's contents is logged: only status codes.
+
+#include <jni.h>
+#include <log/log.h>
+#include <nativehelper/JNIHelp.h>
+
+#include <gesher/binder_endpoint.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core_jni_helpers.h"
+#include "nfc/brokered_nfc.h"
+#include "nfc/nfc_session.h"
+
+namespace android {
+
+int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
+                          int count);  // services_natives.cc
+
+namespace {
+
+namespace nfc = gesher::devices::nfc;
+
+std::string Utf8(JNIEnv* env, jstring text) {
+  if (text == nullptr) return std::string();
+  const char* chars = env->GetStringUTFChars(text, nullptr);
+  if (chars == nullptr) return std::string();
+  std::string result(chars);
+  env->ReleaseStringUTFChars(text, chars);
+  return result;
+}
+
+void SetInt(JNIEnv* env, jintArray out, jint value) {
+  if (out != nullptr && env->GetArrayLength(out) > 0) env->SetIntArrayRegion(out, 0, 1, &value);
+}
+
+jbyteArray Bytes(JNIEnv* env, const std::vector<uint8_t>& bytes) {
+  jbyteArray array = env->NewByteArray(static_cast<jsize>(bytes.size()));
+  if (array != nullptr && !bytes.empty()) {
+    env->SetByteArrayRegion(array, 0, static_cast<jsize>(bytes.size()),
+                            reinterpret_cast<const jbyte*>(bytes.data()));
+  }
+  return array;
+}
+
+nfc::Session* AsSession(jlong handle) { return reinterpret_cast<nfc::Session*>(handle); }
+
+// The readers counted as the PC's NFC readers now, or null when the Smart
+// Card service cannot be asked (stopped, or not reachable from this identity).
+jobjectArray WindowsNfc_readers(JNIEnv* env, jclass, jstring markings) {
+  std::vector<std::string> readers;
+  const int32_t rc = nfc::ContactlessReaders(nfc::WinScardBackend(),
+                                             nfc::ParseReaderMarkings(Utf8(env, markings)), &readers);
+  if (rc != nfc::kScardSuccess) {
+    ALOGI("nfc: listing PC/SC readers failed: 0x%08X", static_cast<unsigned>(rc));
+    return nullptr;
+  }
+  jclass string = env->FindClass("java/lang/String");
+  if (string == nullptr) return nullptr;
+  jobjectArray result = env->NewObjectArray(static_cast<jsize>(readers.size()), string, nullptr);
+  for (size_t i = 0; result != nullptr && i < readers.size(); ++i) {
+    jstring name = env->NewStringUTF(readers[i].c_str());
+    env->SetObjectArrayElement(result, static_cast<jsize>(i), name);
+    env->DeleteLocalRef(name);
+  }
+  return result;
+}
+
+// A reader-mode session for `flags` (NfcAdapter.FLAG_READER_*): a handle, or 0
+// with status[0] the reason (kAccessDenied: the broker's policy refused).
+jlong WindowsNfc_open(JNIEnv* env, jclass, jstring markings, jint flags, jintArray status) {
+  std::unique_ptr<nfc::Session> session;
+  int32_t rc = nfc::kScardSuccess;
+  if (gesher::binder_endpoint::Current().IsGuest()) {
+    // In an AppContainer: the broker's markings apply, not this process's.
+    session = nfc::OpenBrokeredSession(gesher::binder_endpoint::OpenNfc(),
+                                       static_cast<uint32_t>(flags), &rc);
+  } else {
+    session = std::make_unique<nfc::DirectSession>(
+        nfc::WinScardBackend(), nfc::ParseReaderMarkings(Utf8(env, markings)),
+        static_cast<uint32_t>(flags));
+  }
+  if (!session) ALOGI("nfc: reader mode not started: 0x%08X", static_cast<unsigned>(rc));
+  SetInt(env, status, rc);
+  return reinterpret_cast<jlong>(session.release());
+}
+
+// Waits up to `timeout_ms` for a tag: the status; on success found[0] is the
+// serial and found[1] the card type (nfc_reader.h's CardType), bytes[0] the
+// id and bytes[1] the historical bytes (null when there are none to report).
+jint WindowsNfc_next(JNIEnv* env, jclass, jlong handle, jint timeout_ms, jlongArray found,
+                     jobjectArray bytes) {
+  nfc::Session* session = AsSession(handle);
+  if (session == nullptr || found == nullptr || env->GetArrayLength(found) < 2 ||
+      bytes == nullptr || env->GetArrayLength(bytes) < 2 || timeout_ms < 0) {
+    return nfc::kScardInvalidParameter;
+  }
+  nfc::TagInfo tag;
+  const int32_t rc = session->NextTag(static_cast<uint32_t>(timeout_ms), &tag);
+  if (rc != nfc::kScardSuccess) return rc;
+  const jlong values[2] = {static_cast<jlong>(tag.serial), static_cast<jlong>(tag.type)};
+  env->SetLongArrayRegion(found, 0, 2, values);
+  jbyteArray id = Bytes(env, tag.id);
+  env->SetObjectArrayElement(bytes, 0, id);
+  env->DeleteLocalRef(id);
+  if (tag.type == nfc::CardType::kIso14443_4) {
+    jbyteArray historical = Bytes(env, tag.historical);
+    env->SetObjectArrayElement(bytes, 1, historical);
+    env->DeleteLocalRef(historical);
+  } else {
+    env->SetObjectArrayElement(bytes, 1, nullptr);
+  }
+  return nfc::kScardSuccess;
+}
+
+// IsoDep.transceive: the card's answer, or null with status[0] the failure.
+jbyteArray WindowsNfc_transceive(JNIEnv* env, jclass, jlong handle, jlong serial,
+                                 jbyteArray command, jintArray status) {
+  nfc::Session* session = AsSession(handle);
+  if (session == nullptr || command == nullptr) {
+    SetInt(env, status, nfc::kScardInvalidParameter);
+    return nullptr;
+  }
+  std::vector<uint8_t> apdu(static_cast<size_t>(env->GetArrayLength(command)));
+  if (!apdu.empty()) {
+    env->GetByteArrayRegion(command, 0, static_cast<jsize>(apdu.size()),
+                            reinterpret_cast<jbyte*>(apdu.data()));
+  }
+  std::vector<uint8_t> response;
+  const int32_t rc = session->Transceive(static_cast<uint64_t>(serial), apdu, &response);
+  SetInt(env, status, rc);
+  if (rc != nfc::kScardSuccess) {
+    ALOGI("nfc: transceive failed: 0x%08X", static_cast<unsigned>(rc));
+    return nullptr;
+  }
+  return Bytes(env, response);
+}
+
+jint WindowsNfc_present(JNIEnv*, jclass, jlong handle, jlong serial) {
+  nfc::Session* session = AsSession(handle);
+  return session == nullptr ? nfc::kScardInvalidParameter
+                            : session->Present(static_cast<uint64_t>(serial));
+}
+
+void WindowsNfc_release(JNIEnv*, jclass, jlong handle, jlong serial) {
+  nfc::Session* session = AsSession(handle);
+  if (session != nullptr) session->Release(static_cast<uint64_t>(serial));
+}
+
+// Ends the session: the held card is released (reset when held exclusively).
+void WindowsNfc_close(JNIEnv*, jclass, jlong handle) { delete AsSession(handle); }
+
+// Whether this process's sessions go through the broker (an AppContainer app),
+// which also means it cannot list the readers itself.
+jboolean WindowsNfc_brokered(JNIEnv*, jclass) {
+  return gesher::binder_endpoint::Current().IsGuest() ? JNI_TRUE : JNI_FALSE;
+}
+
+const JNINativeMethod gWindowsNfcMethods[] = {
+    {"nativeReaders", "(Ljava/lang/String;)[Ljava/lang/String;", GESHER_JNI(WindowsNfc_readers)},
+    {"nativeOpen", "(Ljava/lang/String;I[I)J", GESHER_JNI(WindowsNfc_open)},
+    {"nativeNext", "(JI[J[Ljava/lang/Object;)I", GESHER_JNI(WindowsNfc_next)},
+    {"nativeTransceive", "(JJ[B[I)[B", GESHER_JNI(WindowsNfc_transceive)},
+    {"nativePresent", "(JJ)I", GESHER_JNI(WindowsNfc_present)},
+    {"nativeRelease", "(JJ)V", GESHER_JNI(WindowsNfc_release)},
+    {"nativeClose", "(J)V", GESHER_JNI(WindowsNfc_close)},
+    {"nativeBrokered", "()Z", GESHER_JNI(WindowsNfc_brokered)},
+};
+
+}  // namespace
+
+int register_gesher_nfc(JNIEnv* env) {
+  return RegisterGesherNatives(env, "com/gesher/server/WindowsNfc", gWindowsNfcMethods,
+                               NELEM(gWindowsNfcMethods));
+}
+
+}  // namespace android
