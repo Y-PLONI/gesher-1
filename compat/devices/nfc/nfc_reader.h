@@ -5,15 +5,21 @@
 // reader-mode logic between Android's NfcAdapter and a PC/SC Backend (pcsc.h).
 //
 // What this layer reports is what the PC's contactless reader reports:
-// - An NFC adapter exists only while Windows exposes at least one reader that
-//   identifies itself as contactless (IsContactlessReaderName). A contact-only
-//   smart-card slot is never presented as NFC.
-// - A tag is delivered only for a card whose ATR is the PC/SC Part 3 ATR of a
-//   contactless card (ParseAtr). A contact card is never a tag, even if a
-//   reader's name claims it is contactless.
-// - Transceive sends the application's command to the card unchanged and
-//   returns the card's answer unchanged. Commands the PC/SC reader, not the
-//   card, would execute (class byte FF) are refused rather than forwarded.
+// - An NFC adapter exists only while Windows exposes a reader Gesher can justify
+//   as contactless (ClassifyReader): one the user (or a maintainer-decided
+//   list) marked as the PC's NFC reader, or one whose PC/SC name says it is
+//   contactless. A reader name can mislead (a laptop's NFC interface may be
+//   named "... Contacted SmartCard 0"), so names are a hint, never a veto, and
+//   a reader with neither a marking nor a contactless name is not counted.
+// - A tag is delivered only for a card whose ATR is one a contactless reader
+//   presents (ParseAtr): PC/SC Part 3's ISO/IEC 14443-4 ATR, or the T=0 ATR
+//   carrying Calypso startup information that readers present for Calypso
+//   transit cards. The ATR the Smart Card service reports without connecting
+//   decides whether Gesher connects at all.
+// - Transceive sends the application's APDU and returns the card's answer.
+//   Over T=0 it uses ISO/IEC 7816-3's APDU transport (Le carried by GET
+//   RESPONSE, 6Cxx re-sent with the right Le); nothing else is added. Commands
+//   the PC/SC reader, not the card, would execute (class byte FF) are refused.
 #pragma once
 
 #include "pcsc.h"
@@ -23,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gesher::devices::nfc {
@@ -37,55 +44,95 @@ inline constexpr size_t kMaxTransceiveLength = 261;
 inline constexpr uint8_t kGetUid[] = {0xFF, 0xCA, 0x00, 0x00, 0x00};
 
 enum class CardType {
-  kNotContactless,  // not a PC/SC Part 3 contactless ATR: a contact card, or unknown
-  kIso14443_4,      // ISO/IEC 14443-4 (ISO-DEP) card: Android's IsoDep
-  kStorage,         // a storage card (e.g. MIFARE Classic/Ultralight, FeliCa, ISO 15693)
+  kNotContactless,  // no ATR a contactless reader presents: a contact card, or unknown
+  kIso14443_4,      // PC/SC Part 3 ISO/IEC 14443-4 (ISO-DEP) ATR: Android's IsoDep
+  kStorage,         // PC/SC Part 3 storage card (MIFARE Classic/Ultralight, FeliCa, ISO 15693)
+  kCalypso,         // T=0 ATR with Calypso startup information (3B 6F 00 00 80 5A ...)
 };
 
 struct AtrInfo {
   CardType type = CardType::kNotContactless;
   // ISO-DEP: the ATR's historical bytes (Type A: ATS historical bytes;
   // Type B: ATQB application data, protocol info and MBLI/CID, per PC/SC Part 3).
+  // Empty for the other types.
   std::vector<uint8_t> historical;
   // Storage cards: PC/SC Part 3's standard (SS) and card name (NN) bytes.
   uint8_t standard = 0;
   uint16_t name = 0;
 };
 
-// Parses an ATR the way PC/SC Part 3 builds it for contactless cards:
-// 3B 8n 80 01 <n historical bytes> TCK, with a valid TCK.
+// Parses an ATR: the interface bytes per ISO/IEC 7816-3 (TCK checked when a
+// protocol other than T=0 is indicated), then the historical bytes as PC/SC
+// Part 3 builds them for contactless cards, or as a Calypso card's
+// (category 80, first compact-TLV object 5A: ten bytes of startup information).
 AtrInfo ParseAtr(const std::vector<uint8_t>& atr);
 
-// Whether a PC/SC reader name identifies a contactless (PICC/NFC) interface.
-// Contactless readers name themselves so ("Contactless", "PICC", "NFC", a
-// trailing "CL" word); a contact slot ("Contacted SmartCard", "SAM") does not.
-// A reader that does not identify itself is not counted: Gesher does not claim
-// NFC hardware it cannot confirm (see the ADR's open questions).
-bool IsContactlessReaderName(std::string_view name);
+// Whether a PC/SC reader name says it is a contactless (PICC/NFC) interface:
+// the words "Contactless", "PICC", "NFC" or "CL", and not a "SAM" slot. A hint
+// only: absent words prove nothing (see ClassifyReader).
+bool HasContactlessName(std::string_view name);
+
+// Explicit markings, by exact PC/SC reader name: what the user set in the
+// Control Center, or a maintainer-decided list. Markings win over names.
+struct ReaderPolicy {
+  std::vector<std::string> nfc;      // these readers are the PC's NFC readers
+  std::vector<std::string> not_nfc;  // these readers are not, whatever their name
+};
+
+enum class ReaderClass {
+  kNfc,      // justified as contactless: Gesher's NFC adapter
+  kUnknown,  // not justified (contact slot, or a contactless reader not yet known)
+};
+
+ReaderClass ClassifyReader(std::string_view name, const ReaderPolicy& policy);
+
+// What the Smart Card service reports for a reader without connecting to its
+// card: for Control Center and diagnostics to propose a marking, never to
+// create an adapter by itself (an adapter that exists only while a card lies
+// on the reader would tell isNfcEnabled the wrong answer before the card comes).
+struct Observation {
+  std::string reader;
+  ReaderClass reader_class = ReaderClass::kUnknown;
+  bool name_hint = false;
+  uint32_t state = kStateUnaware;  // SCARD_STATE_* bits, event count removed
+  CardType card = CardType::kNotContactless;  // of the card present, if any
+  size_t atr_length = 0;
+};
+
+// One SCardGetStatusChange over every reader, without waiting and without
+// connecting to any card.
+int32_t ObserveReaders(Backend& backend, const ReaderPolicy& policy,
+                       std::vector<Observation>* observations);
+
+// ISO/IEC 7816-4 short APDU cases (extended-length APDUs are kExtendedOrInvalid).
+enum class ApduCase { kInvalid, kCase1, kCase2, kCase3, kCase4, kExtendedOrInvalid };
+ApduCase ClassifyApdu(const std::vector<uint8_t>& command);
 
 struct Tag {
   uint64_t serial = 0;  // per-TagReader discovery counter; 0 = no tag
   std::string reader;
   CardHandle card = 0;
+  Protocol protocol = Protocol::kT1;
   std::vector<uint8_t> id;  // GET DATA UID; empty if the reader did not answer it
   AtrInfo atr;
 };
 
 class TagReader {
  public:
-  explicit TagReader(Backend& backend) : backend_(backend) {}
+  explicit TagReader(Backend& backend, ReaderPolicy policy = {})
+      : backend_(backend), policy_(std::move(policy)) {}
   TagReader(const TagReader&) = delete;
   TagReader& operator=(const TagReader&) = delete;
 
-  // The contactless readers Windows exposes now. Never connects to a card.
-  // kScardSuccess with an empty list means readers exist but none is contactless.
+  // The readers ClassifyReader counts as NFC now. Never connects to a card.
+  // kScardSuccess with an empty list means no reader is justified as NFC.
   int32_t ContactlessReaders(std::vector<std::string>* readers);
 
-  // Waits up to `timeout_ms` for an ISO-DEP card that entered a contactless
-  // reader's field and has not been delivered since it arrived. On success the
-  // card is connected and `tag` owns it until Release. Returns kScardTimeout
-  // when no new card arrived, kScardCancelled after Cancel, and
-  // kScardNoReadersAvailable when no contactless reader is present.
+  // Waits up to `timeout_ms` for a card that entered an NFC reader's field,
+  // has a deliverable ATR and has not been delivered since it arrived. On
+  // success the card is connected and `tag` owns it until Release. Returns
+  // kScardTimeout when no new card arrived, kScardCancelled after Cancel, and
+  // kScardNoReadersAvailable when no NFC reader is present.
   int32_t NextTag(uint32_t timeout_ms, Tag* tag);
 
   // IsoDep.transceive: one command APDU to the tag's card, the card's whole
@@ -106,13 +153,17 @@ class TagReader {
   struct Slot {
     std::string reader;
     uint32_t state = kStateUnaware;
-    bool delivered = false;  // the card now present was already delivered
+    std::vector<uint8_t> atr;  // as last reported without connecting
+    bool delivered = false;    // the card now present was already handled
   };
 
   int32_t Refresh();
   int32_t TryConnect(Slot* slot, Tag* tag);
+  int32_t TransceiveT0(const Tag& tag, ApduCase apdu_case, const std::vector<uint8_t>& command,
+                       std::vector<uint8_t>* response);
 
   Backend& backend_;
+  ReaderPolicy policy_;
   std::mutex mutex_;  // card operations; NextTag's wait runs without it
   std::vector<Slot> slots_;
   uint32_t pnp_state_ = kStateUnaware;
