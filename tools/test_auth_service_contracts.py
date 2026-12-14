@@ -2,12 +2,13 @@
 """Run the production auth (IAuthService) contracts of ADR 0091 on a host JVM.
 
 The Android and system-server boundaries are stand-ins with android-16.0.0_r4's
-constant values; AuthService and WindowsHelloBackend are compiled unchanged apart
+constant values; AuthService, FingerprintService and the backend interfaces are compiled unchanged apart
 from their package, imports, boundary type qualification and public class visibility;
 StandIn, the dispatch the service's Binder uses, is compiled the same way. Tests cover the
-sensor-less AOSP answers with no Windows Hello backend (production today), and,
-with an isolated test double only, the device-credential confirmation outcomes,
-cancellation, replacement, client death and callback ordering.
+sensor-less AOSP answers with no backend, and, with isolated backend doubles,
+ordinary confirmation outcomes, refusal of unsupported key binding and Strong claims,
+cancellation, replacement, client death and callback ordering. No Windows/WinBio or
+hardware-backed authentication is exercised.
 Use --source-ref to run the contracts against another revision of the sources.
 """
 from __future__ import annotations
@@ -22,6 +23,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
+    "// PRODUCTION_LEGACY_FINGERPRINT": ("app/java/com/gesher/server/FingerprintService.java",
+                                       "public final class FingerprintService", "final class FingerprintService"),
     "// PRODUCTION_FINGERPRINT": ("app/java/com/gesher/server/WindowsFingerprintBackend.java",
                                   "public interface WindowsFingerprintBackend",
                                   "interface WindowsFingerprintBackend"),
