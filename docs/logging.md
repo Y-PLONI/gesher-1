@@ -130,9 +130,12 @@ UTF-16LE (the default profile hashes the empty string). Broker lifecycle records
 Center diagnostics and pre-migration history, but are not the active device logs.
 
 The Control Center's **Open logs location** resolves the current native location
-without booting the device. If Windows denies access, or startup failed before
-that folder was created, it displays the actual path and offers full diagnostics
-export. Explorer is not elevated and protected ACLs are not changed.
+without booting the device. For the protected runtime, it displays the actual
+path and offers full diagnostics export, including when that folder is already
+readable. Explorer selects the resulting desktop-owned ZIP instead of browsing
+the protected directory; this avoids Explorer's permission-changing **Continue**
+flow. Legacy desktop-owned log folders remain directly browsable. Explorer is
+not elevated and protected ACLs are not changed.
 
 **Export full diagnostics**, also available in error dialogs, requests UAC for
 protected collection and saves a ZIP selected by the desktop user. The authority
@@ -176,18 +179,20 @@ Windows PowerShell **as administrator**, then invoke the installed helper with
 the original desktop user's exact SID from the diagnostics ACL report:
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Gesher\gesher-repair-protected-permissions.ps1" -DesktopSid 'S-1-5-21-REPLACE-WITH-THE-REPORTED-DESKTOP-SID'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Gesher\gesher-repair-protected-permissions.ps1" -DesktopSid 'S-1-5-21-REPLACE-WITH-THE-REPORTED-DESKTOP-SID'
 ```
 
 Use the actual installation directory when it differs. When UAC uses a different
 administrator account, keep the affected desktop user's SID; do not substitute
-the administrator's SID.
+the administrator's SID. `-ExecutionPolicy Bypass` applies to this process only;
+it does not change the machine or user execution policy.
 
 The helper pins the local ProgramData path and protected container, rejects
 reparse points, and accepts only a SYSTEM-owned protected DACL with the exact
 reported Explorer grant and the expected SYSTEM, Administrators, runtime and
 AppContainer grants. It flushes a create-new, administrator-protected DACL backup
-inside the protected container before removing that **one ACE**. The resulting
+inside the protected container, using a root-relative native create on the held
+directory handle with reparse refusal, before removing that **one ACE**. The resulting
 DACL is verified on the same held directory object. Owner, SACL, all other ACEs,
 application files and descendant DACLs remain unchanged. The protected
 inheritance boundary is preserved; Windows may normalize the DACL's
@@ -198,7 +203,10 @@ The command prints the backup location and only reports the container repair.
 It does not certify the integrity of data previously exposed through altered
 permissions, repair other directories, or promise that Android will start. If
 another startup failure remains, export diagnostics again. Unknown trustees,
-different grants/ownership or a changed DACL cause refusal rather than a reset.
+different grants/ownership, or a DACL change observed before mutation, cause
+refusal rather than a reset. The before/after checks do not provide an atomic
+compare-and-swap against another process already holding `WRITE_DAC`; stop other
+administrative permission changes while running this explicit repair.
 Do not apply a recursive ACL reset or delete application data to address this
 error. Keep the backup for administrator investigation; restoring an insecure
 DACL is not part of this helper.

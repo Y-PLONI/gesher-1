@@ -25,13 +25,23 @@ public static class GesherPermissionRepair {
         public uint Attributes; public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
         public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
     }
-    [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes {
-        public int Length; public IntPtr Descriptor; public int Inherit;
+    [StructLayout(LayoutKind.Sequential)] struct UnicodeString {
+        public ushort Length, MaximumLength; public IntPtr Buffer;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct ObjectAttributes {
+        public uint Length; public IntPtr RootDirectory, ObjectName; public uint Attributes;
+        public IntPtr SecurityDescriptor, SecurityQualityOfService;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct IoStatusBlock {
+        public IntPtr Status; public UIntPtr Information;
     }
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, EntryPoint="CreateFileW")]
-    static extern SafeFileHandle CreateSecureFile(string path, uint access, uint share, ref SecurityAttributes security, uint disposition, uint flags, IntPtr template);
+    [DllImport("ntdll.dll")]
+    static extern int NtCreateFile(out IntPtr file, uint access, ref ObjectAttributes attributes,
+        out IoStatusBlock status, IntPtr allocationSize, uint fileAttributes, uint share,
+        uint disposition, uint options, IntPtr ea, uint eaLength);
+    [DllImport("ntdll.dll")] static extern uint RtlNtStatusToDosError(int status);
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInformation information);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern uint GetDriveType(string root);
@@ -120,17 +130,52 @@ public static class GesherPermissionRepair {
         public string Path; public FileStream Stream;
         public void Dispose() { Stream.Dispose(); }
     }
-    static HeldBackup Backup(string path, string desktop, RawSecurityDescriptor original) {
-        // Backup is created inside the pinned SYSTEM-owned root, never through an
-        // administrator write into a user-controlled output directory. CREATE_NEW
-        // and a no-delete-sharing handle preserve it across the root ACL write.
-        string destination = Path.Combine(path, ".gesher-root-dacl-" + Guid.NewGuid().ToString("N") + ".txt");
+    static SafeFileHandle CreateBackupFile(SafeFileHandle root, string leaf, IntPtr descriptor) {
+        if (Marshal.SizeOf(typeof(UnicodeString)) != (IntPtr.Size == 8 ? 16 : 8) ||
+            Marshal.SizeOf(typeof(ObjectAttributes)) != (IntPtr.Size == 8 ? 48 : 24) ||
+            Marshal.SizeOf(typeof(IoStatusBlock)) != 2*IntPtr.Size)
+            throw new PlatformNotSupportedException("Native file-creation ABI differs from Windows");
+        if (String.IsNullOrEmpty(leaf) || leaf.IndexOfAny(new char[]{'\\', '/', ':', '\0'}) >= 0 || leaf == "." || leaf == "..")
+            throw new ArgumentException("Backup name must be a single leaf");
+        IntPtr text = Marshal.StringToHGlobalUni(leaf), name = IntPtr.Zero;
+        bool held = false;
+        try {
+            var unicode = new UnicodeString { Length=checked((ushort)(leaf.Length*2)), MaximumLength=checked((ushort)(leaf.Length*2+2)), Buffer=text };
+            name = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+            Marshal.StructureToPtr(unicode, name, false);
+            root.DangerousAddRef(ref held);
+            var attributes = new ObjectAttributes { Length=(uint)Marshal.SizeOf(typeof(ObjectAttributes)),
+                RootDirectory=root.DangerousGetHandle(), ObjectName=name,
+                Attributes=0x40 | 0x1000, SecurityDescriptor=descriptor }; // OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
+            IntPtr raw; IoStatusBlock status;
+            // FILE_CREATE cannot replace an existing object. Resolution starts at
+            // the pinned directory object, not its mutable DOS path. Any reparse
+            // encountered during that relative native lookup is refused; no DOS
+            // path is resolved if a writer changes the root after Pin().
+            int error = NtCreateFile(out raw, 0x120116, ref attributes, out status, IntPtr.Zero,
+                0x80, 1, 2, 0x20 | 0x40 | 0x00200000, IntPtr.Zero, 0);
+            var file = new SafeFileHandle(raw, true);
+            if (error < 0 || file.IsInvalid) {
+                file.Dispose();
+                throw new Win32Exception(error < 0 ? (int)RtlNtStatusToDosError(error) : 6, "Create root-relative ACL backup");
+            }
+            return file;
+        } finally {
+            if (held) root.DangerousRelease();
+            if (name != IntPtr.Zero) Marshal.FreeHGlobal(name);
+            Marshal.FreeHGlobal(text);
+        }
+    }
+    static HeldBackup Backup(SafeFileHandle root, string path, string desktop, RawSecurityDescriptor original) {
+        // Only the single random leaf is resolved against the pinned root handle.
+        // The DOS path is retained for reporting only. The restricted backup is
+        // held without delete sharing across mutation and security readback.
+        string leaf = ".gesher-root-dacl-" + Guid.NewGuid().ToString("N") + ".txt";
+        string destination = Path.Combine(path, leaf);
         IntPtr descriptor; uint size;
         Check(ConvertStringSecurityDescriptorToSecurityDescriptor("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)", 1, out descriptor, out size), "Create backup security");
         try {
-            var security = new SecurityAttributes { Length=Marshal.SizeOf(typeof(SecurityAttributes)), Descriptor=descriptor, Inherit=0 };
-            var file = CreateSecureFile(destination, 0x40000000, 1, ref security, 1, 0x80, IntPtr.Zero);
-            if (file.IsInvalid) { file.Dispose(); throw new Win32Exception(Marshal.GetLastWin32Error(), "Create ACL backup"); }
+            var file = CreateBackupFile(root, leaf, descriptor);
             FileStream stream = null;
             try {
                 stream = new FileStream(file, FileAccess.Write);
@@ -173,7 +218,7 @@ public static class GesherPermissionRepair {
             }
             var root = Pin(path, true); pins.Add(root);
             var original = Read(root); var repaired = ValidatedAcl(original, desktop, runtime);
-            using (var heldBackup = Backup(path, desktop, original)) {
+            using (var heldBackup = Backup(root, path, desktop, original)) {
             string backup = heldBackup.Path;
             var before = Read(root);
             if (before.Owner.Value != original.Owner.Value || before.ControlFlags != original.ControlFlags ||

@@ -6,6 +6,8 @@ Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
 public static class PermissionRepairFixture {
     [StructLayout(LayoutKind.Sequential, Pack=4)] struct Privilege { public uint Count; public long Luid; public uint Attributes; }
     [StructLayout(LayoutKind.Sequential)] struct Security { public int Length; public IntPtr Descriptor; public int Inherit; }
@@ -17,6 +19,31 @@ public static class PermissionRepairFixture {
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool disable, ref Privilege state, uint length, out Privilege previous, out uint returned);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string text, uint revision, out IntPtr descriptor, out uint length);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateDirectory(string path, ref Security security);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool DeviceIoControl(SafeFileHandle file, uint control, byte[] input, uint inputBytes,
+        IntPtr output, uint outputBytes, out uint returned, IntPtr overlapped);
+    public static void SetJunction(SafeFileHandle directory, string target) {
+        string substitute = @"\??\" + target;
+        byte[] substituteBytes = Encoding.Unicode.GetBytes(substitute), printBytes = Encoding.Unicode.GetBytes(target);
+        byte[] buffer = new byte[16 + substituteBytes.Length + 2 + printBytes.Length + 2];
+        Buffer.BlockCopy(BitConverter.GetBytes(0xa0000003u), 0, buffer, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(checked((ushort)(buffer.Length-8))), 0, buffer, 4, 2);
+        Buffer.BlockCopy(BitConverter.GetBytes(checked((ushort)substituteBytes.Length)), 0, buffer, 10, 2);
+        Buffer.BlockCopy(BitConverter.GetBytes(checked((ushort)(substituteBytes.Length+2))), 0, buffer, 12, 2);
+        Buffer.BlockCopy(BitConverter.GetBytes(checked((ushort)printBytes.Length)), 0, buffer, 14, 2);
+        Buffer.BlockCopy(substituteBytes, 0, buffer, 16, substituteBytes.Length);
+        Buffer.BlockCopy(printBytes, 0, buffer, 18+substituteBytes.Length, printBytes.Length);
+        uint returned;
+        if (!DeviceIoControl(directory, 0x900a4, buffer, (uint)buffer.Length, IntPtr.Zero, 0, out returned, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Convert pinned fixture root into mountpoint");
+    }
+    public static void RemoveJunction(SafeFileHandle directory) {
+        byte[] buffer = new byte[8];
+        Buffer.BlockCopy(BitConverter.GetBytes(0xa0000003u), 0, buffer, 0, 4);
+        uint returned;
+        if (!DeviceIoControl(directory, 0x900ac, buffer, (uint)buffer.Length, IntPtr.Zero, 0, out returned, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Remove fixture mountpoint through held root");
+    }
     public static void Directory(string path, string sddl) {
         if (Marshal.SizeOf(typeof(Privilege)) != 16 || Marshal.OffsetOf(typeof(Privilege), "Luid").ToInt32() != 4)
             throw new InvalidOperationException("TOKEN_PRIVILEGES fixture layout differs from Windows ABI");
@@ -121,5 +148,43 @@ try {
     try {
         Assert-Refused $containerAnchor
     } finally { (Get-Item -LiteralPath $containerLink -Force).Delete() }
+    # Deterministically reproduce an in-place reparse mutation after Pin(),
+    # without a production test hook. Invoke the actual backup primitive on its
+    # held root handle; an absolute CreateFile path would write into $outside.
+    $mutableAnchor = New-RepairRoot 'mutated-after-pin' "O:SYG:SYD:P$basic$explorer$runtimeAce"
+    $mutableRoot = Join-Path $mutableAnchor 'Gesher Protected Android'
+    $outside = Join-Path $fixture 'outside-redirection-target'
+    [void][IO.Directory]::CreateDirectory($outside)
+    $outsideMarker = Join-Path $outside 'untouched.txt'
+    [IO.File]::WriteAllText($outsideMarker, 'Unrelated outside content')
+    $outsideAcl = (Get-Acl -LiteralPath $outside).Sddl
+    $privateStatic = [Reflection.BindingFlags]::NonPublic -bor [Reflection.BindingFlags]::Static
+    $pinMethod = [GesherPermissionRepair].GetMethod('Pin', $privateStatic)
+    $readMethod = [GesherPermissionRepair].GetMethod('Read', $privateStatic)
+    $backupMethod = [GesherPermissionRepair].GetMethod('Backup', $privateStatic)
+    $heldRoot = $pinMethod.Invoke($null, @($mutableRoot, $true))
+    $heldBackup = $null
+    $converted = $false
+    try {
+        $original = $readMethod.Invoke($null, @($heldRoot))
+        [PermissionRepairFixture]::SetJunction($heldRoot, $outside)
+        $converted = $true
+        Assert-Repair ([IO.File]::ReadAllText((Join-Path $mutableRoot 'untouched.txt')) -ceq 'Unrelated outside content') 'Fixture reparse mutation did not redirect absolute path lookup'
+        try {
+            $heldBackup = $backupMethod.Invoke($null, @($heldRoot, $mutableRoot, $desktop, $original))
+        } catch [Reflection.TargetInvocationException] {
+            if ($_.Exception.InnerException -isnot [ComponentModel.Win32Exception]) { throw }
+            # OBJ_DONT_REPARSE may refuse the converted root entirely. Success
+            # is also safe if native relative lookup remains on the held object.
+        }
+        Assert-Repair (@(Get-ChildItem -LiteralPath $outside -Force).Count -eq 1) 'Backup escaped the held root after an in-place reparse mutation'
+        Assert-Repair ([IO.File]::ReadAllText($outsideMarker) -ceq 'Unrelated outside content') 'Outside file bytes changed'
+        Assert-Repair ((Get-Acl -LiteralPath $outside).Sddl -ceq $outsideAcl) 'Outside directory permissions changed'
+    } finally {
+        if ($null -ne $heldBackup) { ([IDisposable]$heldBackup).Dispose() }
+        try { if ($converted) { [PermissionRepairFixture]::RemoveJunction($heldRoot) } }
+        finally { $heldRoot.Dispose() }
+    }
+    Write-Output 'Root-relative backup: in-place post-pin reparse mutation did not write outside the pinned directory.'
     Write-Output 'Protected permission repair: exact grant removed; backup, data, descendant ACLs, trust boundaries and reparse refusal passed.'
 } finally { Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue }
