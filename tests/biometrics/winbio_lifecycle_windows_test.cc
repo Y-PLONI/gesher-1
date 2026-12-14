@@ -257,7 +257,7 @@ void FailedSubmission() {
 
 void FailedClose(bool deferred) {
   Verification* v = NewVerification();
-  boundary.replies = {{kCanceledHr, FALSE}};
+  boundary.replies = {{kCanceledHr, BOOLEAN{FALSE}}};
   boundary.hold_callbacks = deferred;
   boundary.fail_close = !deferred;
   StartWorker(v);
@@ -291,7 +291,8 @@ void FailedClose(bool deferred) {
 
 void ImmediateCompletions() {
   Verification* v = NewVerification();
-  boundary.replies = {{kBadCapture, FALSE}, {kNoMatch, FALSE}, {S_OK, TRUE}};
+  boundary.replies = {{kBadCapture, BOOLEAN{FALSE}}, {kNoMatch, BOOLEAN{FALSE}},
+                      {S_OK, BOOLEAN{TRUE}}};
   StartWorker(v);
   Await(v->worker, "immediate callbacks complete without submission-lock deadlock");
   Check(v->outcome == kVerified && boundary.verifies == 3,
@@ -304,7 +305,9 @@ void ImmediateCompletions() {
   Finish(v);
 
   v = NewVerification();
-  for (int i = 0; i < kMaxFailedAttempts; ++i) boundary.replies.push_back({kNoMatch, FALSE});
+  for (int i = 0; i < kMaxFailedAttempts; ++i) {
+    boundary.replies.push_back({kNoMatch, BOOLEAN{FALSE}});
+  }
   StartWorker(v);
   Await(v->worker, "failed-attempt limit ends verification");
   Check(v->outcome == kLockout && boundary.verifies == kMaxFailedAttempts &&
@@ -342,7 +345,7 @@ DWORD WINAPI WatchLoop(void* argument) {
 
 void CompletionWithoutPostMessage() {
   Verification* v = NewVerification();
-  boundary.replies = {{kBadCapture, FALSE}, {kCanceledHr, FALSE}};
+  boundary.replies = {{kBadCapture, BOOLEAN{FALSE}}, {kCanceledHr, BOOLEAN{FALSE}}};
   HWND dialog = HiddenPrompt(v);
   StartWorker(v);
   LoopWatchdog watchdog{CreateEventW(nullptr, TRUE, FALSE, nullptr), GetCurrentThreadId()};
