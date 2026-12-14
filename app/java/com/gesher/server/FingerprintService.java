@@ -166,6 +166,12 @@ public final class FingerprintService extends IFingerprintService.Default {
                         text(mHost.string("fingerprint_app_setting_name")),
                         text(mHost.string("fingerprint_dialog_default_subtitle")), null,
                         text(mHost.string("cancel")), false));
+        // Legacy CryptoObject requests need the same operation-bound authorization as
+        // BiometricPrompt. Storage wrapping cannot provide it.
+        if (operationId != 0) {
+            mHost.post(() -> error(session, ERROR_HW_UNAVAILABLE));
+            return requestId;
+        }
         synchronized (mLock) {
             mPending.add(session);
         }
@@ -297,7 +303,7 @@ public final class FingerprintService extends IFingerprintService.Default {
             mAuth.noteFingerprintVerified(session.userId, session.request.packageName);
             try {
                 session.receiver.onAuthenticationSucceeded(anonymous(), session.userId,
-                        mHost.isTpmAvailable());
+                        false /* No per-operation key authorization: never STRONG. */);
             } catch (RemoteException e) {
                 SystemServer.log("fingerprint: client gone before its result: " + e);
             }
