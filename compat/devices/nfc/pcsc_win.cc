@@ -109,8 +109,8 @@ class WinScard final : public Backend {
     if (context_ != 0) SCardCancel(context_);
   }
 
-  int32_t Connect(const std::string& reader, CardHandle* card, std::vector<uint8_t>* atr,
-                  Protocol* protocol) override {
+  int32_t Connect(const std::string& reader, Share share, CardHandle* card,
+                  std::vector<uint8_t>* atr, Protocol* protocol) override {
     *card = 0;
     atr->clear();
     SCARDCONTEXT context = 0;
@@ -118,7 +118,9 @@ class WinScard final : public Backend {
     if (rc != kScardSuccess) return rc;
     SCARDHANDLE handle = 0;
     DWORD active = 0;
-    rc = static_cast<int32_t>(SCardConnectW(context, Wide(reader).c_str(), SCARD_SHARE_EXCLUSIVE,
+    rc = static_cast<int32_t>(SCardConnectW(context, Wide(reader).c_str(),
+                                            share == Share::kShared ? SCARD_SHARE_SHARED
+                                                                    : SCARD_SHARE_EXCLUSIVE,
                                             SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &handle,
                                             &active));
     if (rc != kScardSuccess) {
@@ -152,6 +154,14 @@ class WinScard final : public Backend {
         command.data(), static_cast<DWORD>(command.size()), nullptr, response->data(), &length));
     response->resize(rc == kScardSuccess ? length : 0);
     return rc;
+  }
+
+  int32_t BeginTransaction(CardHandle card) override {
+    return static_cast<int32_t>(SCardBeginTransaction(static_cast<SCARDHANDLE>(card)));
+  }
+
+  void EndTransaction(CardHandle card) override {
+    SCardEndTransaction(static_cast<SCARDHANDLE>(card), SCARD_LEAVE_CARD);
   }
 
   int32_t Status(CardHandle card) override {

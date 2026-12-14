@@ -68,6 +68,12 @@ using CardHandle = uint64_t;
 // The transmission protocol negotiated for a connected card.
 enum class Protocol : uint32_t { kT0 = 1, kT1 = 2 };
 
+// How a card is connected. Exclusive keeps every other process away from the
+// card; shared lets the Smart Card service's other clients (Windows'
+// certificate propagation, a vendor's security services) keep their own
+// connections, so commands must run inside a transaction.
+enum class Share : uint32_t { kExclusive = 1, kShared = 2 };
+
 class Backend {
  public:
   virtual ~Backend() = default;
@@ -84,10 +90,15 @@ class Backend {
   // Ends a WaitForChange blocked on another thread (SCardCancel).
   virtual void Cancel() = 0;
 
-  // Connects exclusively to the card in `reader` over T=0 or T=1, whichever
-  // the reader negotiates, and returns the card's ATR and that protocol.
-  virtual int32_t Connect(const std::string& reader, CardHandle* card,
+  // Connects to the card in `reader` as `share` says, over T=0 or T=1,
+  // whichever the reader negotiates, and returns the card's ATR and that protocol.
+  virtual int32_t Connect(const std::string& reader, Share share, CardHandle* card,
                           std::vector<uint8_t>* atr, Protocol* protocol) = 0;
+
+  // SCardBeginTransaction / SCardEndTransaction(SCARD_LEAVE_CARD): while a
+  // transaction is open no other client's command reaches the card.
+  virtual int32_t BeginTransaction(CardHandle card) = 0;
+  virtual void EndTransaction(CardHandle card) = 0;
 
   // One command to the connected card over `protocol`, unchanged (for T=0, a
   // TPDU); `response` receives the answer's data and SW1 SW2.
@@ -98,7 +109,8 @@ class Backend {
   virtual int32_t Status(CardHandle card) = 0;
 
   // Releases `card`. `reset` resets the card, so no state an application set
-  // up (a selected application, an authenticated session) outlives its use.
+  // up (a selected application, an authenticated session) outlives its use;
+  // a card connected shared is never reset, because other clients use it.
   virtual void Disconnect(CardHandle card, bool reset) = 0;
 };
 

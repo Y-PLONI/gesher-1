@@ -8,13 +8,18 @@
 //       Lists readers, how Gesher classifies each, and what the Smart Card
 //       service reports for a present card (state, card type from its ATR, ATR
 //       length) through SCardGetStatusChange. Connects to nothing.
-//   nfc_reader_probe --tag SECONDS [--reader-is-nfc NAME] [--select-aid HEX]
+//   nfc_reader_probe --tag SECONDS [--reader-is-nfc NAME] [--shared] [--select-aid HEX]
 //       Waits for one tag through the same TagReader the runtime uses, then
 //       optionally sends one SELECT by AID (00 A4 04 00 Lc AID 00).
+//       --shared connects in SCARD_SHARE_SHARED beside the Smart Card
+//       service's other clients, runs each command sequence in a transaction
+//       and releases the card without a reset; the default is exclusive.
 //
 // --reader-is-nfc marks one reader as the PC's NFC reader, as the user would
 // in the Control Center (ADR 0099). The tag mode stops before connecting when
-// another process uses the reader or the card is not one Gesher delivers. It
+// another process uses the reader (holds it exclusively, or at all without
+// --shared) or the card is not one Gesher delivers. It makes at most one
+// SCardConnect: a failed connection is not retried. It
 // prints the commands it sent and the status words returned, never the UID,
 // the ATR or response data. It sends nothing but GET DATA (UID, answered by the
 // reader), the optional read-only SELECT and the GET RESPONSE exchanges T=0
@@ -67,10 +72,12 @@ class Recorder final : public Backend {
     return real_.WaitForChange(states, timeout_ms);
   }
   void Cancel() override { real_.Cancel(); }
-  int32_t Connect(const std::string& reader, CardHandle* card, std::vector<uint8_t>* atr,
-                  Protocol* protocol) override {
-    const int32_t rc = real_.Connect(reader, card, atr, protocol);
-    printf("  SCardConnect(exclusive, T=0|T=1): 0x%08x", static_cast<unsigned>(rc));
+  int32_t Connect(const std::string& reader, Share share, CardHandle* card,
+                  std::vector<uint8_t>* atr, Protocol* protocol) override {
+    if (connects_++ > 0) return kScardCancelled;  // one attempt only, never retried
+    const int32_t rc = real_.Connect(reader, share, card, atr, protocol);
+    printf("  SCardConnect(%s, T=0|T=1): 0x%08x", share == Share::kShared ? "shared" : "exclusive",
+           static_cast<unsigned>(rc));
     if (rc == kScardSuccess) {
       printf(", protocol T=%d, ATR %zu bytes", *protocol == Protocol::kT0 ? 0 : 1, atr->size());
     }
@@ -90,7 +97,20 @@ class Recorder final : public Backend {
     printf("\n");
     return rc;
   }
-  int32_t Status(CardHandle card) override { return real_.Status(card); }
+  int32_t BeginTransaction(CardHandle card) override {
+    const int32_t rc = real_.BeginTransaction(card);
+    printf("  SCardBeginTransaction: 0x%08x\n", static_cast<unsigned>(rc));
+    return rc;
+  }
+  void EndTransaction(CardHandle card) override {
+    printf("  SCardEndTransaction(leave)\n");
+    real_.EndTransaction(card);
+  }
+  int32_t Status(CardHandle card) override {
+    const int32_t rc = real_.Status(card);
+    printf("  SCardStatus: 0x%08x\n", static_cast<unsigned>(rc));
+    return rc;
+  }
   void Disconnect(CardHandle card, bool reset) override {
     printf("  SCardDisconnect(%s)\n", reset ? "reset" : "leave");
     real_.Disconnect(card, reset);
@@ -98,6 +118,7 @@ class Recorder final : public Backend {
 
  private:
   Backend& real_;
+  int connects_ = 0;
 };
 
 int Observe(const ReaderPolicy& policy, std::vector<Observation>* seen) {
@@ -132,7 +153,7 @@ bool ParseHex(const char* text, std::vector<uint8_t>* out) {
   return true;
 }
 
-int ReadTag(unsigned seconds, const ReaderPolicy& policy, const char* aid_hex) {
+int ReadTag(unsigned seconds, const ReaderPolicy& policy, Share share, const char* aid_hex) {
   std::vector<uint8_t> aid;
   if (aid_hex != nullptr && !ParseHex(aid_hex, &aid)) {
     fprintf(stderr, "--select-aid takes 5 to 16 bytes of hex\n");
@@ -143,9 +164,10 @@ int ReadTag(unsigned seconds, const ReaderPolicy& policy, const char* aid_hex) {
   bool ready = false;
   for (const Observation& o : seen) {
     if (o.reader_class != ReaderClass::kNfc || !(o.state & kStatePresent)) continue;
-    if (o.state & (kStateInUse | kStateExclusive)) {
-      printf("STOP: %s is in use by another process. Close the application or browser tab "
-             "using it, then run the probe again. Nothing was connected.\n", o.reader.c_str());
+    if ((o.state & kStateExclusive) || (share == Share::kExclusive && (o.state & kStateInUse))) {
+      printf("STOP: %s is in use by another process%s. Nothing was connected.\n",
+             o.reader.c_str(), (o.state & kStateExclusive) ? " exclusively" :
+                                   " (--shared would connect beside it)");
       return 3;
     }
     if (o.card != CardType::kIso14443_4 && o.card != CardType::kCalypso) {
@@ -160,13 +182,14 @@ int ReadTag(unsigned seconds, const ReaderPolicy& policy, const char* aid_hex) {
     return 3;
   }
   Recorder recorder(WinScardBackend());
-  TagReader reader(recorder, policy);
+  TagReader reader(recorder, policy, share);
   Tag tag;
   const int32_t rc = reader.NextTag(seconds * 1000u, &tag);
   printf("NextTag: 0x%08x\n", static_cast<unsigned>(rc));
   if (rc != kScardSuccess) return 1;
-  printf("tag: type %s, T=%d, id %zu bytes\n", TypeName(tag.atr.type),
-         tag.protocol == Protocol::kT0 ? 0 : 1, tag.id.size());
+  printf("tag: type %s, T=%d, %s, id %zu bytes\n", TypeName(tag.atr.type),
+         tag.protocol == Protocol::kT0 ? 0 : 1,
+         tag.share == Share::kShared ? "shared" : "exclusive", tag.id.size());
   if (!aid.empty()) {
     std::vector<uint8_t> select = {0x00, 0xA4, 0x04, 0x00, static_cast<uint8_t>(aid.size())};
     select.insert(select.end(), aid.begin(), aid.end());
@@ -190,6 +213,7 @@ int ReadTag(unsigned seconds, const ReaderPolicy& policy, const char* aid_hex) {
 int main(int argc, char** argv) {
   ReaderPolicy policy;
   unsigned seconds = 0;
+  Share share = Share::kExclusive;
   const char* aid = nullptr;
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--reader-is-nfc") == 0 && i + 1 < argc) {
@@ -197,18 +221,21 @@ int main(int argc, char** argv) {
     } else if (strcmp(argv[i], "--tag") == 0 && i + 1 < argc) {
       seconds = static_cast<unsigned>(strtoul(argv[++i], nullptr, 10));
       if (seconds == 0 || seconds > 120) return 2;
+    } else if (strcmp(argv[i], "--shared") == 0) {
+      share = Share::kShared;
     } else if (strcmp(argv[i], "--select-aid") == 0 && i + 1 < argc) {
       aid = argv[++i];
     } else {
       fprintf(stderr,
-              "usage: nfc_reader_probe [--reader-is-nfc NAME] [--tag SECONDS [--select-aid HEX]]\n");
+              "usage: nfc_reader_probe [--reader-is-nfc NAME] [--tag SECONDS [--shared] "
+              "[--select-aid HEX]]\n");
       return 2;
     }
   }
   if (seconds == 0) {
-    if (aid != nullptr) return 2;
+    if (aid != nullptr || share == Share::kShared) return 2;
     std::vector<Observation> seen;
     return Observe(policy, &seen);
   }
-  return ReadTag(seconds, policy, aid);
+  return ReadTag(seconds, policy, share, aid);
 }
