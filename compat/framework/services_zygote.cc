@@ -255,9 +255,10 @@ class CapturePolicyServer {
     auto& server = *static_cast<CapturePolicyServer*>(self);
     capture_policy::Request request{};
     while (server.Exchange(&request, sizeof(request), false)) {
+      using Kind = capture_policy::Kind;
       uint32_t allowed = request.uid >= 10000 && request.uid <= 19999 &&
-          request.kind >= capture_policy::Kind::kMicrophone &&
-          request.kind <= capture_policy::Kind::kCameraFinish &&
+          ((request.kind >= Kind::kMicrophone && request.kind <= Kind::kCameraFinish) ||
+           (request.kind >= Kind::kNfcStart && request.kind <= Kind::kNfcFinish)) &&
           request.attribution.valid() && server.allowed_(request);
       if (!server.Exchange(&allowed, sizeof(allowed), true)) break;
     }

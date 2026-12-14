@@ -35,7 +35,9 @@ void Refuse(const std::wstring& executable, unsigned kind, unsigned response) {
   startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   startup.StartupInfo.hStdInput = inherited[0]; startup.StartupInfo.hStdOutput = inherited[1];
   startup.StartupInfo.hStdError = inherited[2]; startup.lpAttributeList = attributes;
-  std::wstring command = L"\"" + executable + L"\" " + std::to_wstring(kind) + L" 1 0 \"\"";
+  // Kind 8 (NFC) takes no info-only form.
+  std::wstring command = L"\"" + executable + L"\" " + std::to_wstring(kind) +
+      (kind == 8 ? L" 0 0 \"\"" : L" 1 0 \"\"");
   PROCESS_INFORMATION child{};
   const BOOL started = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &child);
@@ -59,8 +61,8 @@ void Refuse(const std::wstring& executable, unsigned kind, unsigned response) {
 }
 int wmain(int argc, wchar_t** argv) {
   if (argc != 2) return ERROR_INVALID_PARAMETER;
-  for (unsigned kind = 1; kind <= 3; ++kind)
+  for (unsigned kind : {1u, 2u, 3u, 8u})
     for (unsigned answer : {0u, 2u, 3u}) Refuse(argv[1], kind, answer);
-  std::puts("production media helper refused denied, malformed and disconnected policy for camera/capture/render");
+  std::puts("production media helper refused denied, malformed and disconnected policy for camera/capture/render/nfc");
   return 0;
 }
