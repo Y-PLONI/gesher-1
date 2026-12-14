@@ -332,10 +332,23 @@ void LaunchFailureFile() {
   transport = ERROR_SUCCESS; response = 1;
   response_output.clear();
   Check(SetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path), "select owned launch error file");
-  Check(Route({L"launch", L"com.google.android.gms"}) == 1, "failed protected launch keeps its Windows error");
+  Check(Route({L"launch", L"com.google.android.gms"}) == 1, "failed protected launch keeps its status");
   const auto reason = contents();
-  Check(reason.find("Windows error 1") != std::string::npos && reason.find("protected") != std::string::npos,
+  Check(reason.find("status 1") != std::string::npos && reason.find("protected") != std::string::npos,
       "failed protected launch tells the hidden launcher why");
+  fill("");
+  response_output = "launch-failed\tmissing-package\r\n";
+  Check(Route({L"launch", L"com.google.android.gms"}) == 1 &&
+      contents().find("not installed") != std::string::npos, "specific missing package receipt");
+  fill("");
+  response_output = "installed\torg.example.app\nlaunch-failed\tnot-ready\n";
+  Check(Route({L"launch", L"org.example.app"}) == 1 &&
+      contents().find("did not finish starting") != std::string::npos, "startup failure after installation");
+  fill("");
+  response_output = "launch-failed\tmissing-package-extra\n";
+  Check(Route({L"launch", L"org.example.app"}) == 1 && contents() == reason,
+        "an unknown receipt gives only the numeric status");
+  response_output.clear();
   fill("Detailed reason already supplied by this launch");
   Check(Route({L"launch", L"org.example.app"}) == 1 &&
       contents() == "Detailed reason already supplied by this launch",
@@ -344,7 +357,7 @@ void LaunchFailureFile() {
   fill("");
   transport = ERROR_BROKEN_PIPE;
   Check(Route({L"launch", L"org.example.app"}) == ERROR_BROKEN_PIPE &&
-      contents().find("Windows error " + std::to_string(ERROR_BROKEN_PIPE)) != std::string::npos,
+      contents().find("status " + std::to_string(ERROR_BROKEN_PIPE)) != std::string::npos,
       "a transport failure reports its actual error without changing the exit code");
   transport = ERROR_SUCCESS;
 
@@ -361,7 +374,7 @@ void LaunchFailureFile() {
       "exited\torg.example.app\t999999999999\n"}) {
     fill(""); response_output = output;
     Check(Route({L"launch", L"org.example.app", L"--wait"}) == 42 &&
-        contents().find("Windows error 42") != std::string::npos,
+        contents().find("status 42") != std::string::npos,
         "a malformed or mismatched exit record cannot hide a real launch failure");
   }
   response_output.clear(); response = 1;
@@ -400,7 +413,7 @@ void LaunchFailureFile() {
   Check(ReadText(alias, &alias_contents) && alias_contents.empty(), "the second owned name stays unchanged");
   Check(DeleteFileW(alias.c_str()), "remove only the owned extra name");
   Check(Route({L"launch", L"org.example.app"}) == 1 &&
-      contents().find("Windows error 1") != std::string::npos,
+      contents().find("status 1") != std::string::npos,
       "the existing single-link empty destination remains usable after the extra name is removed");
 
   fill("");
@@ -414,7 +427,7 @@ void LaunchFailureFile() {
   Check(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, hebrew.data(),
       static_cast<int>(hebrew.size()), decoded.data(), wide_size) == wide_size &&
       decoded.find(L"\u05d2\u05e9\u05e8") != std::wstring::npos &&
-      decoded.find(L"Windows") != std::wstring::npos && decoded.find(L"{0}") == std::wstring::npos,
+      decoded.find(L"1") != std::wstring::npos && decoded.find(L"{0}") == std::wstring::npos,
       "the localized native catalog supplies a complete Hebrew reason with its actual error number");
   Check(SetEnvironmentVariableW(L"GESHER_LOCALES", L"en-US"), "restore English for numeric error assertions");
 
@@ -423,7 +436,7 @@ void LaunchFailureFile() {
     Check(SetEnvironmentVariableW(L"GESHER_DISPLAY", display), "select malformed isolated presentation");
     const int before = calls;
     Check(Route({L"launch", L"org.example.app"}) == ERROR_INVALID_PARAMETER && calls == before &&
-        contents().find("Windows error " + std::to_string(ERROR_INVALID_PARAMETER)) != std::string::npos,
+        contents().find("status " + std::to_string(ERROR_INVALID_PARAMETER)) != std::string::npos,
         "early display validation reports a launch failure before making any IPC call");
     fill("");
     Check(Route({L"owned-input.apk"}) == ERROR_INVALID_PARAMETER && calls == before && !contents().empty(),

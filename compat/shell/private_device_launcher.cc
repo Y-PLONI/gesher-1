@@ -261,14 +261,24 @@ bool PrintObservedExit(const std::string& output, DWORD status) {
 // the private log (see PrivateDeviceOperator), so report the actual status and
 // where to find details. Fill only an existing empty caller-supplied file; keep
 // any more specific reason. The elevated retry never calls this function.
-void WriteLaunchFailureFile(DWORD status) {
+void WriteLaunchFailureFile(DWORD status, std::string_view output = {}) {
   wchar_t path[32768]{};
   const DWORD length = GetEnvironmentVariableW(L"GESHER_LAUNCH_ERROR_FILE", path, 32768);
   if (!length || length >= 32768) return;
-  std::wstring message = GesherUiText(GesherUiCurrentLanguage(), "protected_launch_failed");
+  const char* key = "protected_launch_failed";
+  // A launch by file can have an install receipt before the failure.
+  while (!output.empty()) {
+    const auto end = output.find('\n');
+    if (end == output.npos) break;
+    auto line = output.substr(0, end);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line == "launch-failed\tmissing-package") key = "protected_launch_missing";
+    if (line == "launch-failed\tnot-ready") key = "protected_launch_not_ready";
+    output.remove_prefix(end + 1);
+  }
+  std::wstring message = GesherUiText(GesherUiCurrentLanguage(), key);
   const auto marker = message.find(L"{0}");
-  if (marker == std::wstring::npos) return;
-  message.replace(marker, 3, std::to_wstring(static_cast<unsigned long>(status)));
+  if (marker != std::wstring::npos) message.replace(marker, 3, std::to_wstring(static_cast<unsigned long>(status)));
   const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, message.data(),
       static_cast<int>(message.size()), nullptr, 0, nullptr, nullptr);
   if (size <= 0) return;
@@ -533,9 +543,9 @@ std::optional<int> RoutePrivateDevice(int argc, wchar_t** argv) {
   }
   const bool application_exit = request.operation == PrivateDeviceOperation::kLaunch && PrintObservedExit(reply.output, status);
   if (status != ERROR_SUCCESS && !application_exit && !elevated_retry && status != ERROR_CANCELLED &&
-      request.operation == PrivateDeviceOperation::kLaunch) WriteLaunchFailureFile(status);
+      request.operation == PrivateDeviceOperation::kLaunch) WriteLaunchFailureFile(status, reply.output);
   if (status != ERROR_SUCCESS && !application_exit) std::fprintf(stderr,
-      "Gesher private device failed (Windows error %lu). The installed protected runtime is required.\n",
+      "Gesher private device operation failed (status %lu).\n",
       static_cast<unsigned long>(status));
   if (status == ERROR_INVALID_DRIVE) std::fputs(
       "Saved drive-relative document grants need their original Windows drive. Before first import, run gesher-app start --legacy-documents-drive D with the original drive letter.\n", stderr);
