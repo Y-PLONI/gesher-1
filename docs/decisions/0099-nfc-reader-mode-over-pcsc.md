@@ -140,14 +140,30 @@ back:
   addresses the tag. APDUs longer than 261 bytes are refused, and
   `isExtendedLengthApduSupported` stays false, because PC/SC has no portable way to learn a
   reader's limit. Reader control codes (`SCardControl`) are never reachable from an app.
-- **The card is reset when its tag is released** (the app disables reader mode, its
-  activity pauses, or it releases the tag), so a selected application or an authenticated
-  secure session never outlives the app that set it up. Another app on the same card starts
-  from a fresh card, as it would after the card left a phone's field.
-- **Exclusive connection.** The receiving app's card is connected exclusively, so no other
-  process interleaves commands with its session. While another process holds the card (the
-  operator's website in a browser does), discovery cannot connect and retries every 100 ms
-  without sending anything; the app sees no tag until the other process lets go.
+- **Coexistence with the Smart Card service's other clients.** On the laptop above the
+  reader is `INUSE` whenever a card is present, without any browser open: Windows'
+  Certificate Propagation service and the vendor's security-chip services connect to
+  every card in shared mode. An exclusive connection is then refused
+  (`SCARD_E_SHARING_VIOLATION`) for as long as they hold theirs, so an Android app would
+  never get a tag. `TagReader` therefore has two modes (`Share`):
+  - **Exclusive** (no other client): no other process can reach the card while the app
+    holds the tag; the card is reset on release.
+  - **Shared**: Gesher connects with `SCARD_SHARE_SHARED`; every command sequence runs in
+    one `SCardBeginTransaction`/`SCardEndTransaction(SCARD_LEAVE_CARD)` (discovery's GET
+    DATA; each transceive together with the T=0 GET RESPONSE exchanges that carry its
+    answer), so no other client's command falls inside an APDU; and the card is released
+    with `SCARD_LEAVE_CARD`, never reset, because the other clients use it too.
+  Between two of the app's APDUs another client may still send commands (for example
+  select another application), which can break a multi-APDU session such as a secure
+  session; Windows ends a transaction that stays idle, so one transaction cannot span an
+  app's whole session. A card reset by another client surfaces as a lost tag. Which mode
+  the runtime uses, and when, is open question 6; discovery in exclusive mode retries every
+  100 ms without sending anything while another process holds the card.
+- **The card is reset when an exclusively held tag is released** (the app disables reader
+  mode, its activity pauses, or it releases the tag), so a selected application or an
+  authenticated secure session never outlives the app that set it up. Another app on the
+  same card starts from a fresh card, as it would after the card left a phone's field.
+  A shared card is left as it is (see above).
 
 The PC/SC calls sit behind a `Backend` interface (`compat/devices/nfc/pcsc.h`). The only
 production backend is `WinScardBackend()` (`pcsc_win.cc`). Tests define their own backend
@@ -279,9 +295,9 @@ historical bytes, for a Calypso-form card `null` (open question 3).
 
 1. **Done:** `compat/devices/nfc/pcsc.h`, `pcsc_win.cc`, `nfc_reader.h/.cc`
    (`ClassifyReader` with a `ReaderPolicy` of markings, `ObserveReaders`, ISO-DEP and
-   Calypso tags, T=0 APDU transport); `tests/native/nfc_reader_test.cc` (CI native shard);
-   `tests/native/nfc_reader_probe.cc` (manual; `--reader-is-nfc` stands in for the
-   Control Center marking).
+   Calypso tags, T=0 APDU transport, exclusive and shared connections); `tests/native/nfc_reader_test.cc` (CI native shard);
+   `tests/native/nfc_reader_probe.cc` (manual developer tool; `--reader-is-nfc` stands in
+   for the Control Center marking, `--shared` selects the shared mode).
 2. **Framework and unprotected runtime:** `compat/devices/nfc/nfc_jni.cc` (natives
    `nativeReaders`, `nativeStart`, `nativeNextTag`, `nativeTransceive`, `nativePresent`,
    `nativeRelease`, `nativeCancel`, registered from `devices_jni.cc`'s
@@ -310,20 +326,25 @@ historical bytes, for a Calypso-form card `null` (open question 3).
 
 ## Verification
 
-Phase 1: `nfc_reader_test` (107 checks: reader names and markings, ATR parsing for PC/SC
+Phase 1: `nfc_reader_test` (119 checks: reader names and markings, ATR parsing for PC/SC
 Part 3 and Calypso forms, APDU cases, read-only observation, discovery, once-per-arrival
 delivery, reader arrival and removal, cancel, unmarked readers and non-deliverable cards
 never connected, T=1 forwarding, T=0 case 1-4 transport with GET RESPONSE and `6Cxx`, CLA
-`FF`/length/extended refusal, lost tags, reset on release), built with MSVC; seven separate
-mutations (Le kept on T=0 case 4, no GET RESPONSE, no pre-connect gate, GET RESPONSE in class
-`00`, markings ignored, CLA `FF` forwarded, no `6Cxx` retry) each fail it.
+`FF`/length/extended refusal, lost tags, reset on release, shared connections beside other
+clients with balanced transactions and no reset), built with MSVC; eleven separate mutations
+(Le kept on T=0 case 4, no GET RESPONSE, no pre-connect gate, GET RESPONSE in class `00`,
+markings ignored, CLA `FF` forwarded, no `6Cxx` retry, a shared card reset on release, no
+transaction around a transceive or around discovery, shared mode ignored) each fail it.
 
 On the laptop described above, `nfc_reader_probe` (read-only) classifies the reader as not
 NFC without a marking and as NFC with `--reader-is-nfc`, and identifies the card present as
-a Calypso-form ATR of 19 bytes, connecting to nothing. Its tag mode stopped before
-connecting because another process (the operator's website) held the reader. Not yet
-verified: a connection to a real card and any transceive with one, the LLVM-MinGW build,
-anything in ART.
+a Calypso-form ATR of 19 bytes, connecting to nothing. The reader stays `INUSE` while a card
+is present even with no browser open: the processes using PC/SC there are Windows'
+Certificate Propagation service and the security chip vendor's services, which is why the
+shared mode exists. The probe's tag mode has not yet connected: in exclusive mode it stopped
+because the reader was in use, and its single shared-mode run stopped because no card was on
+the reader at that moment (`EMPTY`). Not yet verified: a connection to a real card and any
+transceive with one, the LLVM-MinGW build, anything in ART.
 
 ## Open questions for maintainers
 
@@ -339,12 +360,16 @@ anything in ART.
    `6Cxx` retry (ISO/IEC 7816-3), so apps receive what an ISO-DEP link gives. Is this the
    desired behaviour, including the GET RESPONSE class rule and leaving `62xx`/`63xx`
    warnings as they are?
-5. **Reset on release.** Resetting the card when a tag is released isolates apps from each
-   other; is a reset acceptable for apps that release and re-acquire the same tag (Android
-   keeps the card powered while it stays in the field)?
-6. **Exclusive connection and other users of the reader.** A browser using the same reader
-   (the operator's website) holds the card, and the Android app then sees no tag. Should
-   Gesher tell the user, and is exclusive access for the receiving app the desired policy?
+5. **Reset on release.** Resetting an exclusively held card when a tag is released isolates
+   apps from each other; is a reset acceptable for apps that release and re-acquire the
+   same tag (Android keeps the card powered while it stays in the field)? A shared card is
+   never reset.
+6. **Exclusive or shared.** Windows' and vendors' services keep shared connections to
+   every card on some PCs, so exclusive access may never be granted there. Should the
+   runtime connect shared always, try exclusive first and fall back to shared, or follow a
+   per-reader setting? Is per-APDU transaction atomicity enough, given that other clients
+   may send commands between an app's APDUs? Should Gesher tell the user when another
+   process holds a card exclusively?
 7. **Scope.** Is backing `IsoDep` with the PC's own contactless interface or a USB reader the
    user attaches "the PC's real equivalent" of a phone's NFC, and is the user's reader
    marking a description of real hardware that needs no listed adaptation? (This record
