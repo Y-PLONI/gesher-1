@@ -19,13 +19,13 @@ jobs:
       - name: Download the artifact and publish it as a pre-release
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: '49618091751'  # ci run that holds the gesher-setup artifact
-          TAG: fork-test-trace-2  # must not start with v
+          RUN_ID: '49642943067'  # ci run that holds the gesher-setup artifact
+          TAG: fork-test-trace-3  # must not start with v
         run: |
           set -euo pipefail
           case "$TAG" in v*) echo "tag must not start with v"; exit 1;; esac
           # the run has two gesher-setup artifacts (one per attempt, same commit): take the newer by id
-          ART_ID=16920627883
+          ART_ID=16932723672
           mkdir -p dl && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ART_ID/zip" > a.zip
           unzip -q a.zip -d dl
           ls -l dl
