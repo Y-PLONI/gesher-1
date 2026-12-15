@@ -26,9 +26,6 @@ public final class AppCrash {
             Application app = ActivityThread.currentApplication();
             if (app == null) return;
             String pkg = app.getPackageName();
-            String exe = Zygote.exePath();
-            String reporter = exe.substring(0, exe.lastIndexOf('\\')) + "\\gesher-launch.exe";
-            if (!Shell.exists(reporter)) return;
             String kind = CrashDiagnosis.kind(failure, () -> {
                 WindowsBluetooth.Adapter adapter = WindowsBluetooth.cachedAdapter(10_000);
                 // An activation/JNI failure is not evidence of missing hardware.
@@ -37,10 +34,25 @@ public final class AppCrash {
                 }
                 return adapter.present;
             });
+            int pid = android.os.Process.myPid();
+            // An app of the installed (protected) device runs under a separate service
+            // identity: a notice it starts cannot start the app again as the desktop user,
+            // and its report is not readable there. Its process only records the WebView
+            // failure with the device's authority, which, once this exact process has
+            // ended with exit code 1, shows the desktop notice itself (with the consented
+            // restart). Without such an authority, or when it refuses, the notice is this
+            // process's own, as below. The report goes to the device's logs either way.
+            if ("webview".equals(kind) && reportedToDevice()) {
+                CrashReport.append(new java.io.File(Device.logsDir(), pkg + ".crash.log"), pkg, pid,
+                        failure);
+                return;
+            }
+            String exe = Zygote.exePath();
+            String reporter = exe.substring(0, exe.lastIndexOf('\\')) + "\\gesher-launch.exe";
+            if (!Shell.exists(reporter)) return;
             // Standalone/console runs may have redirected their output elsewhere.
             // Give every notice its own text report rather than pointing at a log
             // which may not exist (or at the binary .logcat stream).
-            int pid = android.os.Process.myPid();
             // A WebView process failure's notice may offer to start the app again, after
             // the user agrees and this exact process (pid and Windows creation time) has
             // ended. Without its creation time, or for a package name outside the
@@ -64,6 +76,15 @@ public final class AppCrash {
                     new java.io.File(Device.logsDir(), "crash-dialog.log").getAbsolutePath(), true);
         } catch (Throwable noticeFailure) {
             System.err.println("gesher-app: crash notice unavailable: " + noticeFailure);
+        }
+    }
+
+    private static boolean reportedToDevice() {
+        try {
+            return Zygote.reportWebViewFailure();
+        } catch (Throwable unavailable) {
+            System.err.println("gesher-app: protected crash notice unavailable: " + unavailable);
+            return false;
         }
     }
 }

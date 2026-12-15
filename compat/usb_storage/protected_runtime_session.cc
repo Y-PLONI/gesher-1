@@ -6,6 +6,7 @@
 #include "protected_runtime_session.h"
 #include <userenv.h>
 #include "protected_runtime_wire.h"
+#include "protected_app_failure.h"
 #include "private_device_control.h"
 #include "private_device_wire.h"
 #include "private_data_migration.h"
@@ -476,6 +477,9 @@ struct Entry {
   bool internet = false;
   bool exit_observed = false;
   bool selected_initial = false;
+  // Its own WebView2 failed unhandled (kReportWebViewFailure, protected_app_failure.h):
+  // after this exact process ends with exit code 1, the desktop notice. Once.
+  bool webview_failure = false;
   std::atomic<bool> finished{false};
   std::wstring package, digest, signer, apk, installation;
   Handle apk_pin;
@@ -590,6 +594,7 @@ class Session {
     media_control_.reset();
     media_processes_.clear();
     control_panels_.clear();
+    app_failure_notices_.clear();
     desktop_resources_.reset();
     system_view_pins_.reset();
     if (users_stopped == ERROR_SUCCESS) {
@@ -663,6 +668,10 @@ class Session {
   PrivatePackageTransition Transition(const std::wstring& package, const std::wstring& owner, bool desktop);
   DWORD DesktopGrants(const std::wstring& package, bool enabled);
   DWORD OpenControlPanel();
+  DWORD DesktopInstallation(std::wstring* installed);
+  DWORD DesktopLaunchEnvironment(std::wstring* environment);
+  bool AppFailureNoticeAvailable(const Entry& entry);
+  DWORD StartAppFailureNotice(const std::wstring& package);
   DWORD RecoverRevocations();
   DWORD StopInstallation(const std::wstring& package, const std::wstring& installation);
   DWORD PinOwner(const Entry& entry, Handle* marker);
@@ -713,6 +722,8 @@ class Session {
   std::shared_ptr<Profile> service_profile_;
   std::unique_ptr<AuthorityLaunch> broker_, manager_;
   std::vector<std::unique_ptr<AuthorityLaunch>> control_panels_;
+  // Desktop WebView failure notices, one per package (protected_app_failure.h).
+  std::map<std::wstring, std::unique_ptr<AuthorityLaunch>> app_failure_notices_;
   std::unique_ptr<BinderAuthorityControl> registration_, listeners_, media_control_;
   std::vector<std::unique_ptr<AuthorityLaunch>> media_processes_;
   std::set<const AuthorityLaunch*> filesystem_helpers_;
@@ -1516,8 +1527,13 @@ DWORD Session::StopInstallation(const std::wstring& package, const std::wstring&
     const DWORD status = compiler.worker->Stop();
     if (status != ERROR_SUCCESS) result = status;
   }
+  // A stopped, updated or uninstalled app is not offered a restart: its pending
+  // failure record is dropped and an open notice for the package closes.
+  if (const auto notice = app_failure_notices_.find(package); notice != app_failure_notices_.end() &&
+      notice->second->Stop(5000) == ERROR_SUCCESS) app_failure_notices_.erase(notice);
   for (auto& [id, child] : processes_) {
     if (child->package != package || child->installation != installation) continue;
+    child->webview_failure = false;
     DWORD status = TerminateTree(*child, ERROR_OPERATION_ABORTED);
     if (status != ERROR_SUCCESS) result = status;
     if (WaitForSingleObject(child->launch->process(), 0) == WAIT_OBJECT_0) {
@@ -2445,6 +2461,35 @@ DWORD Session::Dispatch(Entry& entry, const wire::Request& request,
       return ERROR_ACCESS_DENIED;
     return OpenControlPanel();
   }
+  if (request.operation == wire::Operation::kReportWebViewFailure) {
+    // Marks only the caller's own authenticated record. The role, package,
+    // process and installation are the authority's; the request carries nothing.
+    app_failure::Caller caller;
+    caller.initialized = entry.initialized;
+    caller.system_server = entry.system_server;
+    caller.operator_process = entry.operator_process;
+    caller.fork_child = entry.fork_child;
+    caller.root_process = entry.root_app != 0 && entry.root_app == entry.registration;
+    caller.uid = entry.uid;
+    caller.persistent_device = options_.persistent_device;
+    caller.installation_revoked = revoked_installations_.count({entry.package, entry.installation}) != 0;
+    caller.already_reported = entry.webview_failure;
+    caller.notice_available = true;
+    auto admission = app_failure::Admit(caller, request, payload.size());
+    if (admission == app_failure::Admission::kMark) {
+      // Only for an otherwise admitted caller: this reads the desktop user's install record.
+      caller.notice_available = AppFailureNoticeAvailable(entry);
+      admission = app_failure::Admit(caller, request, payload.size());
+    }
+    switch (admission) {
+      case app_failure::Admission::kMark: entry.webview_failure = true; return ERROR_SUCCESS;
+      case app_failure::Admission::kInvalid: return ERROR_INVALID_DATA;
+      case app_failure::Admission::kNotSupported: return ERROR_NOT_SUPPORTED;
+      case app_failure::Admission::kAlreadyMarked: return ERROR_ALREADY_EXISTS;
+      case app_failure::Admission::kDenied: break;
+    }
+    return ERROR_ACCESS_DENIED;
+  }
   if (request.operation == wire::Operation::kSpawn) return Spawn(entry, request, payload, reply);
   if (request.operation == wire::Operation::kSpawnCompiler) return SpawnCompiler(entry, request, payload, reply);
   if (request.operation == wire::Operation::kSpawnCommand) return SpawnCommand(entry, request, payload, reply);
@@ -2720,6 +2765,19 @@ void Session::Serve(Entry& entry) {
     status = Transfer(*entry.peer, stop_, &reply, sizeof(reply), true);
     if (request.operation == wire::Operation::kInitialize && reply.status != ERROR_SUCCESS) break;
   }
+  bool reported = false;
+  {
+    std::lock_guard lock(mutex_);
+    reported = entry.webview_failure;
+  }
+  if (reported) {
+    // It is ending through its ordinary uncaught-failure path (exit 1), and its
+    // runtime may close this pipe before ExitProcess. Let that exact process
+    // finish, bounded, so that its own exit code decides the notice rather
+    // than a termination with the transport status.
+    const HANDLE waits[] = {entry.launch->process(), stop_};
+    WaitForMultipleObjects(2, waits, FALSE, app_failure::kExitGraceMilliseconds);
+  }
   {
     std::lock_guard lock(mutex_);
     const DWORD stopped = TerminateTree(entry, status);
@@ -2754,6 +2812,9 @@ void Session::Reap() {
     std::vector<std::unique_ptr<Entry>> completed;
     {
       std::lock_guard lock(mutex_);
+      std::vector<std::wstring> notices;
+      const bool stopping = WaitForSingleObject(stop_, 0) != WAIT_TIMEOUT ||
+          (options_.service_stop && WaitForSingleObject(options_.service_stop, 0) == WAIT_OBJECT_0);
       for (auto item = compilers_.begin(); item != compilers_.end();) {
         if (item->second.worker->Exited()) item = compilers_.erase(item); else ++item;
       }
@@ -2773,6 +2834,14 @@ void Session::Reap() {
           exits_[entry.registration] = {entry.parent, entry.start_time, entry.launch->pid(), code,
                                        entry.root_app == entry.registration};
         }
+        app_failure::Ended ended;
+        ended.reported = entry.webview_failure;
+        ended.root_process = entry.root_app != 0 && entry.root_app == entry.registration;
+        ended.exit_code = code;
+        ended.persistent_device = options_.persistent_device;
+        ended.stopping = stopping;
+        ended.installation_revoked = revoked_installations_.count({entry.package, entry.installation}) != 0;
+        if (app_failure::Offer(ended)) notices.push_back(entry.package);
         completed.push_back(std::move(found->second));
         found = processes_.erase(found);
       }
@@ -2794,6 +2863,12 @@ void Session::Reap() {
         // authority for the next explicit launch. Never stop another live app
         // or a still-running admitted command to make room for it.
         if (!live && !options_.persistent_device) SetEvent(stop_);
+      }
+      for (const auto& package : notices) {
+        const DWORD started = StartAppFailureNotice(package);
+        // Static phase and status only, never the package (as other runtime records).
+        if (started != ERROR_SUCCESS && started != ERROR_ALREADY_EXISTS)
+          RecordStartup(root_ + L"\\logs", "runtime.app-failure-notice", started);
       }
     }
     // The workers and media brokers can finish while acquiring their own
@@ -3055,6 +3130,45 @@ DWORD Session::PublishDesktopState(const Entry& server) {
   return desktop_state_file_.Remember(target);
 }
 
+// The desktop user's Gesher installation: its uninstall record's InstallLocation,
+// read as that user, else the per-user default. Never a guest-supplied path.
+DWORD Session::DesktopInstallation(std::wstring* installed) try {
+  installed->clear();
+  if (!ImpersonateLoggedOnUser(desktop_token_.get())) return GetLastError();
+  HKEY user = nullptr;
+  if (RegOpenCurrentUser(KEY_READ, &user) == ERROR_SUCCESS) {
+    wchar_t value[32768]{}; DWORD bytes = sizeof(value);
+    if (RegGetValueW(user, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6A1F3C2E-5B7D-4E8A-9C0F-1D2E3F4A5B6C}_is1",
+        L"InstallLocation", RRF_RT_REG_SZ, nullptr, value, &bytes) == ERROR_SUCCESS) *installed = value;
+    RegCloseKey(user);
+  }
+  if (!RevertToSelf()) std::abort();
+  if (installed->empty()) {
+    PWSTR local = nullptr;
+    const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, desktop_token_.get(), &local);
+    if (FAILED(hr)) return HRESULT_CODE(hr);
+    *installed = std::wstring(local) + L"\\Programs\\Gesher"; CoTaskMemFree(local);
+  }
+  return ERROR_SUCCESS;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
+// The desktop user's own environment (as Explorer gives a shortcut), with this
+// session's profile as GESHER_PROFILE: nothing of the service's or a guest's.
+DWORD Session::DesktopLaunchEnvironment(std::wstring* environment) try {
+  environment->clear();
+  void* raw = nullptr;
+  if (!CreateEnvironmentBlock(&raw, desktop_token_.get(), FALSE)) return GetLastError();
+  for (const wchar_t* at = static_cast<wchar_t*>(raw); *at; at += std::wcslen(at) + 1) {
+    const std::wstring item(at);
+    if (Same(item.substr(0, item.find(L'=')), L"GESHER_PROFILE")) continue;
+    *environment += item; environment->push_back(L'\0');
+  }
+  DestroyEnvironmentBlock(raw);
+  if (!options_.desktop_profile.empty()) { *environment += L"GESHER_PROFILE=" + options_.desktop_profile; environment->push_back(L'\0'); }
+  environment->push_back(L'\0');
+  return ERROR_SUCCESS;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
 // Fixed desktop operation: no caller-selected command, path or inherited private
 // handles. Per-user program files run only with that user's restricted WTS token.
 DWORD Session::OpenControlPanel() try {
@@ -3066,45 +3180,74 @@ DWORD Session::OpenControlPanel() try {
   // its ordinary desktop singleton protocol, as a desktop shortcut does.
   if (control_panels_.size() >= 8) return ERROR_NOT_ENOUGH_QUOTA;
   std::wstring installed;
-  if (!ImpersonateLoggedOnUser(desktop_token_.get())) return GetLastError();
-  HKEY user = nullptr;
-  if (RegOpenCurrentUser(KEY_READ, &user) == ERROR_SUCCESS) {
-    wchar_t value[32768]{}; DWORD bytes = sizeof(value);
-    if (RegGetValueW(user, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6A1F3C2E-5B7D-4E8A-9C0F-1D2E3F4A5B6C}_is1",
-        L"InstallLocation", RRF_RT_REG_SZ, nullptr, value, &bytes) == ERROR_SUCCESS) installed = value;
-    RegCloseKey(user);
-  }
-  if (!RevertToSelf()) std::abort();
-  if (installed.empty()) {
-    PWSTR local = nullptr;
-    const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, desktop_token_.get(), &local);
-    if (FAILED(hr)) return HRESULT_CODE(hr);
-    installed = std::wstring(local) + L"\\Programs\\Gesher"; CoTaskMemFree(local);
-  }
+  DWORD status = DesktopInstallation(&installed);
+  if (status != ERROR_SUCCESS) return status;
   const auto script = installed + L"\\gesher-control-panel.ps1";
   if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
   wchar_t windows[MAX_PATH]{}; if (!GetWindowsDirectoryW(windows, MAX_PATH)) return GetLastError();
   const auto image = std::wstring(windows) + L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-  void* raw = nullptr;
-  if (!CreateEnvironmentBlock(&raw, desktop_token_.get(), FALSE)) return GetLastError();
   std::wstring environment;
-  for (const wchar_t* at = static_cast<wchar_t*>(raw); *at; at += std::wcslen(at) + 1) {
-    const std::wstring item(at);
-    if (Same(item.substr(0, item.find(L'=')), L"GESHER_PROFILE")) continue;
-    environment += item; environment.push_back(L'\0');
-  }
-  DestroyEnvironmentBlock(raw);
-  if (!options_.desktop_profile.empty()) { environment += L"GESHER_PROFILE=" + options_.desktop_profile; environment.push_back(L'\0'); }
-  environment.push_back(L'\0');
+  status = DesktopLaunchEnvironment(&environment);
+  if (status != ERROR_SUCCESS) return status;
   PSID sid = nullptr; if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &sid)) return GetLastError();
   LocalMemory own_sid(sid);
   const auto arguments = L"-NoProfile -ExecutionPolicy Bypass -File " + Quote(script);
   AuthorityLaunchSpec spec{image.c_str(), installed.c_str(), arguments, environment, {}, sid,
       options_.desktop_session, &cleanup_.profile_error, system_job_.get()};
   std::unique_ptr<AuthorityLaunch> child;
-  DWORD status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &child, nullptr, true);
+  status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &child, nullptr, true);
   if (status == ERROR_SUCCESS) status = child->Resume();
   if (status == ERROR_SUCCESS) control_panels_.push_back(std::move(child));
+  return status;
+} catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
+
+// Whether a WebView failure notice could be started for this record's package:
+// in the notice's grammar, with the desktop user's gesher-launch.exe installed.
+// Otherwise the app keeps showing its own notice (AppCrash).
+bool Session::AppFailureNoticeAvailable(const Entry& entry) {
+  std::wstring installed;
+  return !GesherWebViewRestartArguments(entry.package).empty() &&
+      DesktopInstallation(&installed) == ERROR_SUCCESS &&
+      GetFileAttributesW((installed + L"\\gesher-launch.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// The desktop notice for an admitted app whose WebView failed unhandled, after
+// its exact registered process ended with exit code 1 (Reap). A fixed
+// operation, as OpenControlPanel: the desktop user's installed
+// gesher-launch.exe, the fixed `--app-crash PACKAGE webview-restart` built from
+// the authority's own record, the desktop user's environment with this
+// session's profile, no inherited handles, in the session's system job (it
+// outlives the app and ends with the session). Its Restart is the ordinary
+// `launch PACKAGE` through gesher-app: the device's own admission, isolation
+// mode and profile apply, as for a Start menu shortcut.
+DWORD Session::StartAppFailureNotice(const std::wstring& package) try {
+  const std::wstring arguments = GesherWebViewRestartArguments(package);
+  if (arguments.empty()) return ERROR_INVALID_PARAMETER;
+  for (auto at = app_failure_notices_.begin(); at != app_failure_notices_.end();) {
+    if (WaitForSingleObject(at->second->process(), 0) == WAIT_OBJECT_0) at = app_failure_notices_.erase(at);
+    else ++at;
+  }
+  switch (app_failure::MayStart(app_failure_notices_.size(), app_failure_notices_.count(package) != 0)) {
+    case app_failure::Start::kAlreadyShown: return ERROR_ALREADY_EXISTS;
+    case app_failure::Start::kQuota: return ERROR_NOT_ENOUGH_QUOTA;
+    case app_failure::Start::kStart: break;
+  }
+  std::wstring installed;
+  DWORD status = DesktopInstallation(&installed);
+  if (status != ERROR_SUCCESS) return status;
+  const auto image = installed + L"\\gesher-launch.exe";
+  if (GetFileAttributesW(image.c_str()) == INVALID_FILE_ATTRIBUTES) return ERROR_FILE_NOT_FOUND;
+  std::wstring environment;
+  status = DesktopLaunchEnvironment(&environment);
+  if (status != ERROR_SUCCESS) return status;
+  PSID sid = nullptr; if (!ConvertStringSidToSidW(desktop_sid_.c_str(), &sid)) return GetLastError();
+  LocalMemory own_sid(sid);
+  AuthorityLaunchSpec spec{image.c_str(), installed.c_str(), arguments, environment, {}, sid,
+      options_.desktop_session, &cleanup_.profile_error, system_job_.get()};
+  std::unique_ptr<AuthorityLaunch> child;
+  status = AuthorityLaunch::CreateDesktop(desktop_token_.get(), spec, &child, nullptr, true);
+  if (status == ERROR_SUCCESS) status = child->Resume();
+  if (status == ERROR_SUCCESS) app_failure_notices_.emplace(package, std::move(child));
   return status;
 } catch (const std::bad_alloc&) { return ERROR_NOT_ENOUGH_MEMORY; }
 

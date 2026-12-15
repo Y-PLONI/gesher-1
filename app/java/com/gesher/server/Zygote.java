@@ -36,6 +36,7 @@ public final class Zygote {
     public static native boolean nativeProtectedSystemServer();
     static native int nativeStartProtectedRuntime(String apkPath);
     static native boolean nativeOpenControlPanel();
+    private static native int nativeReportWebViewFailure();
     static native int nativeRefreshDesktopResources();
     private static native boolean nativeDesktopProcessAlive(int pid, long birth);
     /** The host pins the data directory and archive ACL. No key bytes cross JNI. */
@@ -305,6 +306,18 @@ public final class Zygote {
             throw new IllegalStateException("Could not stop contained processes for "
                     + pkg.packageName);
         }
+    }
+
+    /**
+     * In an app process the protected device admitted: records with the device's
+     * authority that this process ends because its WebView2 browser or renderer
+     * process exited unhandled (docs/app-crash-notices.md). Nothing is passed: the
+     * authority knows the process, and after it has ended with exit code 1 starts the
+     * desktop notice itself. False without a protected device or when it refuses
+     * (then the notice is this process's own, as before).
+     */
+    public static boolean reportWebViewFailure() {
+        return nativeReportWebViewFailure() == 0;
     }
 
     /** The process's creation time, 0 when it does not run. */

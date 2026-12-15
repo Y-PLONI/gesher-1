@@ -565,14 +565,15 @@ next use, so an app that handles the failure (returns true) and creates a new
 WebView gets a working one. When the app does not handle a browser exit (kind 0)
 or a renderer exit (kind 1), Android ends the app's process; Gesher throws
 `WebViewProcessFailure` on the WebView's Looper, so the process ends through
-its ordinary uncaught-failure path (exit 1). Other kinds (an unresponsive
-renderer, a frame's, utility or GPU process) are only logged. Gesher does not
-reload the page, recreate the WebView or replay a request. The desktop crash
-notice may offer to start the whole app again, only after the user explicitly
-agrees and only as a new launch (maintainer decision,
-[app-crash-notices.md](app-crash-notices.md)). A WebView on a Looper other than
-the main thread's ends only that thread: Gesher's default uncaught-exception
-handler logs the failure but, unlike Android's, does not end the process.
+its ordinary uncaught-failure path (exit 1). A WebView on another Looper throws
+it on the main thread, ahead of its queued messages (a throw on its own thread
+would end only that thread: Gesher's default uncaught-exception handler logs,
+unlike Android's). Other kinds (an unresponsive renderer, a frame's, utility or
+GPU process) are only logged. Gesher does not reload the page, recreate the
+WebView or replay a request. The desktop crash notice may offer to start the
+whole app again, only after the user explicitly agrees and only as a new launch,
+for installed apps through the device's authority (maintainer decision,
+[app-crash-notices.md](app-crash-notices.md)).
 
 The user data folder is the app's `app_webview` directory (as Android's
 WebView), under the package's data directory, so each app has its own

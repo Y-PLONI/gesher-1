@@ -418,6 +418,11 @@ uint32_t ProtectedOpenControlPanel() {
   wire::Reply reply{}; return Call(request, {}, &reply);
 }
 
+uint32_t ProtectedReportWebViewFailure() {
+  wire::Request request{}; request.operation = wire::Operation::kReportWebViewFailure;
+  wire::Reply reply{}; return Call(request, {}, &reply);
+}
+
 uint32_t ProtectedInitializeResources(ProtectedStartupResources* resources) {
   if (!resources) return ERROR_INVALID_PARAMETER;
   FILETIME created{}, exited{}, kernel{}, user{};

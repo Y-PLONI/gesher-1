@@ -22,6 +22,12 @@ bool ProtectedRuntimeEnabled();
 bool ProtectedRuntimeCredentials(uint32_t* uid, uint32_t* gid);
 bool ProtectedRuntimeIsSystemServer();
 uint32_t ProtectedOpenControlPanel();
+// The calling admitted application process (its own root process, never a
+// fork, command or system_server) records that its WebView2 browser or renderer
+// process exited unhandled. Nothing else is sent: the authority starts the
+// desktop notice itself after this exact process has ended with exit code 1
+// (protected_app_failure.h). ERROR_SUCCESS only once the record is marked.
+uint32_t ProtectedReportWebViewFailure();
 uint32_t ProtectedRefreshDesktopResources();
 bool ProtectedDesktopProcessAlive(uint32_t pid, uint64_t birth);
 // An owned duplicate of the executable's unnamed property-writer mutex.

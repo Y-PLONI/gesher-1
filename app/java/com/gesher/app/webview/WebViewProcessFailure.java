@@ -42,4 +42,25 @@ public final class WebViewProcessFailure extends RuntimeException {
     public int kind() {
         return mKind;
     }
+
+    /**
+     * Ends the app's process with this failure, through its ordinary uncaught-failure
+     * path: out of the main Looper into {@code GesherAppProcess.main} (or
+     * {@code Main.main}), which reports it ({@code AppCrash}) and exits with 1.
+     *
+     * <p>On the main thread it is thrown here. On another Looper's thread (a WebView
+     * created on a HandlerThread) a throw would end only that thread: Gesher's default
+     * uncaught-exception handler logs, where Android's kills the process, and it stays
+     * so for unrelated failures. So it is thrown on the main thread instead, ahead of
+     * the messages queued there ({@code mainThreadFirst}: the main Looper's
+     * {@code postAtFrontOfQueue}), and this thread returns normally until the process
+     * ends. Returns false when the main thread could not take it (its Looper is
+     * already quitting, so the process is ending anyway).
+     */
+    boolean endProcess(boolean onMainThread, java.util.function.Predicate<Runnable> mainThreadFirst) {
+        if (onMainThread) throw this;
+        return mainThreadFirst.test(() -> {
+            throw this;
+        });
+    }
 }

@@ -4,10 +4,18 @@
 // The desktop crash notice's arguments, and what it checks before it may offer
 // to start a crashed application again (docs/app-crash-notices.md). Only an
 // application that ended because WebView2's browser or renderer process exited
-// unhandled (kind "webview") is offered a restart, and only with the user's
-// explicit consent. Everything here fails closed: an unknown state offers no
-// restart. Nothing is taken from the dying application except the validated
-// package name, its process id and its Windows creation time.
+// unhandled is offered a restart, and only with the user's explicit consent.
+// Everything here fails closed: an unknown state offers no restart.
+//
+// Two forms:
+//  - kind "webview": the notice the dying application starts itself (no
+//    protected device). Nothing is taken from it except the validated package
+//    name, its process id and its Windows creation time.
+//  - kind "webview-restart": the notice the protected device's authority starts
+//    in the desktop user's session after the exact registered process ended
+//    with exit code 1 (compat/usb_storage/protected_app_failure.h). Only the
+//    package, from the authority's own record. A desktop user running this form
+//    gets nothing they could not do with `gesher-launch launch PACKAGE`.
 
 #include <windows.h>
 #include <userenv.h>
@@ -17,42 +25,22 @@
 #include <string>
 #include <vector>
 
+#include "app_crash_grammar.h"
+
 // The ordinary notices: gesher-launch --app-crash PACKAGE KIND REPORT EVENT.
 // A WebView process failure: ... PACKAGE webview REPORT EVENT PID CREATED, where
 // PID and CREATED (the process's creation FILETIME) are positive decimals.
+// The protected device's notice: gesher-launch --app-crash PACKAGE webview-restart.
 struct GesherAppCrashArgs {
   const wchar_t* package = nullptr;
   const char* key = nullptr;  // the notice's catalog key
   const wchar_t* report = nullptr;
   const wchar_t* event = nullptr;
   bool webview = false;
+  bool device = false;  // webview-restart: started by the protected authority
   DWORD pid = 0;
   uint64_t created = 0;
 };
-
-// An Android application package name (PackageParser's validateName with a
-// required separator): two or more segments [A-Za-z][A-Za-z0-9_]*, '.'-separated.
-// It goes into a command line, so nothing else is accepted.
-static inline bool GesherAndroidPackageName(const wchar_t* name) {
-  const size_t length = name != nullptr ? wcslen(name) : 0;
-  if (length == 0 || length > 255) return false;
-  bool segment_start = true, separator = false;
-  for (size_t i = 0; i < length; ++i) {
-    const wchar_t c = name[i];
-    const bool letter = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
-    if (c == L'.') {
-      if (segment_start) return false;
-      segment_start = true;
-      separator = true;
-    } else if (segment_start) {
-      if (!letter) return false;
-      segment_start = false;
-    } else if (!letter && !(c >= L'0' && c <= L'9') && c != L'_') {
-      return false;
-    }
-  }
-  return separator && !segment_start;
-}
 
 // A positive decimal (digits only, no sign or leading zero) no larger than `max`.
 static inline bool GesherPositiveDecimal(const wchar_t* text, uint64_t max, uint64_t* out) {
@@ -69,6 +57,14 @@ static inline bool GesherPositiveDecimal(const wchar_t* text, uint64_t max, uint
 }
 
 static inline bool GesherParseAppCrashArgs(int argc, wchar_t** argv, GesherAppCrashArgs* out) {
+  if (argc == 4 && wcscmp(argv[3], kGesherWebViewRestartKind) == 0) {
+    if (!GesherAndroidPackageName(argv[2])) return false;
+    out->package = argv[2];
+    out->key = "app_crash_webview_device";
+    out->report = out->event = L"";
+    out->webview = out->device = true;
+    return true;
+  }
   if (argc < 6) return false;
   const wchar_t* kind = argv[3];
   if (wcscmp(kind, L"generic") == 0) out->key = "app_crash_generic";
@@ -138,8 +134,12 @@ static inline GesherCrashedProcess GesherHoldCrashedProcess(DWORD pid, uint64_t 
 // Whether this process runs as the interactive desktop user, as a Start menu
 // shortcut would: not in an AppContainer, not restricted, and in the logon
 // session of the window station it shows its windows on. A contained or
-// separate-identity process (the protected runtime's applications) is not, and
-// so is never offered a restart it cannot perform as the desktop user.
+// separate-identity process (an app of the protected device) is not, and so is
+// never offered a restart it cannot perform as the desktop user. The protected
+// authority's notice runs with the desktop user's ordinary token derived from
+// their WTS logon (AuthorityLaunch::CreateDesktop: not contained, LUA filtering
+// adds no restricting SIDs, the same logon SID) and is expected to pass; that is
+// not yet verified on Windows, and a failure offers no restart.
 static inline bool GesherInteractiveDesktopUser() {
   HANDLE token = nullptr;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
@@ -201,6 +201,38 @@ static inline std::wstring GesherEnvironmentValue(const std::vector<std::wstring
     }
   }
   return std::wstring();
+}
+
+// The protected authority's notice (kind webview-restart) runs with the
+// environment the authority built: the desktop user's own (CreateEnvironmentBlock
+// of the WTS token), its profile as GESHER_PROFILE. Its token grants the user only
+// TOKEN_QUERY, so it cannot build one itself, and the authority's choice of
+// profile must be kept. This process's environment without the variables Gesher
+// gives guest processes (ANDROID_* and GESHER_* other than GESHER_PROFILE), so
+// that none of a guest's reaches a restart even if this form is started another way.
+static inline bool GesherGuestPrivateVariable(const std::wstring& name) {
+  auto prefixed = [&](const wchar_t* prefix) {
+    const size_t length = wcslen(prefix);
+    return name.size() > length &&
+           CompareStringOrdinal(name.c_str(), static_cast<int>(length), prefix,
+                                static_cast<int>(length), TRUE) == CSTR_EQUAL;
+  };
+  if (CompareStringOrdinal(name.c_str(), -1, L"GESHER_PROFILE", -1, TRUE) == CSTR_EQUAL) return false;
+  return prefixed(L"ANDROID_") || prefixed(L"GESHER_");
+}
+
+static inline bool GesherAuthorityEnvironment(std::vector<std::wstring>* out) {
+  out->clear();
+  wchar_t* current = GetEnvironmentStringsW();
+  if (current == nullptr) return false;
+  for (const wchar_t* at = current; *at != L'\0'; at += wcslen(at) + 1) {
+    const wchar_t* equals = wcschr(at + 1, L'=');
+    if (at[0] == L'=' || equals == nullptr) continue;
+    if (GesherGuestPrivateVariable(std::wstring(at, equals))) continue;
+    out->emplace_back(at);
+  }
+  FreeEnvironmentStringsW(current);
+  return !out->empty();
 }
 
 // Replaces this process's environment (but for the per-drive "=C:" entries).

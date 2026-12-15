@@ -35,6 +35,11 @@ def host_test():
             public static String windowsPath(String s) { return s; }
             public static String quote(String s) { lastQuoted = s; return "\\\""+s+"\\\""; }
             public static long startTime(int pid) { startTimePid = pid; return startTime; }
+            public static int webViewReports, webViewReportStatus = 5; public static boolean webViewReportFails;
+            public static boolean reportWebViewFailure() {
+                webViewReports++; if(webViewReportFails) throw new UnsatisfiedLinkError("no native");
+                return webViewReportStatus == 0;
+            }
             public static int spawn(String s, java.util.List<String> e, String l, boolean b) {
                 if(fail) throw new IllegalStateException("spawn failed"); command=s; breakaway=b; return 1;
             }}''',
@@ -272,7 +277,8 @@ def restart_test(launcher):
         (root / 'gesher-app.ps1').write_text(
             "$lines = @('args=' + ($args -join '|'), 'binder=' + $env:GESHER_BINDER,\n"
             "  'package=' + $env:GESHER_APP_PACKAGE, 'detach=' + $env:GESHER_LAUNCH_DETACH,\n"
-            "  'locales=' + $env:GESHER_LOCALES)\n"
+            "  'locales=' + $env:GESHER_LOCALES, 'profile=' + $env:GESHER_PROFILE,\n"
+            "  'android=' + $env:ANDROID_DATA)\n"
             "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'launched.txt') -Value $lines -Encoding UTF8\n"
             "exit 0\n", encoding='utf-8')
         package = 'com.example.crash'
@@ -390,8 +396,73 @@ def restart_test(launcher):
             checks += 1
         finally:
             finish(notice, crashed)
+
+        # 7. The notice the protected device's authority starts after the exact
+        #    registered process ended with exit 1: `--app-crash PACKAGE webview-restart`,
+        #    its environment the authority's (the desktop user's own, with the device's
+        #    profile). Here the test starts it as the authority would, with a custom
+        #    profile and guest variables that must not reach the launch. The authority
+        #    itself, its process checks and the real gesher-app are not run here.
+        device_offer = offer_en + ('export the Gesher logs',)
+        custom = str(root / 'Custom Profile')
+
+        def device(case, lang='en', extra=()):
+            env = dict(os.environ, GESHER_LOCALES=lang, GESHER_PROFILE=custom, GESHER_SPLASH='0',
+                       GESHER_BINDER='guest-binder-' + case, GESHER_APP_PACKAGE=package,
+                       ANDROID_DATA='C:\\guest-data')
+            return subprocess.Popen([str(helper), '--app-crash', package, 'webview-restart', *extra], env=env)
+
+        for lang, texts in (('en', device_offer), ('he', offer_he + ('לייצא את יומני גשר',))):
+            notice = device('close-' + lang, lang)
+            try:
+                hwnd, text = dialog(notice, (package,) + texts)
+                assert 'Event' not in text and 'מזהה אירוע' not in text and 'crash.log' not in text, text
+                assert button(hwnd, IDYES) and button(hwnd, IDCANCEL) and not button(hwnd, IDOK), text
+                assert u.PostMessageW(hwnd, WM_COMMAND, IDCANCEL, 0)
+                assert notice.wait(timeout=5) == 0
+                time.sleep(2)
+                assert not record.exists()
+                checks += 1
+            finally:
+                finish(notice)
+        notice = device('escape')
+        try:
+            hwnd, _ = dialog(notice, device_offer)
+            assert u.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            assert notice.wait(timeout=5) == 0
+            time.sleep(2)
+            assert not record.exists()
+            checks += 1
+        finally:
+            finish(notice)
+        for extra in (('1',), (str(root / 'app.crash.log'), 'event'), (str(root / 'x'), 'e', '1', '2')):
+            notice = device('malformed', extra=extra)
+            try:
+                assert notice.wait(timeout=10) == 1  # refused before any dialog
+                assert not record.exists()
+                checks += 1
+            finally:
+                finish(notice)
+        notice = device('restart')
+        try:
+            hwnd, _ = dialog(notice, device_offer)
+            assert u.PostMessageW(hwnd, WM_COMMAND, IDYES, 0)
+            deadline = time.monotonic() + 30
+            while not record.exists() and time.monotonic() < deadline:
+                time.sleep(.1)
+            time.sleep(.5)
+            lines = record.read_text(encoding='utf-8-sig').splitlines()
+            assert lines[0] == 'args=launch|' + package, lines
+            assert 'profile=' + custom in lines, lines  # the authority's profile is kept
+            assert 'binder=' in lines and 'package=' in lines and 'android=' in lines, lines
+            assert 'detach=1' in lines, lines
+            record.unlink()
+            checks += 1
+        finally:
+            finish(notice)
     print('PASS: %d actual Windows WebView crash notices: refusal, Esc, unavailable restart, '
-          'restart only after the exact process ended, reused id, bounded wait' % checks)
+          'restart only after the exact process ended, reused id, bounded wait, the protected '
+          "device's notice (refusal, Esc, grammar, profile kept, guest variables dropped)" % checks)
 
 
 if __name__ == '__main__':

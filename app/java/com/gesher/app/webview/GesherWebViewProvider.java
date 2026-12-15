@@ -2759,11 +2759,19 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                         + (handled ? "" : "; the app did not handle it"));
                 // Android ends the app's process when a gone renderer is not handled. A
                 // browser or renderer exit does the same here: an ordinary uncaught
-                // failure on this Looper (exit 1, the desktop crash notice). Gesher does
-                // not reload the page or recreate the WebView. An app that handles it
-                // may create a new WebView (the native side has dropped a dead environment).
+                // failure out of the main Looper (exit 1, the desktop crash notice),
+                // also for a WebView on another Looper (WebViewProcessFailure.endProcess).
+                // Gesher does not reload the page or recreate the WebView. An app that
+                // handles it may create a new WebView (the native side has dropped a
+                // dead environment). Other kinds are only logged.
                 WebViewProcessFailure failure = handled ? null : WebViewProcessFailure.unhandled(arg, a);
-                if (failure != null) throw failure;
+                if (failure != null) {
+                    Looper main = Looper.getMainLooper();
+                    if (!failure.endProcess(Looper.myLooper() == main,
+                            r -> new Handler(main).postAtFrontOfQueue(r))) {
+                        GesherWebView.log("the main Looper is quitting; the process is ending");
+                    }
+                }
                 break;
             }
             case WebView2Host.EVENT_NEW_WINDOW:

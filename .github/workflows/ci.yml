@@ -590,13 +590,17 @@ jobs:
           cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\usb_attachment_versions_test.cc /Fe:usb_attachment_versions_test.exe cfgmgr32.lib setupapi.lib ole32.lib advapi32.lib winusb.lib
           if errorlevel 1 exit /b 1
           usb_attachment_versions_test.exe
-      - name: Protected runtime wire layout and malformed payload bounds
+      - name: Protected runtime wire layout, malformed payload bounds and WebView failure notice policy
         if: ${{ !cancelled() }}
         shell: cmd
         run: |
           cl /nologo /std:c++20 /EHsc /W4 /WX tests\native\protected_runtime_wire_test.cc /Fe:protected_runtime_wire_test.exe
           if errorlevel 1 exit /b 1
           protected_runtime_wire_test.exe
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++20 /EHsc /W4 /WX tests\native\protected_app_failure_test.cc /Fe:protected_app_failure_test.exe
+          if errorlevel 1 exit /b 1
+          protected_app_failure_test.exe
       - name: Build native clipboard foreground actor before timed startup
         if: ${{ !cancelled() }}
         shell: cmd
@@ -932,6 +936,8 @@ jobs:
           python3 tools/test_usb_block_io_contracts.py --sanitize
           c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/native/protected_runtime_wire_test.cc -o /tmp/gesher-protected-runtime-wire-test
           /tmp/gesher-protected-runtime-wire-test
+          c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer tests/native/protected_app_failure_test.cc -o /tmp/gesher-protected-app-failure-test
+          /tmp/gesher-protected-app-failure-test
           python3 tools/test_ofd_transfer_contracts.py --sanitize
           python3 tools/test_file_io_contracts.py --sanitize
           python3 tools/test_pipe_io_contracts.py --sanitize

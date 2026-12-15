@@ -4,6 +4,8 @@
 // the launch itself are covered by tools/test_app_crash_diagnostics.py --launcher.
 #include "../../compat/shell/app_crash_restart.h"
 
+#include <shellapi.h>
+
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -12,6 +14,7 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "userenv.lib")
+#pragma comment(lib, "shell32.lib")
 #endif
 
 static int checks;
@@ -147,6 +150,35 @@ int wmain(int argc, wchar_t** argv) {
   Check(!Parse({L"x", L"--app-crash", L"a.b", L"webview", L"log", L"event", L"1",
                 L"launch other.app"}, &parsed), "no command text");
 
+  // The protected device's notice: exactly PACKAGE webview-restart, nothing else.
+  Check(Parse({L"x", L"--app-crash", L"com.example.app", L"webview-restart"}, &parsed) &&
+            parsed.webview && parsed.device && parsed.pid == 0 && parsed.created == 0 &&
+            strcmp(parsed.key, "app_crash_webview_device") == 0 &&
+            wcscmp(parsed.package, L"com.example.app") == 0 && wcscmp(parsed.report, L"") == 0,
+        "device notice");
+  for (const std::vector<std::wstring>& bad : std::vector<std::vector<std::wstring>>{
+           {L"x", L"--app-crash", L"fixture.pkg{1}", L"webview-restart"},
+           {L"x", L"--app-crash", L"a.b c.d", L"webview-restart"},
+           {L"x", L"--app-crash", L"", L"webview-restart"},
+           {L"x", L"--app-crash", L"a.b", L"webview-restart", L"1"},
+           {L"x", L"--app-crash", L"a.b", L"webview-restart", L"C:\\log", L"e1"},
+           {L"x", L"--app-crash", L"a.b", L"webview-restart", L"C:\\log", L"e1", L"1", L"2"},
+           {L"x", L"--app-crash", L"a.b", L"WEBVIEW-RESTART"},
+           {L"x", L"--app-crash", L"a.b", L"generic"}}) {
+    Check(!Parse(bad, &parsed), "device notice grammar");
+  }
+  {
+    // What the authority starts (GesherWebViewRestartArguments), split as Windows
+    // splits a command line, is what the helper accepts.
+    const std::wstring line = L"gesher-launch.exe " + GesherWebViewRestartArguments(L"com.example.app");
+    int count = 0;
+    LPWSTR* words = CommandLineToArgvW(line.c_str(), &count);
+    Check(words != nullptr && GesherParseAppCrashArgs(count, words, &parsed) && parsed.device &&
+              wcscmp(parsed.package, L"com.example.app") == 0,
+          "the authority's arguments are the grammar the helper parses");
+    if (words != nullptr) LocalFree(words);
+  }
+
   // This process, identified exactly: held and running.
   const uint64_t own = Created(GetCurrentProcess());
   HANDLE held = nullptr;
@@ -216,6 +248,31 @@ int wmain(int argc, wchar_t** argv) {
             !GesherSameProfile(L"C:\\A", L""), "different or unknown profile");
 
   std::printf("interactive desktop user: %s\n", GesherInteractiveDesktopUser() ? "yes" : "no");
+
+  // The authority's environment, as the device notice keeps it: the authority's
+  // profile and the user's own variables stay; what Gesher gives guest processes
+  // (ANDROID_*, GESHER_* but GESHER_PROFILE) never reaches a restart.
+  SetEnvironmentVariableW(L"GESHER_PROFILE", L"D:\\Custom Gesher Profile");
+  SetEnvironmentVariableW(L"Gesher_App_Package", L"leaked.package");
+  SetEnvironmentVariableW(L"ANDROID_DATA", L"C:\\leaked-data");
+  SetEnvironmentVariableW(L"GESHER_LOG_FILE", L"C:\\leaked.logcat");
+  SetEnvironmentVariableW(L"USER_OWN_SETTING", L"kept");
+  std::vector<std::wstring> authority;
+  Check(GesherAuthorityEnvironment(&authority), "authority environment");
+  Check(GesherEnvironmentValue(authority, L"GESHER_PROFILE") == L"D:\\Custom Gesher Profile",
+        "the authority's custom profile is kept");
+  Check(GesherEnvironmentValue(authority, L"USER_OWN_SETTING") == L"kept" &&
+            !GesherEnvironmentValue(authority, L"SystemRoot").empty(), "the user's variables are kept");
+  Check(GesherEnvironmentValue(authority, L"GESHER_APP_PACKAGE").empty() &&
+            GesherEnvironmentValue(authority, L"ANDROID_DATA").empty() &&
+            GesherEnvironmentValue(authority, L"GESHER_LOG_FILE").empty() &&
+            GesherEnvironmentValue(authority, L"GESHER_BINDER").empty(),
+        "guest variables are dropped, in any letter case");
+  for (const std::wstring& entry : authority) Check(!entry.empty() && entry[0] != L'=', "no drive entries");
+  Check(GesherGuestPrivateVariable(L"android_root") && GesherGuestPrivateVariable(L"GESHER_X") &&
+            !GesherGuestPrivateVariable(L"GESHER_") && !GesherGuestPrivateVariable(L"gesher_profile") &&
+            GesherGuestPrivateVariable(L"GESHER_PROFILEX") && !GesherGuestPrivateVariable(L"PATH"),
+        "guest variable names");
 
   // Last: replacing this process's environment drops what it inherited.
   Check(GesherReplaceEnvironment({L"GESHER_RESTART_TEST=1", L"SystemRoot=C:\\Windows"}),

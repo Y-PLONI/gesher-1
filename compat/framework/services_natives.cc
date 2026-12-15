@@ -401,6 +401,10 @@ static jboolean Zygote_openControlPanel(JNIEnv*, jclass) {
     return gesher::usb_storage::ProtectedOpenControlPanel() == ERROR_SUCCESS ? JNI_TRUE : JNI_FALSE;
 }
 
+static jint Zygote_reportWebViewFailure(JNIEnv*, jclass) {
+    return static_cast<jint>(gesher::usb_storage::ProtectedReportWebViewFailure());
+}
+
 static jboolean Zygote_hasProtectedLaunchAuthority(JNIEnv*, jclass, jboolean scoped) {
     return gesher::zygote::HasProtectedLaunchAuthority(scoped == JNI_TRUE);
 }
@@ -1238,6 +1242,7 @@ static const JNINativeMethod gZygoteMethods[] = {
     {"nativeDesktopProcessAlive", "(IJ)Z", GESHER_JNI(Zygote_desktopProcessAlive)},
     {"nativeRefreshDesktopResources", "()I", GESHER_JNI(Zygote_refreshDesktopResources)},
     {"nativeOpenControlPanel", "()Z", GESHER_JNI(Zygote_openControlPanel)},
+    {"nativeReportWebViewFailure", "()I", GESHER_JNI(Zygote_reportWebViewFailure)},
     {"nativeHasProtectedLaunchAuthority", "(Z)Z", GESHER_JNI(Zygote_hasProtectedLaunchAuthority)},
     {"nativeOpenProtectedChildFile", "(IJLjava/lang/String;)I",
      GESHER_JNI(Zygote_openProtectedChildFile)},

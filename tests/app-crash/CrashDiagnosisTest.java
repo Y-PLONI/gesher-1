@@ -20,6 +20,8 @@ public final class CrashDiagnosisTest {
             // GESHER_CRASH_DIALOGS=0 also suppresses the WebView notice and its offer.
             AppCrash.report(com.gesher.app.webview.WebViewProcessFailureFixture.unhandled(0, ""));
             check(Zygote.command == null && Zygote.startTimePid == 0);
+            // ...and the protected device is not asked for its notice either.
+            check(Zygote.webViewReports == 0);
             System.out.println("PASS: explicit dialog suppression");
             return;
         }
@@ -122,6 +124,95 @@ public final class CrashDiagnosisTest {
             check(Zygote.command.contains("\"generic\"") && !Zygote.command.contains("\"webview\"")
                     && Zygote.command.endsWith("\"" + Zygote.lastQuoted + "\""));
         }
+
+        Zygote.startTime = 0x01db2f0e12345678L;
+
+        // An app of the protected device: its process only asks the device's authority
+        // (no arguments cross: the native boundary takes none) and starts no notice of
+        // its own; the authority shows it after this process has ended. The report still
+        // goes to the device's logs. Other kinds never ask the authority.
+        int reportsBefore = Zygote.webViewReports;
+        AppCrash.report(npe);
+        check(Zygote.webViewReports == reportsBefore);
+        Zygote.webViewReportStatus = 0;  // ERROR_SUCCESS: the authority marked its record
+        Zygote.command = null;
+        Zygote.startTimePid = 0;
+        java.io.File deviceReport = new java.io.File("logs/test.pkg.crash.log");
+        long reportBytes = deviceReport.length();
+        AppCrash.report(browser);
+        check(Zygote.webViewReports == reportsBefore + 1);
+        check(Zygote.command == null && Zygote.startTimePid == 0);
+        check(deviceReport.length() > reportBytes);
+        // Hidden/headless: not asked.
+        WindowSession.shown = false;
+        AppCrash.report(browser);
+        check(Zygote.webViewReports == reportsBefore + 1 && Zygote.command == null);
+        WindowSession.shown = true;
+        // Refused (5: ERROR_ACCESS_DENIED, no protected device) or failing: the app's own
+        // notice, with its process identity, exactly as without a device.
+        for (int refusal : new int[] {5, 50, -1}) {
+            Zygote.webViewReportStatus = refusal;
+            Zygote.webViewReportFails = refusal < 0;
+            AppCrash.report(browser);
+            check(Zygote.command != null && Zygote.command.contains(" --app-crash \"test.pkg\" \"webview\" ")
+                    && Zygote.command.endsWith("\" 123 " + Long.toUnsignedString(0x01db2f0e12345678L)));
+            Zygote.command = null;
+        }
+        Zygote.webViewReportFails = false;
+
+        // A WebView on a Looper other than the main one: the failure is not thrown on
+        // that thread (Gesher's default handler only logs, so the process would live on)
+        // but ahead of the main thread's queued messages, out of its loop, into the
+        // ordinary reporting path. A real thread runs the loop, as Looper.loop does in
+        // GesherAppProcess.main, whose catch reports it and exits with 1.
+        Zygote.webViewReportStatus = 5;
+        java.util.concurrent.LinkedBlockingDeque<Runnable> mainQueue =
+                new java.util.concurrent.LinkedBlockingDeque<>();
+        java.util.List<String> ran = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        Throwable[] escaped = new Throwable[1];
+        int[] exitCode = {0};
+        Thread mainThread = new Thread(() -> {
+            try {
+                while (true) mainQueue.take().run();
+            } catch (Throwable t) {
+                escaped[0] = t;
+                AppCrash.report(t);
+                exitCode[0] = 1;
+            }
+        }, "main");
+        mainQueue.add(() -> ran.add("queued before the failure"));
+        Throwable[] workerThrew = new Throwable[1];
+        boolean[] delivered = new boolean[1];
+        Thread webViewThread = new Thread(() -> {
+            try {
+                delivered[0] = com.gesher.app.webview.WebViewProcessFailureFixture.endProcess(
+                        renderer, false, r -> { mainQueue.addFirst(r); return true; });
+                ran.add("WebView thread went on");
+            } catch (Throwable t) {
+                workerThrew[0] = t;
+            }
+        }, "webview-looper");
+        webViewThread.start();
+        webViewThread.join(10_000);
+        check(workerThrew[0] == null && delivered[0] && ran.contains("WebView thread went on"));
+        Zygote.command = null;
+        mainThread.start();
+        mainThread.join(10_000);
+        check(!mainThread.isAlive());
+        check(escaped[0] == renderer && exitCode[0] == 1);
+        check(!ran.contains("queued before the failure"));  // it went first
+        check(Zygote.command != null && Zygote.command.contains("\"webview\""));
+        // On the main thread itself it is thrown there, without posting anything.
+        boolean[] posted = new boolean[1];
+        try {
+            com.gesher.app.webview.WebViewProcessFailureFixture.endProcess(
+                    browser, true, r -> { posted[0] = true; return true; });
+            check(false);
+        } catch (RuntimeException thrown) {
+            check(thrown == browser && !posted[0]);
+        }
+        // A main Looper that is already quitting takes nothing: reported to the caller.
+        check(!com.gesher.app.webview.WebViewProcessFailureFixture.endProcess(browser, false, r -> false));
 
         Zygote.fail = true;
         AppCrash.report(npe); // a failed notice must not replace the app's failure

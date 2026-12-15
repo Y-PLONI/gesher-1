@@ -404,6 +404,14 @@
       "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nDetails are in the log:\n⁨{1}⁩\n\nEvent: ⁨{2}⁩\n\nYou can start the application again. It starts from the beginning: anything that was not saved before it closed is lost and will not be restored.",
       "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nפרטים מופיעים בלוג:\n⁨{1}⁩\n\nמזהה אירוע: ⁨{2}⁩\n\nאפשר להפעיל את האפליקציה מחדש. היא תתחיל מההתחלה: כל מה שלא נשמר לפני שנסגרה אבד ולא ישוחזר."
     },
+    "app_crash_webview_device": {
+      "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nFor details, export the Gesher logs from the Control Center.",
+      "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nלפרטים נוספים אפשר לייצא את יומני גשר מלוח הבקרה."
+    },
+    "app_crash_webview_device_restart": {
+      "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nFor details, export the Gesher logs from the Control Center.\n\nYou can start the application again. It starts from the beginning: anything that was not saved before it closed is lost and will not be restored.",
+      "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nלפרטים נוספים אפשר לייצא את יומני גשר מלוח הבקרה.\n\nאפשר להפעיל את האפליקציה מחדש. היא תתחיל מההתחלה: כל מה שלא נשמר לפני שנסגרה אבד ולא ישוחזר."
+    },
     "app_crash_restart_button": {
       "en": "Restart app",
       "he": "הפעלה מחדש"
