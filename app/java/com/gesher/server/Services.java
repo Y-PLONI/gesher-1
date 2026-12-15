@@ -146,6 +146,9 @@ public final class Services {
                 return camera.installed(uid, kind, high, low, session, tag, am);
             })) {
                 SystemServer.log("The protected capture permission channel is unavailable");
+                // Also in logcat: without it camera, microphone and NFC sessions are refused.
+                android.util.Log.w("CapturePolicy",
+                        "The protected capture permission channel is unavailable");
             }
         }
         services.put("uri_grants", StandIn.of(android.app.IUriGrantsManager.class,

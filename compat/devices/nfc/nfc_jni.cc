@@ -114,7 +114,11 @@ jlong WindowsNfc_open(JNIEnv* env, jclass, jstring markings, jint flags, jintArr
         nfc::WinScardBackend(), nfc::ParseReaderMarkings(Utf8(env, markings)),
         static_cast<uint32_t>(flags));
   }
-  if (!session) ALOGI("nfc: reader mode not started: 0x%08X", static_cast<unsigned>(rc));
+  if (!session) {
+    const char* reason = nfc::DescribeRefusal(rc);
+    ALOGI("nfc: reader mode not started: 0x%08X%s%s%s", static_cast<unsigned>(rc),
+          reason ? " (" : "", reason ? reason : "", reason ? ")" : "");
+  }
   SetInt(env, status, rc);
   return reinterpret_cast<jlong>(session.release());
 }

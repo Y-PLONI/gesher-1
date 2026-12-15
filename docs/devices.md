@@ -558,6 +558,14 @@ connected. Its log says `nfc: the desktop host counts N NFC reader(s)`, or
 The `nfc-readers` file must be UTF-8 (or ASCII); a file the runtime cannot read (UTF-16,
 for example) marks no reader.
 
+The protected binderd keeps no readable log, so a refused session reaches the app's own
+log as a reason code, `nfc: reader mode not started: 0x80040A0n (reason)`
+(`compat/devices/nfc/nfc_refusal.h`): 01 the process did not authenticate, 02 not an
+isolated application, 03 a second session or 16 open, 04 no desktop media host, 05 the
+system server attached no capture policy channel, 06 that channel failed and was
+dropped, 07 the system server's policy refused (`ProtectedNfcPolicy` logs the failed
+condition in `system_server.logcat` under the tag `Nfc`), 08 the process is gone.
+
 **Tests.** `nfc_reader_test` (reader logic over a backend defined in the test),
 `nfc_broker_test` (sessions and the broker wire over a real Windows pipe),
 `desktop_media_host_test` (the production host refuses the NFC kind without the policy),

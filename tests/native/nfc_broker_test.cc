@@ -174,6 +174,7 @@ class FakeBackend final : public Backend {
 struct Policy {
   std::atomic<bool> live{true};
   std::atomic<bool> start{true};
+  std::atomic<int32_t> refusal{kAccessDenied};  // what a refused start answers
   std::atomic<bool> authorized{true};
   std::atomic<int> starts{0};
   std::atomic<int> checks{0};
@@ -182,9 +183,9 @@ struct Policy {
   BrokerPolicy Callbacks() {
     return BrokerPolicy{
         [this] { return live.load(); },
-        [this] {
+        [this]() -> int32_t {
           ++starts;
-          return start.load();
+          return start.load() ? kScardSuccess : refusal.load();
         },
         [this] {
           ++checks;
@@ -279,6 +280,37 @@ void Refused() {
   }
   Check(fake.Connects() == 0, "refused: no card connected without the policy");
   Check(policy.finishes == 1, "refused: the session is finished");
+
+  // The reason reaches the app as its own code.
+  Policy reasoned;
+  reasoned.start = false;
+  reasoned.refusal = kRefusedByPolicy;
+  {
+    Host host(fake, Marked(), reasoned, &app);
+    int32_t status = 0;
+    Check(!OpenBrokeredSession(app, kFlagNfcA, &status) && status == kRefusedByPolicy &&
+              IsRefusal(status) && DescribeRefusal(status) != nullptr,
+          "refused: the policy's reason code reaches the app");
+  }
+  Policy gone;
+  gone.live = false;
+  {
+    Host host(fake, Marked(), gone, &app);
+    int32_t status = 0;
+    Check(!OpenBrokeredSession(app, kFlagNfcA, &status) && status == kRefusedNotLive &&
+              gone.starts == 0,
+          "refused: a process that is not live gets its own code, without the policy");
+  }
+  Policy odd;
+  odd.start = false;
+  odd.refusal = 0x1234;  // not a failure: the host does not pass it on as one
+  {
+    Host host(fake, Marked(), odd, &app);
+    int32_t status = 0;
+    Check(!OpenBrokeredSession(app, kFlagNfcA, &status) && status == kAccessDenied,
+          "refused: an unexpected answer becomes E_ACCESSDENIED");
+  }
+  Check(fake.Connects() == 0, "refused: still no card connected");
 }
 
 void Malformed() {
