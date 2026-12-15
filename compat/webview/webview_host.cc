@@ -1977,13 +1977,45 @@ bool AddHandlers(const std::shared_ptr<Impl>& shared) {
                         COREWEBVIEW2_PROCESS_FAILED_KIND kind =
                             COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
                         args->get_ProcessFailedKind(&kind);
+                        // Why, when the runtime says (ICoreWebView2ProcessFailedEventArgs2):
+                        // its reason (COREWEBVIEW2_PROCESS_FAILED_REASON: crashed, terminated,
+                        // launch failed, out of memory...), the exit code (an NTSTATUS such as
+                        // 0xc0000022 when the sandbox denied it) and which process it was.
+                        std::wstring detail;
+                        Com<ICoreWebView2ProcessFailedEventArgs2> failed;
+                        if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2,
+                                                           reinterpret_cast<void**>(failed.Put()))) &&
+                            failed) {
+                          COREWEBVIEW2_PROCESS_FAILED_REASON reason =
+                              COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+                          int exit_code = 0;
+                          CoString description;
+                          if (SUCCEEDED(failed->get_Reason(&reason)))
+                            detail += L"reason=" + std::to_wstring(static_cast<int>(reason));
+                          if (SUCCEEDED(failed->get_ExitCode(&exit_code)))
+                            detail += (detail.empty() ? L"" : L" ") + std::wstring(L"exit=") +
+                                      Hex(static_cast<HRESULT>(exit_code));
+                          if (SUCCEEDED(failed->get_ProcessDescription(description.Put())) &&
+                              !description.str().empty())
+                            detail += (detail.empty() ? L"" : L" ") + std::wstring(L"process=") +
+                                      description.str();
+                        }
+                        // The browser process ended with this environment: a WebView created
+                        // from now on (the app's WebView recovering) needs a new environment,
+                        // as WebView2's own samples recreate it after a browser exit.
+                        if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED &&
+                            g_env_state == EnvState::kReady && impl->env.get() == g_env.get()) {
+                          g_env.Reset();
+                          g_env_state = EnvState::kNone;
+                          g_env_error = S_OK;
+                        }
                         impl->auth_ready = false;
                         impl->auth_setup_pending = false;
                         impl->listener->OnNetworkEvent(L"auth-unavailable", L"{\"reason\":\"process-failed\"}");
                         impl->network_capture = false;
                         impl->network_navigations.clear();
                         impl->listener->OnNetworkEvent(L"clear", L"{}");
-                        impl->Report(kProcessFailed, 0, static_cast<int32_t>(kind));
+                        impl->Report(kProcessFailed, 0, static_cast<int32_t>(kind), detail);
                         return S_OK;
                       })
           .get(),

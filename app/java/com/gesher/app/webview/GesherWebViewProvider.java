@@ -468,19 +468,96 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 }
             }
         }
-        float density = mContext.getResources().getDisplayMetrics().density;
-        mHost = WebView2Host.create(this, density > 0 ? density : 1, 0xffffffff);
-        if (mHost == null) {
+        if (!createHost()) {
             GesherWebView.log("no WebView2 for this WebView: " + WebView2Host.runtimeError());
-            return;
         }
-        mHost.setBridgeEndpoint(mBridgeEndpoint);
+    }
+
+    /** A new WebView2 for this WebView, set up as the app configured it; false without one. */
+    private boolean createHost() {
+        float density = mContext.getResources().getDisplayMetrics().density;
+        WebView2Host host = WebView2Host.create(this, density > 0 ? density : 1, 0xffffffff);
+        if (host == null) return false;
+        synchronized (mPagePorts) {
+            if (mDestroyed) {
+                host.destroy();
+                return false;
+            }
+            mHost = host;
+        }
+        host.setBridgeEndpoint(mBridgeEndpoint);
         applySettings();
         updateDocumentScript();
         // <input type=file>: WebChromeClient.onShowFileChooser, else a Windows file dialog.
-        mHost.listenDevTools("Page.fileChooserOpened");
-        mHost.callDevTools("Page.enable", "{}", 0);
-        mHost.callDevTools("Page.setInterceptFileChooserDialog", "{\"enabled\":true}", 0);
+        host.listenDevTools("Page.fileChooserOpened");
+        host.callDevTools("Page.enable", "{}", 0);
+        host.callDevTools("Page.setInterceptFileChooserDialog", "{\"enabled\":true}", 0);
+        return true;
+    }
+
+    // ---- Recovery from a failed WebView2 process ----
+
+    private final WebViewRecovery mRecovery = new WebViewRecovery();
+
+    /**
+     * WebView2's browser or renderer process ended and the app's
+     * WebViewClient.onRenderProcessGone did not handle it. Android would then end the
+     * app's process; Gesher keeps the app and gives this WebView a new WebView2 process
+     * (WebViewRecovery: a renderer exit reloads the page in a new renderer, a browser exit
+     * gives the WebView a new WebView2, the native side a new environment, and loads its
+     * last URL again; at most three times a minute). Every step is logged.
+     */
+    private void recoverFromProcessFailure(int kind) {
+        if (mDestroyed) return;
+        WebViewRecovery.Action action = mRecovery.next(kind, android.os.SystemClock.uptimeMillis());
+        switch (action) {
+            case UNSUPPORTED:
+                GesherWebView.log("WebView2 recovery: not attempted for failure kind " + kind);
+                return;
+            case DUPLICATE:
+                return;  // already recovering from this browser exit
+            case LIMITED:
+                GesherWebView.log("WebView2 recovery: not attempted, "
+                        + WebViewRecovery.MAX_PER_MINUTE
+                        + " recoveries in the last minute already; the WebView stays empty");
+                return;
+            default:
+                break;
+        }
+        String attempt = "WebView2 recovery " + mRecovery.recent() + "/"
+                + WebViewRecovery.MAX_PER_MINUTE + " this minute: ";
+        String url = mUrl;
+        if (action == WebViewRecovery.Action.RELOAD) {
+            WebView2Host host = mHost;
+            if (host == null) return;
+            GesherWebView.log(attempt + "reloading the page in a new renderer");
+            host.run(WebView2Host.RELOAD);
+            return;
+        }
+        WebView2Host old;
+        synchronized (mPagePorts) {
+            if (mDestroyed) return;
+            old = mHost;
+            mHost = null;
+        }
+        // The page and its ports are gone with the process; the app's interfaces,
+        // settings, scripts, clients and auth bridge stay and move to the new host.
+        retirePagePorts();
+        mGeolocation.pageGone();
+        stopFileOriginCors(old);
+        mNetworkErrors.clear();
+        mNavigationGeneration.incrementAndGet();
+        if (old != null) old.retire();
+        mLastDocumentScript = null;
+        mDarkening.reset();
+        mPlacedOnce = false;
+        if (!createHost()) {
+            GesherWebView.log(attempt + "no new WebView2: " + WebView2Host.runtimeError());
+            return;
+        }
+        GesherWebView.log(attempt + "a new WebView2" + (url != null ? ", loading the last page again" : ""));
+        updateBounds();
+        if (url != null) loadUrl(url);
     }
 
     private void settingsChanged() {
@@ -2753,8 +2830,11 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                         return WebView.RENDERER_PRIORITY_IMPORTANT;
                     }
                 });
+                // a: the reason, exit code and process description, when the runtime gives them.
                 GesherWebView.log("WebView2's process failed (kind " + arg + ")"
+                        + (a != null && !a.isEmpty() ? " [" + a + "]" : "")
                         + (handled ? "" : "; the app did not handle it"));
+                if (!handled) recoverFromProcessFailure(arg);
                 break;
             }
             case WebView2Host.EVENT_NEW_WINDOW:

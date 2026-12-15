@@ -553,6 +553,21 @@ same (`Check: not WebView2Installed`, `DownloadTemporaryFile` of the
 bootstrapper, `/silent /install`, per user without elevation). Without a
 runtime, WebViews stay empty and gesher-app logs why; apps do not crash.
 
+**A failed WebView2 process.** `ProcessFailed` reaches the app as
+`WebViewClient.onRenderProcessGone`. When the app does not handle it (returns false), Android
+would end the app's process; Gesher keeps the app and recovers the WebView instead
+(`WebViewRecovery`, `GesherWebViewProvider.recoverFromProcessFailure`): a renderer exit
+reloads the page in a new renderer; a browser exit retires the WebView's host (its later
+callbacks, its destruction included, no longer reach the WebView), the native side drops
+the dead environment, and a new WebView2 is created with the app's settings, interfaces
+and scripts and loads the last URL again. At most three recoveries a minute; other failure
+kinds (an unresponsive renderer, a frame's or a utility process) are only logged. The log
+line names the failure kind and, where the runtime gives them
+(`ICoreWebView2ProcessFailedEventArgs2`), its reason, exit code and process, for example
+`WebView2's process failed (kind 0) [reason=3 exit=0xc0000005 process=...]; the app did not
+handle it`, then `WebView2 recovery 1/3 this minute: a new WebView2, loading the last page
+again`. Page state (JavaScript variables, a form being filled) is lost, as after a reload.
+
 The user data folder is the app's `app_webview` directory (as Android's
 WebView), under the package's data directory, so each app has its own
 cookies, cache and storage. A process that calls
