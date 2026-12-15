@@ -543,10 +543,20 @@ asks the system server (`ProtectedNfcPolicy`: the current installation, `android
 the top resumed activity in the foreground Windows process) before the session starts and
 while it lasts. The PC/SC work runs in the closed desktop-user media host
 (`desktop_media_host.cc`, kind 8), with the markings the authority read from the desktop
-resources snapshot; on a developer device binderd, the desktop user's own process, serves
-it with `GESHER_NFC_READERS`. A refusal ends the session and releases the card. Only
-reader-mode operations cross the pipe: no reader name, `SCardControl`, class FF APDU or
-PC/SC handle.
+resources snapshot. binderd itself links no Smart Card code. A refusal ends the session
+and releases the card. Only reader-mode operations cross the pipe: no reader name,
+`SCardControl`, class FF APDU or PC/SC handle.
+
+The private system server runs under the protected runtime's service identity, which the
+Smart Card service refuses (`SCardEstablishContext`: `ERROR_ACCESS_DENIED`). For
+`android.hardware.nfc` it therefore asks the same desktop-user host, through binderd
+(`binder_endpoint::OpenNfcReaderQuery`, the system-server role only), how many readers the
+user's markings count as NFC: only that number (at most 64) comes back, and no card is
+connected. Its log says `nfc: the desktop host counts N NFC reader(s)`, or
+`nfc: the desktop host did not count NFC readers: 0x...` when the host did not answer
+(no feature then). An application process never asks the Smart Card service itself.
+The `nfc-readers` file must be UTF-8 (or ASCII); a file the runtime cannot read (UTF-16,
+for example) marks no reader.
 
 **Tests.** `nfc_reader_test` (reader logic over a backend defined in the test),
 `nfc_broker_test` (sessions and the broker wire over a real Windows pipe),

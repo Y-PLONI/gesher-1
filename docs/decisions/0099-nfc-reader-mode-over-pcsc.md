@@ -210,12 +210,22 @@ this must not be widened).
   beside `camera-rear`), so neither the app nor the broker names a reader. The host
   (`ServeBrokeredNfc`, `brokered_nfc.cc`) asks the policy before every command and every
   50 ms while idle; a refusal ends the session and the card is released (reset when held
-  exclusively). On a developer device binderd, the desktop user's own process, serves the
-  session itself with `GESHER_NFC_READERS`. In system_server `ProtectedNfcPolicy` allows a
+  exclusively). binderd links no Smart Card code (its imports are a fixed, reviewed set), so
+  without the protected desktop host the session is refused. In system_server `ProtectedNfcPolicy` allows a
   session for the uid's current installation while it holds `android.permission.NFC` and
   the top resumed activity (`topResumedUid`) in the foreground Windows process
   (`ownsForegroundProcess`). The cohost permission host routes non-microphone kinds to the
   camera policy, which refuses the NFC kinds: NFC is unavailable there.
+- **The system server's feature (revised 2026-12-15 after the installed protected runtime
+  logged `nfc: listing PC/SC readers failed: 0x00000005`).** The private system server's
+  service identity may not use the Smart Card service, so it no longer lists readers
+  itself: `binder_endpoint::OpenNfcReaderQuery` sends `kNfc` with the info flag, binderd
+  accepts that only from the system-server role and relays it to the host as `Kind::kNfc`
+  with `info_only`, and the host answers `ServeBrokeredReaderCount`: the number of readers
+  the user's markings count as NFC (at most 64), nothing else, connecting no card.
+  `WindowsNfc.readerCount` takes that count in the private system server, asks winscard in
+  the desktop user's own processes, and answers -1 (unknown) in an application process,
+  which never calls PC/SC.
 
 ### Framework surface (phase 2)
 
