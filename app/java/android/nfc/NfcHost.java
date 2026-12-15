@@ -342,6 +342,8 @@ public final class NfcHost {
         final long generation;
         private volatile boolean mStopped;
         private Thread mThread;
+        // The last failure logged: a retry every second logs a status only when it changes.
+        private int mLogged = SUCCESS;
         private Session mSession;  // guarded by this
 
         Poller(Activity activity, int flags, int presenceMs) {
@@ -384,7 +386,7 @@ public final class NfcHost {
                     session = null;
                 }
                 if (session == null) {
-                    Log.i(TAG, "Reader mode not started: 0x" + Integer.toHexString(status[0]));
+                    logOnce("Reader mode not started", status[0]);
                     if (!pause(RETRY_MS)) return;
                     continue;
                 }
@@ -413,9 +415,10 @@ public final class NfcHost {
                 if (rc != SUCCESS) {
                     // The broker refused or went away, or the Smart Card service stopped:
                     // start a new session later, if this activity still wants tags.
-                    Log.i(TAG, "Reader mode interrupted: 0x" + Integer.toHexString(rc));
+                    logOnce("Reader mode interrupted", rc);
                     return;
                 }
+                mLogged = SUCCESS;
                 long serial = found[0];
                 int type = (int) found[1];
                 byte[] historical = type == CARD_ISO_DEP ? (byte[]) bytes[1] : null;
@@ -487,6 +490,12 @@ public final class NfcHost {
                 return null;
             }
             return session.transceive(serial, command, status);
+        }
+
+        private void logOnce(String what, int status) {
+            if (status == mLogged) return;
+            mLogged = status;
+            Log.i(TAG, what + ": 0x" + Integer.toHexString(status));
         }
 
         private boolean pause(int ms) {

@@ -19,12 +19,19 @@ import java.util.UUID;
  * resumed activity in the foreground Windows process, as Android's NFC service polls only
  * for the resumed activity that enabled reader mode. A refused check ends the session; the
  * desktop host then releases the card.
+ *
+ * <p>Each refusal is logged with the condition that failed, the uid and the pids involved,
+ * once per condition and uid a minute (reader mode asks again every second); nothing about
+ * a card is known here.
  */
 final class ProtectedNfcPolicy {
+    private static final long LOG_INTERVAL_MS = 60_000;
+
     private final PackageManagerService mPm;
     private final ActivityTaskManagerService mAtm;
-    // Only the private capture server thread reads and writes these sessions.
+    // Only the private capture server thread reads and writes these.
     private final Map<Long, ApkPackage> mSessions = new HashMap<>();
+    private final Map<String, Long> mLogged = new HashMap<>();
 
     ProtectedNfcPolicy(PackageManagerService pm, ActivityTaskManagerService atm) {
         mPm = pm;
@@ -39,19 +46,31 @@ final class ProtectedNfcPolicy {
 
     boolean allowed(int uid, int kind, long high, long low, long session) {
         if (kind == Zygote.CapturePolicy.NFC_START) {
-            if (session == 0 || mSessions.containsKey(session)) return false;
+            if (session == 0 || mSessions.containsKey(session)) {
+                return refuse(uid, "start: the session id is missing or already in use");
+            }
             String installation = new UUID(high, low).toString();
             for (ApkPackage pkg : mPm.packages()) {
                 if (pkg.uid() != uid || !installation.equals(pkg.enabledStateOwner())) continue;
-                if (!current(pkg, uid)) return false;
+                String failed = failedCondition(pkg, uid);
+                if (failed != null) return refuse(uid, "start: " + failed);
                 mSessions.put(session, pkg);
+                note(uid, "start: allowed for " + pkg.packageName);
                 return true;
             }
-            return false;
+            return refuse(uid, "start: no current installation " + installation + " with this uid");
         }
         ApkPackage pkg = mSessions.get(session);
-        if (pkg == null || pkg.uid() != uid) return false;
-        if (kind == Zygote.CapturePolicy.NFC_CHECK && current(pkg, uid)) return true;
+        if (pkg == null || pkg.uid() != uid) {
+            return kind == Zygote.CapturePolicy.NFC_FINISH ? false
+                    : refuse(uid, "check: no such session for this uid");
+        }
+        if (kind == Zygote.CapturePolicy.NFC_CHECK) {
+            String failed = failedCondition(pkg, uid);
+            if (failed == null) return true;
+            mSessions.remove(session);
+            return refuse(uid, "check: " + failed);
+        }
         mSessions.remove(session);
         return kind == Zygote.CapturePolicy.NFC_FINISH;
     }
@@ -61,11 +80,36 @@ final class ProtectedNfcPolicy {
         mSessions.clear();
     }
 
-    private boolean current(ApkPackage pkg, int uid) {
-        return mPm.get(pkg.packageName) == pkg && !mPm.isRemovalPending(pkg.packageName)
-                && mPm.checkUidPermission(Manifest.permission.NFC, uid)
-                        == PackageManager.PERMISSION_GRANTED
-                && mAtm.topResumedUid() == uid
-                && mAtm.ownsForegroundProcess(uid, WindowsHost.foregroundProcess());
+    /** The first condition {@code pkg} fails for reader mode now, or null. */
+    private String failedCondition(ApkPackage pkg, int uid) {
+        if (mPm.get(pkg.packageName) != pkg) return "the package is no longer the installed one";
+        if (mPm.isRemovalPending(pkg.packageName)) return "the package is being removed";
+        if (mPm.checkUidPermission(Manifest.permission.NFC, uid)
+                != PackageManager.PERMISSION_GRANTED) {
+            return "android.permission.NFC is not granted (declared in the manifest?)";
+        }
+        int top = mAtm.topResumedUid();
+        if (top != uid) return "not the top resumed activity (top uid " + top + ")";
+        long[] foreground = WindowsHost.foregroundProcess();
+        if (!mAtm.ownsForegroundProcess(uid, foreground)) {
+            return "the foreground Windows window is not this app's process (foreground pid "
+                    + (foreground != null && foreground.length > 0 ? foreground[0] : -1) + ")";
+        }
+        return null;
+    }
+
+    private boolean refuse(int uid, String reason) {
+        note(uid, "refused: " + reason);
+        return false;
+    }
+
+    private void note(int uid, String message) {
+        String key = uid + " " + message;
+        long now = android.os.SystemClock.elapsedRealtime();
+        Long last = mLogged.get(key);
+        if (last != null && now - last < LOG_INTERVAL_MS) return;
+        if (mLogged.size() > 256) mLogged.clear();
+        mLogged.put(key, now);
+        SystemServer.log("Nfc: uid " + uid + " " + message);
     }
 }
