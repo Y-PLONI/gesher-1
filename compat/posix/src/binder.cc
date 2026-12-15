@@ -995,8 +995,8 @@ HANDLE binder_endpoint::OpenAudioRender(const std::u16string& label) {
   return connected;
 }
 
-static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
-  if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
+// One request on a fresh record connection; the caller decides who may ask.
+static HANDLE ConnectRecordRequest(uint32_t op, bool info_only) {
   const std::wstring name = RecordPipeName();
   if (name.empty()) return INVALID_HANDLE_VALUE;
   RecordPipe pipe{ConnectPipe(name)};
@@ -1010,6 +1010,11 @@ static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
   const HANDLE connected = pipe.handle;
   pipe.handle = INVALID_HANDLE_VALUE;
   return connected;
+}
+
+static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
+  if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(op, info_only);
 }
 
 bool binder_endpoint::AttachCapturePolicy(HANDLE source_pipe) {
@@ -1035,8 +1040,16 @@ HANDLE binder_endpoint::OpenCamera(bool info_only) {
   return OpenRecordDevice(wire::kCamera, info_only);
 }
 
+bool binder_endpoint::UsesBrokeredNfcSessions() {
+  // A developer device's guests carry a Startup record (IsGuest); installed
+  // private applications have the authority's sealed bootstrap instead, which
+  // IsGuest() does not see. Neither may use the Smart Card service itself.
+  return Current().IsGuest() || IsInstalledApplication();
+}
+
 HANDLE binder_endpoint::OpenNfc() {
-  return OpenRecordDevice(wire::kNfc, false);
+  if (!UsesBrokeredNfcSessions()) return INVALID_HANDLE_VALUE;
+  return ConnectRecordRequest(wire::kNfc, false);
 }
 
 bool binder_endpoint::UsesBrokeredNfcReaders() {
@@ -1045,19 +1058,8 @@ bool binder_endpoint::UsesBrokeredNfcReaders() {
 
 HANDLE binder_endpoint::OpenNfcReaderQuery() {
   if (!UsesBrokeredNfcReaders()) return INVALID_HANDLE_VALUE;
-  const std::wstring name = RecordPipeName();
-  if (name.empty()) return INVALID_HANDLE_VALUE;
-  RecordPipe pipe{ConnectPipe(name)};
-  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
-  if (pipe.handle == INVALID_HANDLE_VALUE ||
-      !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return INVALID_HANDLE_VALUE;
   // kNfc with the info flag: the reader count, not a session.
-  uint32_t request[] = {4 * sizeof(uint32_t), wire::kNfc, wire::kMagic, wire::kVersion, 1};
-  if (!binder_bootstrap::Transfer(pipe.handle, request, sizeof(request), true,
-                                  GetTickCount64() + 5000)) return INVALID_HANDLE_VALUE;
-  const HANDLE connected = pipe.handle;
-  pipe.handle = INVALID_HANDLE_VALUE;
-  return connected;
+  return ConnectRecordRequest(wire::kNfc, true);
 }
 
 HANDLE binder_endpoint::OpenDropWorker() {
