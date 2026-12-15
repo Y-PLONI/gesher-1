@@ -153,6 +153,44 @@ foreach ($comTest in 'webview_owned_stream_test', 'webview_document_script_test'
   }
 }
 
+# The production Host against real WebView2 process failures: Page.crash must
+# give the renderer's kProcessFailed, Browser.crash the browser's, with explicit
+# recreation and the hidden cookie service host replaced afterwards. Isolated
+# user-data folder. Run once, not through Check: its retry must not hide a
+# failure. A missing executable, a timeout, a nonzero exit or a missing
+# milestone fails.
+$processFailureExe = "$Dir/webview_process_failure_test.exe"
+if (-not (Test-Path -LiteralPath $processFailureExe -PathType Leaf)) {
+  Write-Host 'FAIL  webview2: webview_process_failure_test.exe is missing'
+  $script:failed++
+} else {
+  $processFailureLog = Join-Path $env:RUNNER_TEMP 'webview-process-failure.log'
+  $processFailure = Start-Process $processFailureExe `
+    -ArgumentList ('"{0}"' -f (Join-Path $env:RUNNER_TEMP 'webview-process-failure')) `
+    -NoNewWindow -PassThru -RedirectStandardOutput $processFailureLog -RedirectStandardError "$processFailureLog.err"
+  $processFailureDone = $processFailure.WaitForExit(300000)
+  if (-not $processFailureDone) { $processFailure.Kill($true); $processFailure.WaitForExit() }
+  $processFailureOut = (Get-Content -Raw $processFailureLog -ErrorAction SilentlyContinue) + (Get-Content -Raw "$processFailureLog.err" -ErrorAction SilentlyContinue)
+  $processFailureMissing = @(
+    'Page.crash produced the actual renderer kProcessFailed (kind 1)',
+    'Browser.crash produced the actual browser kProcessFailed (kind 0)',
+    'a global cookie operation replaced the dead hidden service host and works',
+    'every host destroyed and the WebView thread joined (ShutdownIdle 1)') |
+    Where-Object { -not "$processFailureOut".Contains($_) }
+  if (-not $processFailureDone) {
+    Write-Host 'FAIL  webview2: webview_process_failure_test.exe timed out'
+    Write-Host $processFailureOut
+    $script:failed++
+  } elseif ($processFailure.ExitCode -ne 0 -or $processFailureMissing) {
+    Write-Host "FAIL  webview2: webview_process_failure_test.exe exit $($processFailure.ExitCode); missing: $($processFailureMissing -join ', ')"
+    Write-Host $processFailureOut
+    $script:failed++
+  } else {
+    "$processFailureOut" -split "`n" | Where-Object { $_ -match '^(PASS|INFO)' } | ForEach-Object { Write-Host $_.TrimEnd() }
+    Write-Host 'PASS  webview2: real renderer and browser process failures'
+  }
+}
+
 # --- 1. The probe -------------------------------------------------------------
 if (-not $WebView2Version) {
   Write-Host 'FAIL  webview2: no WebView2 Runtime on this machine'

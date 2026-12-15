@@ -47,3 +47,14 @@ endforeach()
 
 # What the probe job ships next to the dll variant.
 configure_file(${WEBVIEW2_LOADER_DLL} ${CMAKE_BINARY_DIR}/WebView2Loader.dll COPYONLY)
+
+# The production Host against the installed runtime's real process failures
+# (tests/native/webview_process_failure_test.cc): static loader, like dalvikvm.
+add_executable(webview_process_failure_test
+  ${CMAKE_CURRENT_LIST_DIR}/../../tests/native/webview_process_failure_test.cc
+  ${_wv}/webview_host.cc ${_wv}/webview2_loader.cc ${_wv}/msvc_shims.cc)
+target_include_directories(webview_process_failure_test PRIVATE ${_wv})
+target_include_directories(webview_process_failure_test SYSTEM PRIVATE ${WEBVIEW2_INCLUDE_DIRS})
+target_compile_options(webview_process_failure_test PRIVATE -Wall -Werror -Wno-unused-parameter)
+target_compile_definitions(webview_process_failure_test PRIVATE GESHER_WEBVIEW2_STATIC)
+target_link_libraries(webview_process_failure_test PRIVATE ${_libs} ${WEBVIEW2_STATIC_LIB})

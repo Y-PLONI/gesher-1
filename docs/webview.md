@@ -628,6 +628,18 @@ drawing in a window that is covered or off the desktop;
   WIC; `PrintWindow(PW_RENDERFULLCONTENT)` of the window showing the WebView
   at its bounds over the window's own red; a page served from
   `https://gesher-file.example/` by a deferred `WebResourceRequested`.
+- **Process failures** (`tests/native/webview_process_failure_test.cc`, built
+  by `probes/webview` as `webview_process_failure_test.exe`; run by
+  webview.yml's probe job and `37-webview.ps1`, on the installed runtime, with
+  an isolated user-data folder and no mocks): the production `Host` loads local
+  HTML and runs JavaScript, then DevTools `Page.crash` must give its renderer
+  `kProcessFailed` (kind 1) and `Browser.crash` its browser `kProcessFailed`
+  (kind 0). The test destroys and recreates hosts itself, as an app that handled
+  the failure does (Gesher replays nothing), a new host after the browser's
+  death must be ready and run JavaScript with no `ShutdownIdle` in between, and a
+  cookie operation must replace the primed hidden service host. The process
+  events are the assertions (the crash commands may not complete); a missing
+  runtime, an unsupported command or a missing event fails.
 - **webapp.apk** (`tests/apps/webapp`, built by webview.yml from the
   framework job's artifacts; `tests/windows/tracks/37-webview.ps1`), in a
   single process and on the Gesher device: see the script's header and

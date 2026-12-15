@@ -17,6 +17,7 @@ on:
     paths:
       - 'compat/webview/**'
       - 'probes/webview/**'
+      - 'tests/native/webview_process_failure_test.cc'
       - 'cmake/webview2_sdk.cmake'
       - '.github/workflows/webview.yml'
   workflow_dispatch:
@@ -259,6 +260,22 @@ jobs:
             if ($p.ExitCode -ne 0) { Write-Host "FAIL  $exe exit $($p.ExitCode)"; $code = 1 }
           }
           exit $code
+
+      # Real process failures of the production Host on the installed runtime:
+      # a missing executable, a timeout or any failed check fails the job.
+      - name: Real WebView2 process failures
+        shell: pwsh
+        run: |
+          $exe = 'dist/webview_process_failure_test.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'webview_process_failure_test.exe is missing' }
+          $data = Join-Path $env:RUNNER_TEMP 'webview-process-failure'
+          $p = Start-Process $exe -ArgumentList "`"$data`"" -NoNewWindow -PassThru `
+            -RedirectStandardOutput webview_process_failure.log -RedirectStandardError webview_process_failure.err
+          $done = $p.WaitForExit(300000)
+          if (-not $done) { $p.Kill($true); $p.WaitForExit() }
+          Get-Content webview_process_failure.log, webview_process_failure.err -ErrorAction SilentlyContinue | Out-Host
+          if (-not $done) { throw 'webview_process_failure_test timed out' }
+          if ($p.ExitCode -ne 0) { throw "webview_process_failure_test failed: $($p.ExitCode)" }
 
       - name: Native WebView COM gates
         shell: pwsh
