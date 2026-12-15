@@ -554,19 +554,25 @@ bootstrapper, `/silent /install`, per user without elevation). Without a
 runtime, WebViews stay empty and gesher-app logs why; apps do not crash.
 
 **A failed WebView2 process.** `ProcessFailed` reaches the app as
-`WebViewClient.onRenderProcessGone`. When the app does not handle it (returns false), Android
-would end the app's process; Gesher keeps the app and recovers the WebView instead
-(`WebViewRecovery`, `GesherWebViewProvider.recoverFromProcessFailure`): a renderer exit
-reloads the page in a new renderer; a browser exit retires the WebView's host (its later
-callbacks, its destruction included, no longer reach the WebView), the native side drops
-the dead environment, and a new WebView2 is created with the app's settings, interfaces
-and scripts and loads the last URL again. At most three recoveries a minute; other failure
-kinds (an unresponsive renderer, a frame's or a utility process) are only logged. The log
-line names the failure kind and, where the runtime gives them
-(`ICoreWebView2ProcessFailedEventArgs2`), its reason, exit code and process, for example
-`WebView2's process failed (kind 0) [reason=3 exit=0xc0000005 process=...]; the app did not
-handle it`, then `WebView2 recovery 1/3 this minute: a new WebView2, loading the last page
-again`. Page state (JavaScript variables, a form being filled) is lost, as after a reload.
+`WebViewClient.onRenderProcessGone` (`didCrash()` true). The log line names the
+failure kind and, where the runtime gives them
+(`ICoreWebView2ProcessFailedEventArgs2`), its reason, exit code and process, for
+example `WebView2's process failed (kind 0) [reason=3 exit=0xc0000005
+process=...]; the app did not handle it`. After a browser process exit the
+native side drops the dead shared environment, and the hidden host that answers
+`CookieManager`/`WebStorage` calls without a live WebView is replaced on its
+next use, so an app that handles the failure (returns true) and creates a new
+WebView gets a working one. When the app does not handle a browser exit (kind 0)
+or a renderer exit (kind 1), Android ends the app's process; Gesher throws
+`WebViewProcessFailure` on the WebView's Looper, so the process ends through
+its ordinary uncaught-failure path (exit 1). Other kinds (an unresponsive
+renderer, a frame's, utility or GPU process) are only logged. Gesher does not
+reload the page, recreate the WebView or replay a request. The desktop crash
+notice may offer to start the whole app again, only after the user explicitly
+agrees and only as a new launch (maintainer decision,
+[app-crash-notices.md](app-crash-notices.md)). A WebView on a Looper other than
+the main thread's ends only that thread: Gesher's default uncaught-exception
+handler logs the failure but, unlike Android's, does not end the process.
 
 The user data folder is the app's `app_webview` directory (as Android's
 WebView), under the package's data directory, so each app has its own

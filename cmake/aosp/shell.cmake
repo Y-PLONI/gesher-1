@@ -29,7 +29,9 @@ add_executable(gesher-launch WIN32 ${CMAKE_SOURCE_DIR}/compat/shell/gesher_launc
   ${CMAKE_CURRENT_BINARY_DIR}/gesher_launch_icon.obj)
 target_compile_options(gesher-launch PRIVATE -Wall -Wextra -Werror -municode)
 target_link_options(gesher-launch PRIVATE -municode)
-target_link_libraries(gesher-launch PRIVATE user32 gdi32 shell32 ole32 advapi32 bcrypt)
+# userenv: CreateEnvironmentBlock, the desktop user's own environment for a
+# crashed app's consented restart (compat/shell/app_crash_restart.h).
+target_link_libraries(gesher-launch PRIVATE user32 gdi32 shell32 ole32 advapi32 bcrypt userenv)
 add_executable(desktop_shortcut_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/desktop_shortcut_test.cc
   ${CMAKE_SOURCE_DIR}/compat/shell/shell_win32.cc)

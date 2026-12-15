@@ -99,21 +99,6 @@ public final class WebViewDarkeningTest {
         check(theme.pending(AUTO).parameters.contains("false"), "delayed darkening drains light theme disable");
         theme.settle();
         check(theme.renderer.get(MEDIA).contains("\"light\"") && theme.renderer.get(AUTO).contains("false"), "final theme and renderer agree");
-        // A new WebView2 after a failed process has no renderer state: reset sends the
-        // same values again instead of coalescing them away.
-        Endpoint recovered = new Endpoint();
-        recovered.policy.apply(false, 36, true);
-        recovered.settle();
-        int applied = recovered.calls.size();
-        recovered.policy.apply(false, 36, true);
-        check(recovered.calls.size() == applied, "unchanged values coalesced before the reset");
-        recovered.renderer.clear();  // the new renderer
-        recovered.policy.reset();
-        recovered.policy.apply(false, 36, true);
-        check(recovered.calls.size() == applied + 2, "reset applies media and darkening again");
-        recovered.settle();
-        check(recovered.renderer.get(MEDIA).contains("\"dark\"") && recovered.renderer.get(AUTO).contains("true"),
-                "the new renderer has the app's state");
         System.out.println("WebViewDarkeningTest all passed: " + checks);
     }
 }

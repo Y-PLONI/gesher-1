@@ -396,6 +396,26 @@
       "en": "The application ⁨{0}⁩ closed after a class, method or native library could not be linked.\n\nThis may require a compatibility fix. Include the log when reporting the problem:\n⁨{1}⁩\n\nEvent: ⁨{2}⁩",
       "he": "האפליקציה ⁨{0}⁩ נסגרה לאחר שלא ניתן היה לקשר מחלקה, מתודה או ספרייה מקומית.\n\nייתכן שנדרש תיקון תאימות. צרף את הלוג לדיווח על התקלה:\n⁨{1}⁩\n\nמזהה אירוע: ⁨{2}⁩"
     },
+    "app_crash_webview": {
+      "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nDetails are in the log:\n⁨{1}⁩\n\nEvent: ⁨{2}⁩",
+      "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nפרטים מופיעים בלוג:\n⁨{1}⁩\n\nמזהה אירוע: ⁨{2}⁩"
+    },
+    "app_crash_webview_restart": {
+      "en": "The application ⁨{0}⁩ closed because its web content process (Microsoft Edge WebView2) stopped and the application did not handle it.\n\nDetails are in the log:\n⁨{1}⁩\n\nEvent: ⁨{2}⁩\n\nYou can start the application again. It starts from the beginning: anything that was not saved before it closed is lost and will not be restored.",
+      "he": "האפליקציה ⁨{0}⁩ נסגרה כי תהליך תוכן האינטרנט שלה (Microsoft Edge WebView2) הפסיק לפעול והאפליקציה לא טיפלה בכך.\n\nפרטים מופיעים בלוג:\n⁨{1}⁩\n\nמזהה אירוע: ⁨{2}⁩\n\nאפשר להפעיל את האפליקציה מחדש. היא תתחיל מההתחלה: כל מה שלא נשמר לפני שנסגרה אבד ולא ישוחזר."
+    },
+    "app_crash_restart_button": {
+      "en": "Restart app",
+      "he": "הפעלה מחדש"
+    },
+    "app_crash_close_button": {
+      "en": "Close",
+      "he": "סגירה"
+    },
+    "app_crash_restart_timeout": {
+      "en": "The application ⁨{0}⁩ did not finish closing, so it was not restarted. Open it again from the Start menu when it has closed.",
+      "he": "האפליקציה ⁨{0}⁩ לא סיימה להיסגר ולכן לא הופעלה מחדש. אפשר לפתוח אותה שוב מתפריט התחל לאחר שתיסגר."
+    },
     "launch_failed": {
       "en": "The Android application could not be opened.\n\n{0}",
       "he": "לא ניתן לפתוח את יישום ה־Android.\n\n{0}"

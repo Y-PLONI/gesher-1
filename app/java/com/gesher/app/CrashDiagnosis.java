@@ -11,6 +11,9 @@ public final class CrashDiagnosis {
         String fallback = "generic";
         // Bound even malformed/cyclic cause chains supplied by application code.
         for (int i = 0; failure != null && i < 32; i++, failure = failure.getCause()) {
+            // Gesher's own type for an unhandled WebView2 browser/renderer exit (never a
+            // message text): the notice that may offer a consented restart of the app.
+            if (failure instanceof com.gesher.app.webview.WebViewProcessFailure) return "webview";
             String message = failure.getMessage();
             if (failure instanceof NullPointerException && message != null
                     && message.startsWith("Attempt to invoke virtual method '")

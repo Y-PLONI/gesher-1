@@ -22,7 +22,8 @@ static void Check(const char* label, const std::wstring& input,
 int main() {
   for (const auto lang : {GESHER_UI_EN, GESHER_UI_HE}) {
     for (const char* key : {"app_crash_generic", "app_crash_bluetooth",
-                            "app_crash_security", "app_crash_compatibility"}) {
+                            "app_crash_security", "app_crash_compatibility",
+                            "app_crash_webview", "app_crash_webview_restart"}) {
       const std::wstring report = L"C:\\\u05ea\u05d9\u05e7\u05d9\u05d4\\app{0}.log";
       const std::wstring formatted = GesherFormatAppCrashText(
           GesherUiText(lang, key), L"fixture.pkg{1}", report.c_str(), L"event{0}");

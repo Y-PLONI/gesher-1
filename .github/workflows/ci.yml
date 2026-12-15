@@ -319,6 +319,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Launch failure text test compilation failed' }
           & .\launch-failure-text-test.exe
           if ($LASTEXITCODE -ne 0) { throw 'Launch failure paragraph direction checks failed' }
+      - name: Crash notice restart checks with real processes and environment blocks
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++17 /EHsc /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX tests/native/app_crash_restart_test.cc /Fe:app-crash-restart-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Crash notice restart test compilation failed' }
+          & .\app-crash-restart-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Crash notice restart checks failed' }
       - name: APK information file parsing for the install confirmation
         if: ${{ !cancelled() }}
         shell: pwsh

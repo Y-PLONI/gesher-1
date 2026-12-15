@@ -32,12 +32,6 @@ final class WebViewDarkening {
         mDarkening.set(enabled);
     }
 
-    /** A new WebView2 (after a failed process) has none of the renderer state applied. */
-    void reset() {
-        mMedia.applied = null;
-        mDarkening.applied = null;
-    }
-
     /** CDP can process overlapping calls out of order: one outstanding call per control. */
     private final class Control {
         final String method;

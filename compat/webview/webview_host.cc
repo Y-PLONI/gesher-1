@@ -542,6 +542,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
   bool failed = false;
   bool destroyed = false;
   bool closing = false;
+  // Its browser process exited (ProcessFailed): its CoreWebView2 no longer works.
+  bool browser_exited = false;
   std::vector<std::function<void(Impl*)>> pending;  // until ready
 
   Settings settings;
@@ -2000,14 +2002,17 @@ bool AddHandlers(const std::shared_ptr<Impl>& shared) {
                             detail += (detail.empty() ? L"" : L" ") + std::wstring(L"process=") +
                                       description.str();
                         }
-                        // The browser process ended with this environment: a WebView created
-                        // from now on (the app's WebView recovering) needs a new environment,
-                        // as WebView2's own samples recreate it after a browser exit.
-                        if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED &&
-                            g_env_state == EnvState::kReady && impl->env.get() == g_env.get()) {
-                          g_env.Reset();
-                          g_env_state = EnvState::kNone;
-                          g_env_error = S_OK;
+                        // The browser process ended with this environment: a WebView the app
+                        // creates from now on (after handling onRenderProcessGone) needs a
+                        // new environment, as WebView2's own samples recreate it after a
+                        // browser exit. Gesher itself recreates no WebView of the app's.
+                        if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+                          impl->browser_exited = true;
+                          if (g_env_state == EnvState::kReady && impl->env.get() == g_env.get()) {
+                            g_env.Reset();
+                            g_env_state = EnvState::kNone;
+                            g_env_error = S_OK;
+                          }
                         }
                         impl->auth_ready = false;
                         impl->auth_setup_pending = false;
@@ -2588,11 +2593,23 @@ void Start(const std::shared_ptr<Impl>& impl) {
 // Calls fn with a CoreWebView2 of the process (a WebView's, or the hidden
 // service host's), or null when WebView2 is unavailable. The WebView thread.
 void WithCoreWebView(std::function<void(ICoreWebView2*)> fn) {
+  // Not a WebView whose browser process exited (one the app keeps after handling it).
   for (Impl* impl : g_live) {
-    if (impl->ready && impl->webview) {
+    if (impl->ready && impl->webview && !impl->browser_exited) {
       fn(impl->webview.get());
       return;
     }
+  }
+  // The hidden host's browser process exited too: retire it as TryShutdown does
+  // (here, outside its own ProcessFailed callback), so that a new one is created
+  // in a new environment instead of answering cookie and storage calls dead.
+  if (g_service && g_service->browser_exited && (g_service->ready || g_service->failed) &&
+      g_service->bridge_acknowledgments.empty()) {
+    g_service->closing = true;
+    g_service->bridge_guarded = false;
+    CancelBridgeRequests(g_service.get());
+    FinishDestroy(g_service);
+    g_service.reset();
   }
   if (!g_service) {
     g_service = std::make_shared<Impl>();

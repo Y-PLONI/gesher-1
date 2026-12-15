@@ -14,6 +14,9 @@ import java.util.Collections;
 public final class AppCrash {
     private AppCrash() {}
 
+    /** gesher-launch's grammar for a restartable package (app_crash_restart.h). */
+    private static final String PACKAGE_NAME = "[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+";
+
     public static void report(Throwable failure) {
         try {
             if ("0".equals(System.getenv("GESHER_CRASH_DIALOGS"))) return;
@@ -37,11 +40,24 @@ public final class AppCrash {
             // Standalone/console runs may have redirected their output elsewhere.
             // Give every notice its own text report rather than pointing at a log
             // which may not exist (or at the binary .logcat stream).
+            int pid = android.os.Process.myPid();
+            // A WebView process failure's notice may offer to start the app again, after
+            // the user agrees and this exact process (pid and Windows creation time) has
+            // ended. Without its creation time, or for a package name outside the
+            // helper's grammar (it would refuse the notice), it is the generic notice.
+            if ("webview".equals(kind) && (pkg.length() > 255 || !pkg.matches(PACKAGE_NAME))) {
+                kind = "generic";
+            }
+            long created = "webview".equals(kind) ? Zygote.startTime(pid) : 0;
+            if ("webview".equals(kind) && created <= 0) kind = "generic";
             java.io.File report = new java.io.File(Device.logsDir(), pkg + ".crash.log");
-            String event = CrashReport.append(report, pkg, android.os.Process.myPid(), failure);
+            String event = CrashReport.append(report, pkg, pid, failure);
             String log = Zygote.windowsPath(report.getAbsolutePath());
             String command = Zygote.quote(reporter) + " --app-crash " + Zygote.quote(pkg)
                     + " " + Zygote.quote(kind) + " " + Zygote.quote(log) + " " + Zygote.quote(event);
+            if (created > 0 && "webview".equals(kind)) {
+                command += " " + pid + " " + Long.toUnsignedString(created);
+            }
             // A separate host process owns the dialog. Never wait for its dismissal or
             // replace the original exception, exit code, or process cleanup.
             Zygote.spawn(command, Collections.emptyList(),

@@ -202,18 +202,6 @@ public final class WebView2Host {
         if (h != 0) nDestroy(h);
     }
 
-    /**
-     * Destroys a host its client is replacing (a WebView recovering from a failed WebView2
-     * process): what the native side still reports from it, its destruction included,
-     * no longer reaches the client, which goes on with a new host.
-     */
-    public void retire() {
-        mRetired = true;
-        destroy();
-    }
-
-    private volatile boolean mRetired;
-
     public void navigate(String url, String headers) {
         navigate(url, headers, "GET", null, 0);
     }
@@ -495,37 +483,29 @@ public final class WebView2Host {
     // ---- Called by the natives, on the WebView thread ----
 
     private void onEvent(int type, long id, int arg, String a, String b, String c, byte[] bytes) {
-        if (mRetired) return;
         mClient.onEvent(type, id, arg, a, b, c, bytes);
     }
 
     private boolean onNavigationStarting(String url, boolean user, boolean redirect, long handed) {
-        if (mRetired) return true;  // a retired host navigates nowhere
         return mClient.onNavigationStarting(url, user, redirect, handed);
     }
     private int onNetworkEvent(String event, String json) {
-        // A retired host's "auth-destroy" must not close the client's auth bridge,
-        // which its new host goes on using.
-        if (mRetired) return 0;
         return mClient.onNetworkEvent(event, json);
     }
     private boolean usesAuthBroker() {
-        return !mRetired && mClient.usesAuthBroker();
+        return mClient.usesAuthBroker();
     }
 
     private void onResourceRequest(long id, String url, String method, String headers,
             int context, boolean mainFrame) {
-        if (mRetired) return;  // destroying the host abandons its pending requests
         mClient.onResourceRequest(id, url, method, headers, context, mainFrame);
     }
 
     private String onBridgeCall(String object, String method, String args) {
-        if (mRetired) return "{\"e\":\"The WebView was restarted\"}";
         return mClient.onBridgeCall(object, method, args);
     }
 
     private void onBridgeRequest(long id, String body) {
-        if (mRetired) return;
         mClient.onBridgeRequest(id, body);
     }
 

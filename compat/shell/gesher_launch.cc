@@ -63,6 +63,11 @@
 // compat/windows/host_dialog_theme.h (right-to-left text for Hebrew). A failing
 // step shows its error file's text (ShowLaunchFailure) and returns its exit code
 // (never 0); with redirected handles each step's output goes to them instead.
+//
+// `--app-crash` (ShowAppCrash, docs/app-crash-notices.md) is the notice a crashed
+// app starts. Only for a WebView process failure, and only after the user chose
+// Restart app and the exact crashed process has ended, does it go on as
+// `launch PACKAGE` (in the desktop user's own environment) below.
 
 // The project defines NOGDI for AOSP code; the splash paints with GDI.
 // CommandLineToArgvW and the property store need what WIN32_LEAN_AND_MEAN
@@ -82,6 +87,7 @@
 #include "apk_info_file.h"
 #include "desktop_shortcut_file.h"
 #include "launch_failure_text.h"
+#include "app_crash_restart.h"
 #include "app_crash_text.h"
 
 #include <algorithm>
@@ -282,24 +288,77 @@ void ShowLaunchFailure(const std::wstring& reason, HWND owner = nullptr) {
                    GesherUiRtl(language), owner, MB_ICONERROR);
 }
 
+// How long a restart the user agreed to waits for the crashed process to end.
+// Longer, and there is no restart (the user is told so).
+constexpr DWORD kCrashedProcessWaitMs = 20000;
+
+// Whether gesher-app (gesher-app.exe, else gesher-app.ps1) is beside this launcher
+// or in its App folder, as wWinMain's runner finds it.
+bool HasAppLauncher(const std::wstring& here) {
+  for (const wchar_t* name : {L"gesher-app.exe", L"gesher-app.ps1"}) {
+    if (IsFile(here + L"\\" + name) || IsFile(here + L"\\App\\" + name)) return true;
+  }
+  return false;
+}
+
 // A failing app starts this short-lived host process rather than waiting inside
-// Android's dying main thread. No PowerShell, APK launch, splash or retry here.
-int ShowAppCrash(int argc, LPWSTR* argv) {
-  if (argc != 6 || wcslen(argv[2]) == 0 || wcslen(argv[2]) > 255 ||
-      wcslen(argv[4]) == 0 || wcslen(argv[4]) > 8192 ||
-      wcslen(argv[5]) == 0 || wcslen(argv[5]) > 64) return 1;
-  const char* key = nullptr;
-  if (wcscmp(argv[3], L"generic") == 0) key = "app_crash_generic";
-  else if (wcscmp(argv[3], L"bluetooth") == 0) key = "app_crash_bluetooth";
-  else if (wcscmp(argv[3], L"security") == 0) key = "app_crash_security";
-  else if (wcscmp(argv[3], L"compatibility") == 0) key = "app_crash_compatibility";
-  if (key == nullptr) return 1;
+// Android's dying main thread. No PowerShell, APK launch, splash or retry here:
+// the ordinary notices only show their text. A WebView process failure (kind
+// "webview") may also offer to start the app again (docs/app-crash-notices.md),
+// only when every check passes: this helper runs as the interactive desktop
+// user (not the protected runtime's contained identity), gesher-app is here, the
+// crashed process is identified by id and creation time, and the profile the
+// desktop environment selects is the one the app ran in. Restart and Close are
+// the buttons, Close the default; Close, Esc and the X start nothing. After
+// Restart, the exact crashed process must have ended within
+// kCrashedProcessWaitMs; then this process's environment is the desktop user's
+// own and `restart` is the package: wWinMain launches it as its Start menu
+// shortcut does. Returns the exit code otherwise.
+int ShowAppCrash(int argc, LPWSTR* argv, std::wstring* restart) {
+  GesherAppCrashArgs crash;
+  if (!GesherParseAppCrashArgs(argc, argv, &crash)) return 1;
   const auto language = GesherUiCurrentLanguage();
+  HANDLE crashed = nullptr;
+  std::vector<std::wstring> desktop;
+  bool offer = false;
+  if (crash.webview) {
+    wchar_t self[MAX_PATH * 4];
+    const DWORD n = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(sizeof(self) / sizeof(self[0])));
+    const std::wstring here = n > 0 && n < sizeof(self) / sizeof(self[0]) ? Directory(self) : L"";
+    // The app's GESHER_PROFILE is only compared, never used: the launch takes the
+    // desktop environment's own profile, which must be the same one.
+    const std::wstring app_profile = Env(L"GESHER_PROFILE");
+    offer = !here.empty() && HasAppLauncher(here) && GesherInteractiveDesktopUser() &&
+            GesherDesktopEnvironment(&desktop) &&
+            GesherSameProfile(app_profile, GesherSelectedProfile(desktop, here)) &&
+            GesherHoldCrashedProcess(crash.pid, crash.created, &crashed) !=
+                GesherCrashedProcess::kUnknown;
+  }
   const std::wstring message = GesherFormatAppCrashText(
-      GesherUiText(language, key), argv[2], argv[4], argv[5]);
-  GesherHostPrompt(GesherUiText(language, "brand"), message.c_str(),
-                   GesherUiText(language, "cp_dialog_ok"), nullptr,
-                   GesherUiRtl(language), nullptr, MB_ICONERROR);
+      GesherUiText(language, offer ? "app_crash_webview_restart" : crash.key), crash.package,
+      crash.report, crash.event);
+  const bool accepted =
+      GesherHostPrompt(GesherUiText(language, "brand"), message.c_str(),
+                       GesherUiText(language, offer ? "app_crash_restart_button" : "cp_dialog_ok"),
+                       offer ? GesherUiText(language, "app_crash_close_button") : nullptr,
+                       GesherUiRtl(language), nullptr, MB_ICONERROR) != FALSE;
+  if (!offer || !accepted) {
+    if (crashed != nullptr) CloseHandle(crashed);
+    return 0;
+  }
+  const bool ended = crashed == nullptr ||
+                     WaitForSingleObject(crashed, kCrashedProcessWaitMs) == WAIT_OBJECT_0;
+  if (crashed != nullptr) CloseHandle(crashed);
+  if (!ended) {
+    const std::wstring text = GesherFormatAppCrashText(
+        GesherUiText(language, "app_crash_restart_timeout"), crash.package, L"", L"");
+    GesherHostPrompt(GesherUiText(language, "brand"), text.c_str(),
+                     GesherUiText(language, "cp_dialog_ok"), nullptr, GesherUiRtl(language),
+                     nullptr, MB_ICONWARNING);
+    return 1;
+  }
+  if (!GesherReplaceEnvironment(desktop)) return 1;
+  *restart = crash.package;
   return 0;
 }
 
@@ -1683,6 +1742,10 @@ int RunBareFile(const Runner& runner, const std::wstring& here, const std::wstri
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   bool default_to_control_panel = false;
+  // A crashed app the user explicitly chose to start again (ShowAppCrash): launched
+  // below as `launch PACKAGE`, as its Start menu shortcut does, in the desktop
+  // user's own environment, with no output handles (a failure is shown).
+  std::wstring restart_package;
   {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -1690,9 +1753,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       if (argc <= 1) {
         default_to_control_panel = true;
       } else if (argc > 1 && wcscmp(argv[1], L"--app-crash") == 0) {
-        int result = ShowAppCrash(argc, argv);
-        LocalFree(argv);
-        return result;
+        int result = ShowAppCrash(argc, argv, &restart_package);
+        if (restart_package.empty()) {
+          LocalFree(argv);
+          return result;
+        }
       } else if (argc == 4 && wcscmp(argv[1], L"--remove-desktop-shortcut") == 0) {
         const bool removed = RemoveRecordedDesktopShortcut(argv[2], argv[3]);
         LocalFree(argv);
@@ -1719,8 +1784,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   runner.si.wShowWindow = SW_HIDE;
   HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE),
          err = GetStdHandle(STD_ERROR_HANDLE);
-  runner.inherit = (out != nullptr && out != INVALID_HANDLE_VALUE) ||
-                   (err != nullptr && err != INVALID_HANDLE_VALUE);
+  // A restart's handles are the dying app's notice log, which nobody reads.
+  const bool restart = !restart_package.empty();
+  runner.inherit = !restart && ((out != nullptr && out != INVALID_HANDLE_VALUE) ||
+                                (err != nullptr && err != INVALID_HANDLE_VALUE));
   if (runner.inherit) {
     runner.si.dwFlags |= STARTF_USESTDHANDLES;
     runner.si.hStdInput = in;
@@ -1735,7 +1802,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   bool detached = Env(kDetachEnv) == L"1";
   const bool environment_detached = detached;
   bool control_panel = default_to_control_panel;
-  const std::vector<std::wstring> args = CommandArguments();
+  const std::vector<std::wstring> args =
+      restart ? std::vector<std::wstring>{L"launch", restart_package} : CommandArguments();
   if (!args.empty()) {
     const std::wstring command_name = Lower(args[0]);
     control_panel = command_name == L"control-panel" || command_name == L"settings" ||
@@ -1778,7 +1846,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   }
 
   std::wstring command_args;
-  if (!direct_control_panel) {
+  if (restart) {
+    // GesherAndroidPackageName: letters, digits, '_' and '.', nothing to quote.
+    command_args = L"launch " + restart_package;
+  } else if (!direct_control_panel) {
     command_args = default_to_control_panel ? L"control-panel" : Arguments(GetCommandLineW());
   }
   if (control_panel && !runner.inherit) {
