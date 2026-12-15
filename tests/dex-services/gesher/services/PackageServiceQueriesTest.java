@@ -338,16 +338,14 @@ public final class PackageServiceQueriesTest {
         // NFC: android.hardware.nfc only while a reader Gesher counts as the PC's NFC
         // reader (marked, or named contactless) is present; CI runners have none
         // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
-        List<String> nfcReaders;
+        int nfcReaders;
         try {
-            nfcReaders = com.gesher.server.WindowsNfc.readers();
+            nfcReaders = com.gesher.server.WindowsNfc.readerCount();
         } catch (LinkageError e) {
-            nfcReaders = null;
+            nfcReaders = -1;
         }
-        boolean nfcReader = nfcReaders != null && !nfcReaders.isEmpty();
-        require(service.hasSystemFeature(PackageManager.FEATURE_NFC, 0) == nfcReader,
-                "NFC feature disagrees with the " + (nfcReaders == null ? "unknown" : nfcReaders.size())
-                        + " readers counted as NFC");
+        require(service.hasSystemFeature(PackageManager.FEATURE_NFC, 0) == (nfcReaders > 0),
+                "NFC feature disagrees with the readers counted as NFC (" + nfcReaders + ")");
         // Cameras: FEATURE_CAMERA for one configured as rear, FEATURE_CAMERA_FRONT for the
         // others (a PC's camera faces the user, CONTRIBUTING.md); none without natives.
         // While the Control Center's image setting is on, the selected-image camera

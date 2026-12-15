@@ -2945,18 +2945,36 @@ std::mutex g_nfc_lock;
 std::set<std::pair<DWORD, uint64_t>> g_nfc_sessions;
 uint64_t g_nfc_next_session = 1;
 
-// One application process's NFC reader-mode session
-// (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). The policy is asked for
-// the authenticated uid and installation (android.permission.NFC, the top
-// resumed activity) before the session starts and while it lasts. The PC/SC
-// work runs in the closed desktop-user host; a developer device's broker is
-// the desktop user's own and serves it here.
+// NFC over the desktop user's PC/SC reader
+// (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). binderd carries no Smart
+// Card code: the closed desktop-user host does the PC/SC work.
+// - info 1, the private system server only: how many readers the user's
+//   markings count as NFC, for android.hardware.nfc (its own Windows identity
+//   may not use the Smart Card service). Only that count crosses.
+// - info 0, an application process's reader-mode session. The policy is asked
+//   for the authenticated uid and installation (android.permission.NFC, the top
+//   resumed activity) before the session starts and while it lasts.
 void ServeNfc(HANDLE pipe, In in) {
-  uint32_t version = 0, reserved = 0;
+  uint32_t version = 0, info = 0;
   if (!in.Get(&version) || version != wire::kVersion ||
-      !in.Get(&reserved) || reserved != 0 || in.p != in.end) return;
+      !in.Get(&info) || info > 1 || in.p != in.end) return;
   const auto process = AuthenticateBroker(pipe);
-  if (!process || process->role != peer::Role::kApplication) return;
+  if (!process) return;
+  if (info) {
+    if (process->role != peer::Role::kSystemServer) return;
+#ifdef GESHER_PROTECTED_BINDER
+    if (g_desktop_media) {
+      namespace media = gesher::binder::desktop_media_wire;
+      // The count needs no permission check: the host asks only whether the
+      // system server is still live, and answers nothing else.
+      ServeDesktopMedia(pipe, media::Kind::kNfc, true, [&] { return LiveBroker(process); },
+          [](media::Check, const gesher::capture_policy::Attribution&) { return false; });
+    }
+#endif
+    return;
+  }
+  // As for the camera: CaptureAuthorized admits the isolated application role.
+  if (process->role != peer::Role::kApplication) return;
   const auto identity = std::pair{process->generation.pid, process->generation.birth};
   uint64_t session = 0;
   {

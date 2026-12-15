@@ -1318,7 +1318,7 @@ public final class PackageManagerService extends IPackageManager.Default {
             // No runtime natives (a host JVM loading the class): no radio to report.
         }
         try {
-            addNfcFeatures(FEATURES, WindowsNfc.readers());
+            addNfcFeatures(FEATURES, WindowsNfc.readerCount());
         } catch (LinkageError e) {
             // No runtime natives (a host JVM loading the class): no reader to report.
         }
@@ -1751,14 +1751,16 @@ public final class PackageManagerService extends IPackageManager.Default {
     /**
      * FEATURE_NFC while a reader counted as the PC's NFC reader is present when the system
      * server starts: one the user marked ({@code gesher-app nfc-readers}) or one whose PC/SC
-     * name says it is contactless (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). None
-     * when the Smart Card service cannot be asked ({@code readers} null). Reader mode is the
-     * only NFC operation: no card emulation (FEATURE_NFC_HOST_CARD_EMULATION) or Beam.
+     * name says it is contactless (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). The
+     * private system server learns the count from the desktop-user host ({@link
+     * WindowsNfc#readerCount}). None when it cannot be known ({@code readers} -1). Reader
+     * mode is the only NFC operation: no card emulation (FEATURE_NFC_HOST_CARD_EMULATION)
+     * or Beam.
      */
     public static void addNfcFeatures(
             android.util.ArrayMap<String, android.content.pm.FeatureInfo> features,
-            List<String> readers) {
-        if (readers == null || readers.isEmpty()) return;
+            int readers) {
+        if (readers <= 0) return;
         addFeature(features, PackageManager.FEATURE_NFC);
     }
 

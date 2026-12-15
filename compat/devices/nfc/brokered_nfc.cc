@@ -43,6 +43,14 @@ struct Hello {
   uint32_t flags;
 };
 
+// The reader query's only message, host -> system server; then one ack byte back.
+struct ReaderCount {
+  uint32_t magic;
+  uint32_t version;
+  int32_t status;
+  uint32_t count;
+};
+
 bool TransferBytes(HANDLE pipe, void* data, DWORD size, bool write, ULONGLONG deadline) {
   auto* bytes = static_cast<BYTE*>(data);
   while (size) {
@@ -331,6 +339,34 @@ void ServeBrokeredNfc(HANDLE pipe, Backend& backend, const ReaderPolicy& readers
                       const BrokerPolicy& policy) {
   if (Nonblocking(pipe) && policy.live()) Serve(pipe, backend, readers, policy);
   policy.finish();
+}
+
+int32_t QueryBrokeredReaderCount(HANDLE pipe, uint32_t* count) {
+  *count = 0;
+  if (pipe == nullptr || pipe == INVALID_HANDLE_VALUE) return kBrokerLost;
+  int32_t status = kBrokerLost;
+  ReaderCount reply{};
+  // The broker starts the desktop host for this query: allow for its start.
+  if (Nonblocking(pipe) && Transfer(pipe, reply, false, GetTickCount64() + kExchangeMs) &&
+      reply.magic == kBrokerMagic && reply.version == kBrokerVersion &&
+      reply.count <= kMaxReaderCount && (reply.status == kScardSuccess || reply.count == 0)) {
+    status = reply.status;
+    if (status == kScardSuccess) *count = reply.count;
+    uint8_t ack = kAck;
+    Transfer(pipe, ack, true, GetTickCount64() + kAckMs);
+  }
+  CloseHandle(pipe);
+  return status;
+}
+
+void ServeBrokeredReaderCount(HANDLE pipe, Backend& backend, const ReaderPolicy& readers) {
+  if (!Nonblocking(pipe)) return;
+  std::vector<std::string> names;
+  ReaderCount reply{kBrokerMagic, kBrokerVersion, ContactlessReaders(backend, readers, &names), 0};
+  if (reply.status == kScardSuccess) {
+    reply.count = static_cast<uint32_t>((std::min)(names.size(), static_cast<size_t>(kMaxReaderCount)));
+  }
+  if (Transfer(pipe, reply, true, GetTickCount64() + kExchangeMs)) AwaitAck(pipe);
 }
 
 }  // namespace gesher::devices::nfc
