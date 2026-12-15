@@ -70,6 +70,9 @@ struct FakeCard {
   Bytes t0_answer;
   size_t chunk = 256;
   uint8_t t0_case2_length = 4;
+  // A contactless reader behind T=0: a SELECT without Le gets the status word
+  // alone, one with Le = 00 gets the FCI with 9000 straight away.
+  bool select_needs_le = false;
 };
 
 struct FakeReader {
@@ -186,6 +189,18 @@ class FakeBackend final : public Backend {
       return kScardSuccess;
     }
     const size_t p3 = tpdu[4];
+    if (card.select_needs_le && tpdu[1] == 0xA4 && p3 != 0) {
+      if (tpdu.size() == 5 + p3) {
+        *out = {0x90, 0x00};
+        return kScardSuccess;
+      }
+      if (tpdu.size() == 6 + p3) {
+        *out = card.t0_answer;
+        out->push_back(0x90);
+        out->push_back(0x00);
+        return kScardSuccess;
+      }
+    }
     if (tpdu[1] == 0xC0) {  // GET RESPONSE
       const size_t wanted = p3 == 0 ? 256 : p3;
       if (connection->pending.empty()) {
@@ -565,6 +580,49 @@ void CalypsoOverT0() {
   Check(response == Bytes({0xAB, 0xAB, 0xAB, 0xAB, 0x90, 0x00}), "6Cxx answered with the right Le");
   Check(fake.transmitted.size() == 2 && fake.transmitted[1].second[4] == 0x04,
         "case 2 re-sent with the card's length");
+
+  // A SELECT by AID without Le (what the Rav-Kav app sends) against a reader
+  // that returns only the status word for case 3: it is asked again with Le and
+  // the FCI comes back, as Android's IsoDep returns it.
+  {
+    FakeBackend contactless;
+    contactless.readers.push_back(Reader(kContacted));
+    FakeCard fci_card = CalypsoCard();
+    for (int i = 0; i < 36; ++i) fci_card.t0_answer.push_back(static_cast<uint8_t>(0x30 + i));
+    fci_card.select_needs_le = true;
+    contactless.Insert(kContacted, fci_card);
+    TagReader fci_reader(contactless, Marked(kContacted));
+    Tag fci_tag;
+    Check(fci_reader.NextTag(200, &fci_tag) == kScardSuccess, "select-needs-Le card is a tag");
+    const Bytes select3 = {0x00, 0xA4, 0x04, 0x00, 0x03, 0xA0, 0x00, 0x01};
+    Bytes fci;
+    Check(fci_reader.Transceive(fci_tag, select3, &fci) == kScardSuccess, "case 3 SELECT");
+    Bytes fci_expected = fci_card.t0_answer;
+    fci_expected.push_back(0x90);
+    fci_expected.push_back(0x00);
+    Check(fci == fci_expected, "case 3 SELECT returns the FCI after asking with Le");
+    Check(contactless.transmitted.size() == 2 && contactless.transmitted[0].second == select3 &&
+              contactless.transmitted[1].second.size() == select3.size() + 1 &&
+              contactless.transmitted[1].second.back() == 0x00,
+          "the SELECT is repeated once, with Le = 00");
+    // Other case 3 commands, and a card without an FCI, are not repeated.
+    contactless.transmitted.clear();
+    Check(fci_reader.Transceive(fci_tag, {0x00, 0x20, 0x00, 0x00, 0x01, 0x00}, &fci) ==
+                  kScardSuccess && fci == Bytes({0x90, 0x00}) && contactless.transmitted.size() == 1,
+          "other case 3 commands are sent once");
+  }
+  {
+    FakeBackend bare;
+    bare.readers.push_back(Reader(kContacted));
+    bare.Insert(kContacted, CalypsoCard());  // answers 9000 and nothing else
+    TagReader bare_reader(bare, Marked(kContacted));
+    Tag bare_tag;
+    Check(bare_reader.NextTag(200, &bare_tag) == kScardSuccess, "bare card is a tag");
+    Bytes bare_answer;
+    Check(bare_reader.Transceive(bare_tag, {0x00, 0xA4, 0x04, 0x00, 0x02, 0x3F, 0x00}, &bare_answer) ==
+                  kScardSuccess && bare_answer == Bytes({0x90, 0x00}),
+          "a SELECT answered 9000 with and without Le stays 9000");
+  }
 
   // Case 3 and case 1 pass as TPDUs; extended APDUs cannot travel over T=0.
   Check(reader.Transceive(tag, {0x00, 0x20, 0x00, 0x00, 0x01, 0x00}, &response) == kScardSuccess &&

@@ -369,7 +369,30 @@ int32_t TagReader::TransceiveT0(const Tag& tag, ApduCase apdu_case,
     rc = backend_.Transmit(tag.card, tag.protocol, tpdu, &answer);
     if (rc != kScardSuccess) return rc;
   }
-  if (apdu_case != ApduCase::kCase2 && apdu_case != ApduCase::kCase4) {
+  bool collect = apdu_case == ApduCase::kCase2 || apdu_case == ApduCase::kCase4;
+  if (apdu_case == ApduCase::kCase3 && command[1] == 0xA4 && answer.size() == 2 &&
+      StatusWord(answer) == 0x9000) {
+    // Android's IsoDep hands a SELECT to the card as it is and returns whatever
+    // the card answers: a Calypso card answers a SELECT by AID that carries no
+    // Le with its FCI all the same, and apps read the card's serial number and
+    // startup information from it. A contactless reader that presents the card
+    // as T=0 keeps to case 3 and returns the status word alone (the log of a
+    // real Rav-Kav card showed exactly that, and the app then failed in its own
+    // parser). SELECT only selects, so asking again with Le = 00 (case 4) costs
+    // nothing; the answer is used only when it brings the FCI.
+    std::vector<uint8_t> with_le = command;
+    with_le.push_back(0x00);
+    std::vector<uint8_t> second;
+    if (backend_.Transmit(tag.card, tag.protocol, with_le, &second) == kScardSuccess &&
+        second.size() >= 2) {
+      const uint16_t second_sw = StatusWord(second);
+      if ((second_sw == 0x9000 && second.size() > 2) || (second_sw >> 8) == 0x61) {
+        answer = std::move(second);
+        collect = true;
+      }
+    }
+  }
+  if (!collect) {
     *response = std::move(answer);
     return kScardSuccess;
   }
