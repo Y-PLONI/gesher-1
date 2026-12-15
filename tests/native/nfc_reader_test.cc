@@ -528,7 +528,8 @@ void CalypsoOverT0() {
   Tag tag;
   Check(reader.NextTag(200, &tag) == kScardSuccess, "Calypso card on a marked reader is a tag");
   Check(tag.atr.type == CardType::kCalypso && tag.protocol == Protocol::kT0, "Calypso over T=0");
-  Check(tag.id.empty(), "no id when the reader does not answer GET DATA");
+  Check(tag.id.empty(), "a Calypso tag has no id");
+  Check(fake.transmitted.empty(), "discovery sends a Calypso card nothing (no class FF command)");
 
   // Case 4: SELECT by AID with Le. Over T=0 it goes out without Le; the answer
   // comes back through GET RESPONSE and is returned whole.
@@ -610,15 +611,15 @@ void SharedCoexistence() {
   Check(reader.NextTag(200, &tag) == kScardSuccess, "shared: tag beside other clients");
   Check(tag.share == Share::kShared && fake.shares.size() == 1 && fake.shares[0] == Share::kShared,
         "shared: connected shared");
-  Check(fake.transactions == 1 && fake.outside_transaction == 0,
-        "shared: GET DATA inside a transaction");
+  Check(fake.transactions == 0 && fake.transmitted.empty(),
+        "shared: a Calypso card is sent nothing at discovery");
 
   const Bytes select = {0x00, 0xA4, 0x04, 0x00, 0x03, 0xA0, 0x00, 0x01, 0x00};
   Bytes response;
   fake.transmitted.clear();
   Check(reader.Transceive(tag, select, &response) == kScardSuccess && response.size() == 302,
         "shared: case 4 over T=0");
-  Check(fake.transmitted.size() == 3 && fake.transactions == 2,
+  Check(fake.transmitted.size() == 3 && fake.transactions == 1,
         "shared: the APDU and its GET RESPONSE exchanges share one transaction");
   Check(fake.outside_transaction == 0 && fake.transaction_errors == 0,
         "shared: no command outside a transaction, transactions balanced");
@@ -651,8 +652,8 @@ void SharedFallback() {
               fake.shares[1] == Share::kShared,
           "fallback: exclusive tried first, then shared");
     Check(tag.share == Share::kShared, "fallback: the tag says it is shared");
-    Check(fake.transactions == 1 && fake.outside_transaction == 0,
-          "fallback: GET DATA inside a transaction");
+    Check(fake.transactions == 0 && fake.transmitted.empty(),
+          "fallback: a Calypso card is sent nothing at discovery");
     const Bytes select = {0x00, 0xA4, 0x04, 0x00, 0x03, 0xA0, 0x00, 0x01};
     Bytes response;
     Check(reader.Transceive(tag, select, &response) == kScardSuccess &&
