@@ -397,4 +397,5 @@ try {
   Remove-Item Env:GESHER_SHORTCUTS -ErrorAction SilentlyContinue
 }
 . "$PSScriptRoot/../webview/Features.ps1"
+. "$PSScriptRoot/../webview/ProcessFailure.ps1"
 if ($failed -eq $webviewFailedBefore) { Write-Host 'INFO  webview: every check passed' }

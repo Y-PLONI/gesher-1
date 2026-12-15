@@ -563,8 +563,8 @@ native side drops the dead shared environment, and the hidden host that answers
 `CookieManager`/`WebStorage` calls without a live WebView is replaced on its
 next use, so an app that handles the failure (returns true) and creates a new
 WebView gets a working one. When the app does not handle a browser exit (kind 0)
-or a renderer exit (kind 1), Android ends the app's process; Gesher throws
-`WebViewProcessFailure` on the WebView's Looper, so the process ends through
+or a renderer exit (kind 1), Android ends the app's process; Gesher raises
+`WebViewProcessFailure` through the main Looper, so the process ends through
 its ordinary uncaught-failure path (exit 1). A WebView on another Looper throws
 it on the main thread, ahead of its queued messages (a throw on its own thread
 would end only that thread: Gesher's default uncaught-exception handler logs,
