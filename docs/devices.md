@@ -578,7 +578,15 @@ log as a reason code, `nfc: reader mode not started: 0x80040A0n (reason)`
 isolated application, 03 a second session or 16 open, 04 no desktop media host, 05 the
 system server attached no capture policy channel, 06 that channel failed and was
 dropped, 07 the system server's policy refused (`ProtectedNfcPolicy` logs the failed
-condition in `system_server.logcat` under the tag `Nfc`), 08 the process is gone.
+condition in `system_server.logcat` under the tag `Nfc`), 08 the process is gone, 09 the
+app's window is not Windows' foreground window.
+
+The foreground is split between two checks: the system server's policy requires the top
+resumed activity, and the desktop host requires that the foreground window belongs to the
+exact process binderd authenticated for the session (binderd passes its id and holds a
+handle to it, so the id cannot be reused while the session lasts). The protected system
+server's AppContainer cannot make the second check itself: it may not open another
+container's process.
 
 **Tests.** `nfc_reader_test` (reader logic over a backend defined in the test),
 `nfc_broker_test` (sessions and the broker wire over a real Windows pipe),
