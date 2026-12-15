@@ -220,7 +220,16 @@ this must not be widened).
   process id as the request's `owner` (it holds the process handle, so the id cannot be
   reused), and the host requires `GetForegroundWindow` to belong to it at start and on
   every check (refusal 0x80040A09); the policy keeps the permission, installation and top
-  resumed activity. The cohost permission host routes non-microphone kinds to the
+  resumed activity. *Revised again 2026-12-15* after the installed runtime's log showed
+  reads cut mid-way (`transceive failed: 0x80070005`, or `Reader mode interrupted:
+  0x8007006d` five seconds after `readRecords`, the host having ended the session without
+  answering the waiting command) and every restart refused with 0x80040A09: the start still
+  needs the foreground (the app's window or one it owns), but the broker applies the rule
+  during the session with two allowances (`BrokerPolicy`): a moment without it shorter
+  than 1 s is ignored, and a tag the app holds may be finished for 15 s after the
+  foreground was last seen; no new tag is delivered without it. A session the policy ends
+  while a command waits answers that command with the reason code, so the app's log says
+  why. The cohost permission host routes non-microphone kinds to the
   camera policy, which refuses the NFC kinds: NFC is unavailable there.
 - **The system server's feature (revised 2026-12-15 after the installed protected runtime
   logged `nfc: listing PC/SC readers failed: 0x00000005`).** The private system server's

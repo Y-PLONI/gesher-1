@@ -87,12 +87,23 @@ inline constexpr size_t kMaxMarkingsText = 4096;
 inline constexpr size_t kMaxMarkings = 16;
 ReaderPolicy ParseReaderMarkings(std::string_view text);
 
+// How long after a card arrives a session keeps asking for an exclusive
+// connection before it settles for a shared one (TagReader's exclusive_wait_ms).
+// Windows' own Smart Card clients connect to every card that arrives: the
+// Smart Card Device Enumeration service (the device-arrival sound) and
+// Certificate Propagation probe it with their own SELECTs and may reset it
+// when they finish. A shared tag lets their commands fall between the app's,
+// and their reset makes the app's tag lost mid-read; they are done within
+// about a second, so waiting that long for exclusive access avoids both.
+inline constexpr uint32_t kExclusiveWaitMs = 1500;
+
 // TagReader in this process. The connection is exclusive, or shared when
-// another client of the Smart Card service holds the card (TagReader's
-// shared_fallback).
+// another client of the Smart Card service still holds the card
+// `exclusive_wait_ms` after it arrived (TagReader's shared_fallback).
 class DirectSession final : public Session {
  public:
-  DirectSession(Backend& backend, ReaderPolicy policy, uint32_t flags);
+  DirectSession(Backend& backend, ReaderPolicy policy, uint32_t flags,
+                uint32_t exclusive_wait_ms = kExclusiveWaitMs);
   ~DirectSession() override;
   DirectSession(const DirectSession&) = delete;
   DirectSession& operator=(const DirectSession&) = delete;
@@ -105,6 +116,9 @@ class DirectSession final : public Session {
 
   // Whether the held tag (if any) is connected shared: for diagnostics only.
   bool HeldShared();
+
+  // Whether the session holds a delivered tag now (the broker's foreground rule).
+  bool HoldsTag();
 
  private:
   TagReader reader_;

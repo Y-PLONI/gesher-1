@@ -34,14 +34,22 @@ int wmain(int argc, wchar_t** argv) {
   DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
   if (!SetNamedPipeHandleState(policy, &mode, nullptr, nullptr)) return GetLastError();
   std::mutex policy_mutex;
+  bool policy_broken = false;  // guarded by policy_mutex
   // The broker's answer: 1 allowed; for NFC a refusal may name its reason
-  // (nfc_refusal.h); 0 on any failure.
+  // (nfc_refusal.h); 0 on any failure. An exchange that failed part-way leaves
+  // the pipe out of step (a late answer would be read as the next question's),
+  // so every later question is refused, as binderd drops a failed channel.
   const auto answer = [&](Policy request) -> uint32_t {
     std::lock_guard guard(policy_mutex);
+    if (policy_broken) return 0;
     uint32_t allowed = 0;
     const auto deadline = GetTickCount64() + 1500;
-    return gesher::binder_bootstrap::Transfer(policy, &request, sizeof(request), true, deadline) &&
-        gesher::binder_bootstrap::Transfer(policy, &allowed, sizeof(allowed), false, deadline) ? allowed : 0;
+    if (gesher::binder_bootstrap::Transfer(policy, &request, sizeof(request), true, deadline) &&
+        gesher::binder_bootstrap::Transfer(policy, &allowed, sizeof(allowed), false, deadline)) {
+      return allowed;
+    }
+    policy_broken = true;
+    return 0;
   };
   const auto exchange = [&](Policy request) { return answer(request) == 1; };
   const auto check = [&](Check query, gesher::capture_policy::Attribution attribution = {}) {
@@ -69,10 +77,15 @@ int wmain(int argc, wchar_t** argv) {
       // binderd holds a handle to it while the session lasts, so its id cannot be
       // reused by another process meanwhile, and live() is asked first.
       const DWORD app = static_cast<DWORD>(owner);
-      const auto foreground = [app] {
+      const auto apps = [app](HWND window) {
         DWORD pid = 0;
-        const HWND window = GetForegroundWindow();
         return window != nullptr && GetWindowThreadProcessId(window, &pid) != 0 && pid == app;
+      };
+      // The foreground window is the app's, or a window it owns (an owned popup
+      // such as a WebView2 menu, whose root owner is the app's window).
+      const auto foreground = [apps] {
+        const HWND window = GetForegroundWindow();
+        return apps(window) || (window != nullptr && apps(GetAncestor(window, GA_ROOTOWNER)));
       };
       const auto start = [&]() -> int32_t {
         if (!foreground()) return nfc_broker::kRefusedNotForeground;
@@ -81,10 +94,14 @@ int wmain(int argc, wchar_t** argv) {
         if (reason == 1) return nfc_broker::kScardSuccess;
         return nfc_broker::IsRefusal(reason) ? reason : nfc_broker::kAccessDenied;
       };
+      // The broker applies the foreground rule (brokered_nfc.h's allowances):
+      // a moment without it is ignored, a tag the app holds is finished.
+      nfc_broker::BrokerPolicy nfc_policy{live, start,
+          [&] { return check(Check::kNfcCheck); },
+          [&] { return check(Check::kNfcFinish); }};
+      nfc_policy.foreground = foreground;
       nfc_broker::ServeBrokeredNfc(data, nfc_broker::WinScardBackend(),
-          nfc_broker::ParseReaderMarkings(markings), nfc_broker::BrokerPolicy{live, start,
-              [&] { return foreground() && check(Check::kNfcCheck); },
-              [&] { return check(Check::kNfcFinish); }});
+          nfc_broker::ParseReaderMarkings(markings), nfc_policy);
     }
   } else if (kind == 1) {
     gesher::devices::camera::ServeBrokeredCamera(data, info != 0, live,

@@ -232,6 +232,10 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
   Share share = share_;
   int32_t rc = backend_.Connect(slot->reader, share, &card, &atr, &protocol);
   if (rc == kScardSharingViolation && shared_fallback_) {
+    // Right after the card arrived, another client is most likely probing it
+    // (Windows' device enumeration, certificate propagation): wait for it to
+    // let go, as a shared tag would interleave its commands with the app's.
+    if (NowMs() - slot->arrived_ms < exclusive_wait_ms_) return rc;
     // Another client keeps a shared connection to every card (the reader is
     // INUSE): share the card with it rather than never delivering the tag. A
     // card someone holds exclusively refuses this too, and is retried later.
@@ -329,6 +333,10 @@ int32_t TagReader::NextTag(uint32_t timeout_ms, Tag* tag) {
       // The card left the field, or (the reader's insertion/removal count in
       // the high word moved) another card took its place between two waits.
       if (!(event & kStatePresent) || (event >> 16) != (slot.state >> 16)) slot.delivered = false;
+      if ((event & kStatePresent) &&
+          (!(slot.state & kStatePresent) || (event >> 16) != (slot.state >> 16))) {
+        slot.arrived_ms = NowMs();
+      }
       slot.state = event & ~kStateChanged;
       slot.atr = (event & kStatePresent) ? states[i + 1].atr : std::vector<uint8_t>();
       if (event & (kStateUnknown | kStateUnavailable)) listed_ = false;

@@ -69,6 +69,8 @@ public final class NfcReaderModeContractTest {
         volatile boolean enabled = true;
         volatile boolean present = true;
         volatile int openStatus = NfcHost.SUCCESS;
+        // A transceive the broker answers with this instead (nfc_refusal.h's reasons).
+        volatile int transceiveStatus = NfcHost.SUCCESS;
         volatile int type = NfcHost.CARD_ISO_DEP;
         volatile int lastFlags = -1;
         final AtomicInteger opens = new AtomicInteger();
@@ -123,6 +125,10 @@ public final class NfcReaderModeContractTest {
                     }
                     if (command.length > 0 && command[0] == (byte) 0xFF) {
                         status[0] = NfcHost.INVALID_PARAMETER;  // nfc_reader.cc refuses class FF
+                        return null;
+                    }
+                    if (transceiveStatus != NfcHost.SUCCESS) {
+                        status[0] = transceiveStatus;
                         return null;
                     }
                     sent.add(command.clone());
@@ -285,6 +291,18 @@ public final class NfcReaderModeContractTest {
         } finally {
             parcel.recycle();
         }
+        isoDep.connect();
+
+        // The broker ended the session with a reason (here: the app's window is not
+        // Windows' foreground): the tag is lost, as with the policy's E_ACCESSDENIED.
+        check(NfcHost.isRefusal(0x80040A09) && NfcHost.isRefusal(0x80040A01)
+                && !NfcHost.isRefusal(0x80040A0A) && !NfcHost.isRefusal(NfcHost.ACCESS_DENIED),
+                "refusal codes: nfc_refusal.h's range");
+        backend.transceiveStatus = 0x80040A09;
+        expect(TagLostException.class, () -> isoDep.transceive(select),
+                "a broker's refusal reason: TagLostException");
+        backend.transceiveStatus = NfcHost.SUCCESS;
+        isoDep.close();
         isoDep.connect();
 
         backend.present = false;

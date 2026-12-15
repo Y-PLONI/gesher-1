@@ -60,6 +60,52 @@ jbyteArray Bytes(JNIEnv* env, const std::vector<uint8_t>& bytes) {
 
 nfc::Session* AsSession(jlong handle) { return reinterpret_cast<nfc::Session*>(handle); }
 
+// When the desktop host refused or ended a session because this app's window
+// was not Windows' foreground: which window was, as this process sees it. Only
+// its process id, its root owner's process id and its class name (no title,
+// nothing a user typed): enough to tell the shell, WebView2, a Smart Card
+// vendor's monitor or another app apart. Logged when the answer changes, or
+// once a minute while it stays the same.
+void LogForeground(int32_t rc) {
+  if (rc != nfc::kRefusedNotForeground) return;
+  const HWND window = GetForegroundWindow();
+  DWORD pid = 0, root_pid = 0;
+  wchar_t name[64] = {};
+  if (window != nullptr) {
+    GetWindowThreadProcessId(window, &pid);
+    if (GetClassNameW(window, name, 64) <= 0) name[0] = L'\0';
+    const HWND root = GetAncestor(window, GA_ROOTOWNER);
+    if (root != nullptr) GetWindowThreadProcessId(root, &root_pid);
+  }
+  char cls[192] = {};
+  if (name[0] != L'\0' &&
+      WideCharToMultiByte(CP_UTF8, 0, name, -1, cls, sizeof(cls), nullptr, nullptr) <= 0) {
+    cls[0] = '\0';
+  }
+  static std::mutex mutex;
+  static DWORD last_pid = static_cast<DWORD>(-1), last_root = static_cast<DWORD>(-1);
+  static std::string last_class;
+  static ULONGLONG last_ms = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    const ULONGLONG now = GetTickCount64();
+    if (pid == last_pid && root_pid == last_root && last_class == cls && now - last_ms < 60000) return;
+    last_pid = pid;
+    last_root = root_pid;
+    last_class = cls;
+    last_ms = now;
+  }
+  if (window == nullptr) {
+    ALOGI("nfc: no window is Windows' foreground (this process is %lu)",
+          static_cast<unsigned long>(GetCurrentProcessId()));
+    return;
+  }
+  ALOGI("nfc: Windows' foreground window is process %lu's (class \"%s\", root owner's process %lu), "
+        "this process is %lu",
+        static_cast<unsigned long>(pid), cls, static_cast<unsigned long>(root_pid),
+        static_cast<unsigned long>(GetCurrentProcessId()));
+}
+
 // How many readers count as the PC's NFC readers now (marked by the user, or
 // named contactless), or -1 when that cannot be known. Never connects to a card.
 // - A process whose sessions go through the broker (a developer device's
@@ -118,6 +164,7 @@ jlong WindowsNfc_open(JNIEnv* env, jclass, jstring markings, jint flags, jintArr
     const char* reason = nfc::DescribeRefusal(rc);
     ALOGI("nfc: reader mode not started: 0x%08X%s%s%s", static_cast<unsigned>(rc),
           reason ? " (" : "", reason ? reason : "", reason ? ")" : "");
+    LogForeground(rc);
   }
   SetInt(env, status, rc);
   return reinterpret_cast<jlong>(session.release());
@@ -135,7 +182,10 @@ jint WindowsNfc_next(JNIEnv* env, jclass, jlong handle, jint timeout_ms, jlongAr
   }
   nfc::TagInfo tag;
   const int32_t rc = session->NextTag(static_cast<uint32_t>(timeout_ms), &tag);
-  if (rc != nfc::kScardSuccess) return rc;
+  if (rc != nfc::kScardSuccess) {
+    LogForeground(rc);
+    return rc;
+  }
   const jlong values[2] = {static_cast<jlong>(tag.serial), static_cast<jlong>(tag.type)};
   env->SetLongArrayRegion(found, 0, 2, values);
   jbyteArray id = Bytes(env, tag.id);
@@ -168,7 +218,10 @@ jbyteArray WindowsNfc_transceive(JNIEnv* env, jclass, jlong handle, jlong serial
   const int32_t rc = session->Transceive(static_cast<uint64_t>(serial), apdu, &response);
   SetInt(env, status, rc);
   if (rc != nfc::kScardSuccess) {
-    ALOGI("nfc: transceive failed: 0x%08X", static_cast<unsigned>(rc));
+    const char* reason = nfc::DescribeRefusal(rc);
+    ALOGI("nfc: transceive failed: 0x%08X%s%s%s", static_cast<unsigned>(rc),
+          reason ? " (" : "", reason ? reason : "", reason ? ")" : "");
+    LogForeground(rc);
     return nullptr;
   }
   return Bytes(env, response);

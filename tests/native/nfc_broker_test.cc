@@ -65,6 +65,11 @@ class FakeBackend final : public Backend {
   std::vector<std::pair<CardHandle, bool>> disconnects;
   CardHandle next = 100;
 
+  void SetOtherClients(int count) {
+    std::lock_guard<std::mutex> lock(mutex);
+    other_clients = count;
+  }
+
   void Insert() {
     std::lock_guard<std::mutex> lock(mutex);
     present = true;
@@ -179,9 +184,17 @@ struct Policy {
   std::atomic<int> starts{0};
   std::atomic<int> checks{0};
   std::atomic<int> finishes{0};
+  // The desktop host's foreground answer; without use_foreground the session
+  // has no foreground rule (as before the rule moved into the broker).
+  bool use_foreground = false;
+  std::atomic<bool> foreground{true};
+  uint32_t transient_ms = kForegroundTransientMs;
+  uint32_t held_tag_ms = kForegroundHeldTagMs;
+  // 0: settle for a shared connection at once (the tests that share a card).
+  uint32_t exclusive_wait_ms = 0;
 
   BrokerPolicy Callbacks() {
-    return BrokerPolicy{
+    BrokerPolicy callbacks{
         [this] { return live.load(); },
         [this]() -> int32_t {
           ++starts;
@@ -196,6 +209,11 @@ struct Policy {
           return true;
         },
     };
+    if (use_foreground) callbacks.foreground = [this] { return foreground.load(); };
+    callbacks.foreground_transient_ms = transient_ms;
+    callbacks.foreground_held_tag_ms = held_tag_ms;
+    callbacks.exclusive_wait_ms = exclusive_wait_ms;
+    return callbacks;
   }
 };
 
@@ -526,6 +544,250 @@ void Direct() {
         "direct: the new tag answers");
 }
 
+// --- the foreground rule and the reasons that reach the app -------------------------
+
+// Raw wire access for the cases the app-side session cannot time: commands
+// written ahead of the answers they wait for.
+bool WriteAll(HANDLE pipe, const void* data, DWORD size) {
+  DWORD written = 0;
+  return WriteFile(pipe, data, size, &written, nullptr) && written == size;
+}
+
+bool ReadAll(HANDLE pipe, void* data, DWORD size, int timeout_ms) {
+  auto* bytes = static_cast<BYTE*>(data);
+  const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout_ms);
+  while (size) {
+    DWORD ready = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &ready, nullptr)) return false;
+    if (!ready) {
+      if (GetTickCount64() >= deadline) return false;
+      Sleep(1);
+      continue;
+    }
+    DWORD got = 0;
+    if (!ReadFile(pipe, bytes, (std::min)(size, ready), &got, nullptr) || !got) return false;
+    bytes += got;
+    size -= got;
+  }
+  return true;
+}
+
+#pragma pack(push, 1)
+struct RawHello {
+  uint32_t magic, version, flags;
+};
+struct RawNext {
+  uint8_t op;
+  uint32_t wait;
+};
+struct RawTransceive {
+  uint8_t op;
+  uint64_t serial;
+  uint32_t length;
+  uint8_t apdu[5];
+};
+#pragma pack(pop)
+
+// The policy ends the session while a command waits: that command is answered
+// with the reason, in its own reply's shape, at once (not at the app's 5 s
+// exchange deadline, which is what 0x8007006D after a silent end was).
+void ReasonForWaitingCommand() {
+  FakeBackend fake;
+  for (int variant = 0; variant < 2; ++variant) {
+    Policy policy;
+    policy.use_foreground = true;
+    policy.foreground = false;  // lost right after the start
+    policy.transient_ms = 0;
+    policy.held_tag_ms = 0;
+    HANDLE app = INVALID_HANDLE_VALUE;
+    Host host(fake, Marked(), policy, &app);
+    const RawHello hello{kBrokerMagic, kBrokerVersion, kFlagNfcA};
+    const RawNext next{1, 50};
+    const RawTransceive transceive{2, 7, 5, {0x00, 0xB2, 0x01, 0x04, 0x00}};
+    // Hello and the first command go out together: the command waits while
+    // the host answers the Hello and then finds the foreground gone.
+    Check(WriteAll(app, &hello, sizeof(hello)), "reason: hello written");
+    Check(variant == 0 ? WriteAll(app, &next, sizeof(next))
+                       : WriteAll(app, &transceive, sizeof(transceive)),
+          "reason: command written ahead");
+    int32_t started = -1, status = 0;
+    const ULONGLONG before = GetTickCount64();
+    Check(ReadAll(app, &started, sizeof(started), 3000) && started == kScardSuccess,
+          "reason: the session started");
+    Check(ReadAll(app, &status, sizeof(status), 3000) && status == kRefusedNotForeground,
+          variant == 0 ? "reason: a waiting NextTag is answered: not in the foreground"
+                       : "reason: a waiting transceive is answered: not in the foreground");
+    if (variant == 1) {
+      uint32_t length = 99;
+      Check(ReadAll(app, &length, sizeof(length), 3000) && length == 0,
+            "reason: the transceive answer carries no bytes");
+    }
+    Check(GetTickCount64() - before < 2000, "reason: answered well before the exchange deadline");
+    const uint8_t ack = 0x41;
+    WriteAll(app, &ack, 1);
+    Check(host.Done(3000), "reason: the host returns after the acknowledgement");
+    CloseHandle(app);
+  }
+}
+
+// The app-side session keeps the reason: the poller's next call says why the
+// session ended, and IsoDep's transceive gets it too.
+void ReasonKeptByTheSession() {
+  FakeBackend fake;
+  fake.Insert();
+  Policy policy;
+  policy.use_foreground = true;
+  policy.transient_ms = 0;
+  policy.held_tag_ms = 0;
+  HANDLE app = INVALID_HANDLE_VALUE;
+  Host host(fake, Marked(), policy, &app);
+  int32_t status = 0;
+  auto session = OpenBrokeredSession(app, kFlagNfcA, &status);
+  TagInfo tag;
+  Check(session && session->NextTag(200, &tag) == kScardSuccess, "kept: tag delivered");
+  if (!session) return;
+  policy.foreground = false;
+  // Keep a command in flight so the host answers one with its reason.
+  int32_t rc = kScardSuccess;
+  Bytes response;
+  const ULONGLONG before = GetTickCount64();
+  for (int i = 0; i < 200 && rc == kScardSuccess; ++i) {
+    rc = session->Transceive(tag.serial, {0x00, 0xB2, 0x01, 0x04, 0x00}, &response);
+  }
+  Check(rc == kRefusedNotForeground || rc == kBrokerLost, "kept: the read ends");
+  Check(GetTickCount64() - before < 3000, "kept: without waiting for the exchange deadline");
+  if (rc == kRefusedNotForeground) {
+    Check(session->Present(tag.serial) == kRefusedNotForeground &&
+              session->NextTag(10, &tag) == kRefusedNotForeground,
+          "kept: later calls give the same reason");
+  }
+  Check(host.Done(3000), "kept: the host returns");
+}
+
+// A moment without the foreground (activation moving) does not end a session.
+void ForegroundTransient() {
+  FakeBackend fake;
+  Policy policy;
+  policy.use_foreground = true;
+  policy.transient_ms = 600;
+  policy.held_tag_ms = 600;
+  HANDLE app = INVALID_HANDLE_VALUE;
+  Host host(fake, Marked(), policy, &app);
+  int32_t status = 0;
+  auto session = OpenBrokeredSession(app, kFlagNfcA, &status);
+  Check(session != nullptr, "transient: session started");
+  if (!session) return;
+  TagInfo tag;
+  policy.foreground = false;
+  Check(session->NextTag(150, &tag) == kScardTimeout, "transient: still polling without it");
+  Sleep(100);
+  policy.foreground = true;
+  fake.Insert();
+  int32_t rc = kScardTimeout;
+  for (int i = 0; i < 10 && rc == kScardTimeout; ++i) rc = session->NextTag(100, &tag);
+  Check(rc == kScardSuccess, "transient: the session lived on and delivers the card");
+}
+
+// A read the user started in the foreground is finished even when the
+// foreground moves (the shell's device UI, another window), within the
+// held-tag allowance; after it, the session ends.
+void ForegroundHeldTag() {
+  FakeBackend fake;
+  fake.Insert();
+  Policy policy;
+  policy.use_foreground = true;
+  policy.transient_ms = 100;
+  policy.held_tag_ms = 800;
+  HANDLE app = INVALID_HANDLE_VALUE;
+  Host host(fake, Marked(), policy, &app);
+  int32_t status = 0;
+  auto session = OpenBrokeredSession(app, kFlagNfcB, &status);
+  TagInfo tag;
+  Check(session && session->NextTag(200, &tag) == kScardSuccess, "held: tag delivered");
+  if (!session) return;
+  policy.foreground = false;
+  const ULONGLONG lost = GetTickCount64();
+  Bytes response;
+  bool reading = true;
+  // The read goes on past the transient allowance: the app holds the tag.
+  while (GetTickCount64() - lost < 400) {
+    reading &= session->Transceive(tag.serial, {0x00, 0xB2, 0x01, 0x04, 0x00}, &response) ==
+               kScardSuccess;
+    Sleep(20);
+  }
+  Check(reading, "held: the read goes on without the foreground");
+  Check(session->Present(tag.serial) == kScardSuccess, "held: the tag is still present");
+  // Past the held-tag allowance the session ends.
+  Check(host.Done(3000), "held: the session ends after the allowance");
+  const ULONGLONG ended = GetTickCount64() - lost;
+  Check(ended >= 700 && ended < 3000, "held: not before the allowance");
+  bool reset = false;
+  Check(fake.Disconnected(&reset) && reset, "held: the exclusive card is released and reset");
+}
+
+// No new card is delivered without the foreground, even within the held-tag
+// allowance: that allowance finishes a card, it does not find one.
+void ForegroundNoNewTag() {
+  FakeBackend fake;
+  fake.Insert();
+  Policy policy;
+  policy.use_foreground = true;
+  policy.transient_ms = 100;
+  policy.held_tag_ms = 5000;
+  HANDLE app = INVALID_HANDLE_VALUE;
+  Host host(fake, Marked(), policy, &app);
+  int32_t status = 0;
+  auto session = OpenBrokeredSession(app, kFlagNfcA, &status);
+  TagInfo first;
+  Check(session && session->NextTag(200, &first) == kScardSuccess, "new tag: first delivered");
+  if (!session) return;
+  policy.foreground = false;
+  Sleep(200);  // past the transient allowance; the first card is still held
+  fake.Remove();
+  fake.Insert();
+  TagInfo second;
+  int32_t rc = kScardTimeout;
+  for (int i = 0; i < 20 && (rc == kScardTimeout || rc == kScardSuccess) && second.serial == 0; ++i) {
+    rc = session->NextTag(100, &second);
+  }
+  Check(second.serial == 0, "new tag: not delivered without the foreground");
+  Check(rc == kRefusedNotForeground || rc == kBrokerLost, "new tag: the session ends with why");
+}
+
+// Right after a card arrives, another client probing it is waited out for an
+// exclusive connection; one that keeps holding the card is shared with.
+void ExclusivePreferred() {
+  {
+    FakeBackend fake;
+    fake.SetOtherClients(1);  // Windows' device enumeration probing the new card
+    fake.Insert();
+    DirectSession session(fake, Marked(), kFlagNfcA, 1500);
+    std::thread done([&] {
+      Sleep(300);
+      fake.SetOtherClients(0);
+    });
+    TagInfo tag;
+    int32_t rc = kScardTimeout;
+    for (int i = 0; i < 20 && rc == kScardTimeout; ++i) rc = session.NextTag(100, &tag);
+    done.join();
+    Check(rc == kScardSuccess && !session.HeldShared(),
+          "exclusive: a probing client is waited out, the tag is exclusive");
+  }
+  {
+    FakeBackend fake;
+    fake.SetOtherClients(1);  // a vendor service that keeps every card
+    fake.Insert();
+    DirectSession session(fake, Marked(), kFlagNfcA, 300);
+    const ULONGLONG before = GetTickCount64();
+    TagInfo tag;
+    int32_t rc = kScardTimeout;
+    for (int i = 0; i < 20 && rc == kScardTimeout; ++i) rc = session.NextTag(100, &tag);
+    const ULONGLONG waited = GetTickCount64() - before;
+    Check(rc == kScardSuccess && session.HeldShared(), "exclusive: a holding client is shared with");
+    Check(waited >= 250 && waited < 2000, "exclusive: after the wait, not before");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -539,6 +801,12 @@ int main() {
   UnmarkedReader();
   ReaderCountQuery();
   Direct();
+  ReasonForWaitingCommand();
+  ReasonKeptByTheSession();
+  ForegroundTransient();
+  ForegroundHeldTag();
+  ForegroundNoNewTag();
+  ExclusivePreferred();
   if (g_failures != 0) {
     fprintf(stderr, "nfc_broker_test: %d of %d checks failed\n", g_failures, g_checks);
     return 1;
