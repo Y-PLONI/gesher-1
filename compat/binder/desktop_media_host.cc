@@ -96,9 +96,11 @@ int wmain(int argc, wchar_t** argv) {
       };
       // The broker applies the foreground rule (brokered_nfc.h's allowances):
       // a moment without it is ignored, a tag the app holds is finished.
-      nfc_broker::BrokerPolicy nfc_policy{live, start,
-          [&] { return check(Check::kNfcCheck); },
-          [&] { return check(Check::kNfcFinish); }};
+      nfc_broker::BrokerPolicy nfc_policy;
+      nfc_policy.live = live;
+      nfc_policy.start = start;
+      nfc_policy.authorized = [&] { return check(Check::kNfcCheck); };
+      nfc_policy.finish = [&] { return check(Check::kNfcFinish); };
       nfc_policy.foreground = foreground;
       nfc_broker::ServeBrokeredNfc(data, nfc_broker::WinScardBackend(),
           nfc_broker::ParseReaderMarkings(markings), nfc_policy);

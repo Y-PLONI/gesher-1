@@ -398,7 +398,7 @@ std::wstring CrashReports(const std::wstring& folder) {
   const ULONGLONG now = ticks(now_ft), then = ticks(newest_time);
   const unsigned long long age_s = now > then ? (now - then) / 10000000ULL : 0;
   wchar_t buf[96];
-  swprintf(buf, 96, L"dumps=%zu newest=", count);
+  swprintf(buf, 96, L"dumps=%llu newest=", static_cast<unsigned long long>(count));
   wchar_t tail[64];
   swprintf(tail, 64, L" (%llu bytes, %llu s old)", static_cast<unsigned long long>(newest_size), age_s);
   return buf + newest + tail;
