@@ -167,6 +167,13 @@ jobs:
           javac -d out-darkening-policy app/java/com/gesher/app/webview/WebViewDarkening.java tests/webview-darkening/WebViewDarkeningTest.java
           java -cp out-darkening-policy com.gesher.app.webview.WebViewDarkeningTest
 
+      - name: Verify WebView recovery from a failed WebView2 process
+        if: inputs.apk
+        run: |
+          mkdir -p out-recovery-policy
+          javac -encoding UTF-8 -Xlint:all -Werror -d out-recovery-policy app/java/com/gesher/app/webview/WebViewRecovery.java tests/webview-recovery/WebViewRecoveryTest.java
+          java -cp out-recovery-policy com.gesher.app.webview.WebViewRecoveryTest
+
       - name: Verify WebView data directory names for every Android suffix
         if: inputs.apk
         run: |
