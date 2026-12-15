@@ -616,7 +616,7 @@ function Confirm-AuthorityNotice($Failure, $Notice) {
     if ($profileEntry.Count -ne 1 -or $profileEntry[0].Substring('GESHER_PROFILE='.Length).TrimEnd('\') -ine $customProfile.TrimEnd('\')) {
         Fail "$label`: the notice's GESHER_PROFILE is '$($profileEntry -join ';')', not the custom profile $customProfile"
     }
-    $leaked = @($environment | Where-Object { $_ -match '^(GESHER_(LOCALES|SANDBOX|REQUIRE_BOOT_IMAGE|APP_WINDOW|BINDER|APP_PACKAGE|SHORTCUTS)|ANDROID_(DATA|ROOT|ART_ROOT|I18N_ROOT|TZDATA_ROOT))=' })
+    $leaked = @($environment | Where-Object { $_ -match '^(GESHER_(SANDBOX|REQUIRE_BOOT_IMAGE|APP_WINDOW|BINDER|APP_PACKAGE|SHORTCUTS)|ANDROID_(DATA|ROOT|ART_ROOT|I18N_ROOT|TZDATA_ROOT))=' })
     if ($leaked) { Fail "$label`: the notice inherited variables of the CI step or the app: $($leaked -join '; ')" }
     $detail = [ordered]@{ pid = $noticePid; parent = [int]$info.ParentProcessId; authority = $authority.ProcessId
         command = $command; created = $created; appExited = $Failure.Exited; token = $facts; text = $text
@@ -749,7 +749,7 @@ function Invoke-RestartCase {
             Fail "$label`: the restart's gesher-app.exe was not the ordinary `launch $package`: $line"
         }
     }
-    if (-not $commandLines.Count) { Step "$label`: the gesher-app.exe command line was not observed in time (the child and its default activity are); not required" }
+    if (-not $commandLines.Count) { Fail "$label`: the restart's gesher-app.exe command line was not observed" }
     # The ordinary application lifecycle: the default WebActivity resumes and shows its window.
     $appUntil = [DateTime]::UtcNow.AddSeconds(240)
     $window = $null

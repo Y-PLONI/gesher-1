@@ -103,6 +103,7 @@ bool g_cleanup_queued = false;
 bool g_shutdown_ok = false;
 bool g_thread_ready = false;
 bool g_owner_cleanup_ok = false;  // only the WebView STA writes this
+bool g_retired_service_cleanup_ok = true;  // failures survive a later service replacement
 ATOM g_task_class = 0, g_container_class = 0, g_parking_class = 0;
 bool (*g_thread_exit)() = nullptr;
 
@@ -2609,7 +2610,7 @@ void WithCoreWebView(std::function<void(ICoreWebView2*)> fn) {
     g_service->bridge_guarded = false;
     CancelBridgeRequests(g_service.get());
     const bool cleaned = FinishDestroy(g_service);
-    g_owner_cleanup_ok = g_owner_cleanup_ok && cleaned;
+    g_retired_service_cleanup_ok = g_retired_service_cleanup_ok && cleaned;
     g_service.reset();
   }
   if (!g_service) {
@@ -2793,7 +2794,7 @@ void TryShutdown() {
   }
   g_env.Reset();
   g_global_callback = nullptr;
-  g_owner_cleanup_ok = ok;
+  g_owner_cleanup_ok = ok && g_retired_service_cleanup_ok;
   PostQuitMessage(0);
 }
 

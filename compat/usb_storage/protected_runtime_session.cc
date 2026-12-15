@@ -1549,8 +1549,12 @@ DWORD Session::StopInstallation(const std::wstring& package, const std::wstring&
   // failure record is dropped and an open notice for the package closes.
   if (const auto notice = app_failure_notices_.find(package); notice != app_failure_notices_.end()) {
     const DWORD status = notice->second->Stop(5000);
-    if (status == ERROR_SUCCESS) app_failure_notices_.erase(notice);
-    else result = status;
+    // Stop caches its first result. A previous timeout must not poison later
+    // uninstall/update attempts after this exact retained process has ended.
+    const DWORD ended = WaitForSingleObject(notice->second->process(), 0);
+    if (ended == WAIT_OBJECT_0) app_failure_notices_.erase(notice);
+    else if (ended == WAIT_FAILED) result = GetLastError();
+    else result = status == ERROR_SUCCESS ? ERROR_BUSY : status;
   }
   for (auto& [id, child] : processes_) {
     if (child->package != package || child->installation != installation) continue;

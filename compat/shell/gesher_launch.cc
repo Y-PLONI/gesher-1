@@ -319,7 +319,7 @@ bool HasAppLauncher(const std::wstring& here) {
 //    the interactive desktop user and gesher-app is here. No report path (the
 //    device's logs are not the desktop user's files) and no process to wait for.
 //    The environment is the authority's (the desktop user's own, with the
-//    device's profile), without guest variables.
+//    device's profile), preserving the desktop user's settings.
 // Then `restart` is the package: wWinMain launches it as its Start menu shortcut
 // does. Returns the exit code otherwise.
 int ShowAppCrash(int argc, LPWSTR* argv, std::wstring* restart) {
