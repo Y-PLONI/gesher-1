@@ -1,0 +1,866 @@
+# Copyright (C) 2026 The Gesher Authors
+# All rights reserved.
+#
+# The installed, protected WebView process-failure notice and its consented restart
+# (PR #859, docs/app-crash-notices.md), end to end on the installed product:
+#
+#   installed gesher-app.exe -> protected authority (Dispatch kReportWebViewFailure ->
+#   Serve -> Reap after exit code 1 -> AuthorityLaunch::CreateDesktop) -> the installed
+#   gesher-launch.exe notice under the authority-created desktop token -> Close / X /
+#   uninstall / shutdown start nothing, Restart starts the installed gesher-app.exe
+#   `launch PACKAGE` in the same custom profile.
+#
+# The app is the real webapp.apk fixture (tests/apps/webapp), admitted as any APK is,
+# running ProcessFailureActivity$RendererUnhandled: its own WebView2 renderer is killed
+# through the real CDP host, the real Java provider's onRenderProcessGone returns false,
+# and the app ends with exit code 1. Nothing here edits production code, the policy
+# environment, the ACLs of the private realm or a runner/GitHub setting.
+#
+# Run it on the elevated, interactive, disposable CI host after the installer, the
+# protected authority service and the machine WebView2 runtime are in place. It never
+# skips: a missing authority, runtime, window or notice fails. A separate GESHER_PROFILE
+# keeps every other fixture's device and data untouched; everything it creates is
+# removed again through gesher-app (uninstall, shutdown) before it returns.
+param(
+    [Parameter(Mandatory)][string] $RuntimeDirectory,
+    [Parameter(Mandatory)][string] $Apk,
+    [Parameter(Mandatory)][string] $EvidenceDirectory,
+    [ValidateSet('close', 'close-window', 'uninstall', 'shutdown', 'restart')]
+    [string[]] $Cases = @('close', 'close-window', 'uninstall', 'shutdown', 'restart')
+)
+$ErrorActionPreference = 'Stop'
+$package = 'com.gesher.webapp'
+$failureActivity = 'com.gesher.webapp.ProcessFailureActivity$RendererUnhandled'
+$restartActivityMarker = 'WebActivity onResume'
+# The fixture's own lines (ProcessFailureActivity), written by the app process itself.
+$crashMarker = 'WebView process fixture: crashing renderer background=false'
+$callbackMarker = 'WebView process fixture: onRenderProcessGone handled=false background=false'
+$failureMarker = 'com.gesher.app.webview.WebViewProcessFailure'
+# Win32 dialog ids of the notice (compat/windows/host_dialog_theme.h): the restart offer
+# is IDYES (Restart app) and IDCANCEL (Close, the default); the plain notice has IDOK only.
+$idOk = 1; $idCancel = 2; $idYes = 6
+$wmClose = 0x0010
+
+$runtime = (Resolve-Path -LiteralPath $RuntimeDirectory).Path
+$apkPath = (Resolve-Path -LiteralPath $Apk).Path
+$gesherApp = Join-Path $runtime 'gesher-app.exe'
+$gesherLaunch = Join-Path $runtime 'gesher-launch.exe'
+foreach ($required in $gesherApp, $gesherLaunch) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "The installed runtime has no $required" }
+}
+$null = New-Item -ItemType Directory -Force $EvidenceDirectory
+$evidence = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
+. (Join-Path $PSScriptRoot 'PrivateRuntimeLogs.ps1')
+if (-not ('PortableRuntimeProcess' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot '../helpers/PortableRuntimeProcess.cs')
+}
+
+function Fail([string] $Message) { throw "WebView protected restart: $Message" }
+function Step([string] $Message) { Write-Host "INFO  webview restart: $Message" }
+$script:Summary = [ordered]@{}
+function Pass([string] $Message) {
+    Write-Host "PASS  webview restart: $Message"
+    if ($env:GITHUB_STEP_SUMMARY) { "PASS  installer: $Message" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY }
+}
+
+# --- The CI host: elevated, interactive, WebView2 present, authority installed ------------
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Fail 'the gate observes private processes and logs, so it needs the elevated disposable CI host'
+}
+$currentSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+if ($currentSession -eq 0 -or -not [Environment]::UserInteractive) {
+    Fail "this host has no interactive desktop session (session $currentSession); the notice cannot be shown"
+}
+$currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$webViewClient = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+$machineWebView = foreach ($key in "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\$webViewClient",
+                                   "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$webViewClient") {
+    $version = (Get-ItemProperty -LiteralPath $key -Name pv -ErrorAction SilentlyContinue).pv
+    if ($version -and $version -ne '0.0.0.0') { $version }
+}
+if (-not $machineWebView) { Fail 'the machine WebView2 runtime the protected account needs is not installed' }
+
+# The service is manual-start: its image and runtime directory are known from the
+# installation; a notice can only come from it while it runs (-Running).
+function Get-Authority([switch] $Running) {
+    $service = Get-CimInstance Win32_Service -Filter "Name = 'GesherUsbAuthority'"
+    if (-not $service -or $service.StartName -ine 'LocalSystem' -or $service.PathName -notmatch '^"([^"]+)"(?:\s|$)') {
+        Fail 'the installed LocalSystem protected authority service is not installed'
+    }
+    $image = $Matches[1]
+    if ($Running -and ($service.State -ne 'Running' -or $service.ProcessId -le 0)) {
+        Fail "the installed protected authority service is not running (state $($service.State))"
+    }
+    [pscustomobject]@{ ProcessId = [int]$service.ProcessId; Image = $image
+        Runtime = Join-Path (Split-Path -Parent $image) 'runtime' }
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class GesherWindowInfo { public IntPtr Handle; public int Pid; public string ClassName; public bool Visible; }
+public sealed class GesherControlInfo { public IntPtr Handle; public int Id; public string ClassName; public string Text; }
+public sealed class GesherProcessInfo { public int Pid; public int Parent; public long Created; public string Name; public string Image; }
+
+// Elevated CI-only observation of the exact processes of this one gate.
+public static class GesherWebViewRestart {
+    delegate bool EnumProc(IntPtr window, IntPtr parameter);
+    [StructLayout(LayoutKind.Sequential)] struct Luid { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct Privileges { public uint Count; public Luid Id; public uint Attributes; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ProcessEntry {
+        public uint Size, Usage, ProcessId; public IntPtr DefaultHeap; public uint ModuleId, Threads, ParentProcessId;
+        public int PriorityClass; public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string ExeFile;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, int timeout);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder image, ref uint size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetLongPathNameW(string path, StringBuilder result, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snapshot, ref ProcessEntry entry);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr buffer, int length, out int needed);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool IsTokenRestricted(IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr text);
+    [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool LookupPrivilegeValueW(string system, string name, out Luid luid);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool disable, ref Privileges state, uint size, out Privileges previous, out uint returned);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr parameter);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr parameter);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder text, int capacity);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr SendMessageTimeoutText(IntPtr window, uint message, IntPtr capacity, StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+
+    // The elevated observer is not an ordinary desktop client: the service-owned app
+    // process is SYSTEM-only. Enable SeDebugPrivilege only around the one query and
+    // restore the exact previous state (as tests/windows/shell/InstalledAppIsolationChecks.ps1).
+    sealed class DebugScope : IDisposable {
+        IntPtr token; Privileges previous;
+        public DebugScope() {
+            if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) throw new Win32Exception();
+            try {
+                Luid luid;
+                if (!LookupPrivilegeValueW(null, "SeDebugPrivilege", out luid)) throw new Win32Exception();
+                var enabled = new Privileges { Count = 1, Id = luid, Attributes = 2 };
+                uint returned;
+                if (!AdjustTokenPrivileges(token, false, ref enabled, (uint)Marshal.SizeOf(typeof(Privileges)), out previous, out returned)) throw new Win32Exception();
+                int error = Marshal.GetLastWin32Error();
+                if (error != 0) throw new Win32Exception(error, "Enable debug privilege for elevated test observation");
+            } catch { CloseHandle(token); token = IntPtr.Zero; throw; }
+        }
+        public void Dispose() {
+            if (token == IntPtr.Zero) return;
+            try {
+                Privileges ignored; uint returned;
+                if (previous.Count != 0) {
+                    if (!AdjustTokenPrivileges(token, false, ref previous, (uint)Marshal.SizeOf(typeof(Privileges)), out ignored, out returned)) throw new Win32Exception();
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != 0) throw new Win32Exception(error, "Restore elevated test observer privilege");
+                }
+            } finally { CloseHandle(token); token = IntPtr.Zero; }
+        }
+    }
+
+    // QUERY_LIMITED_INFORMATION | SYNCHRONIZE: exit code, times, token, wait. Retained
+    // so that the exact process object is observed, never a reused id.
+    public static IntPtr Open(int pid) {
+        IntPtr process = OpenProcess(0x101000, false, pid);
+        if (process != IntPtr.Zero) return process;
+        int plain = Marshal.GetLastWin32Error();
+        if (plain != 5) throw new Win32Exception(plain, "Open process " + pid);
+        using (new DebugScope()) {
+            process = OpenProcess(0x101000, false, pid);
+            if (process == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "Open protected process " + pid);
+        }
+        return process;
+    }
+    public static void Close(IntPtr process) { if (process != IntPtr.Zero) CloseHandle(process); }
+    public static bool Exited(IntPtr process, int timeout) {
+        uint state = WaitForSingleObject(process, timeout);
+        if (state == 0xffffffff) throw new Win32Exception();
+        return state == 0;
+    }
+    // STILL_ACTIVE (259) while it runs.
+    public static uint ExitCode(IntPtr process) {
+        uint code;
+        if (!GetExitCodeProcess(process, out code)) throw new Win32Exception();
+        return code;
+    }
+    // {creation, exit} as FILETIME values; the exit time is zero while it runs.
+    public static long[] Times(IntPtr process) {
+        long created, exited, kernel, user;
+        if (!GetProcessTimes(process, out created, out exited, out kernel, out user)) throw new Win32Exception();
+        return new[] { created, exited };
+    }
+    public static string HandleImage(IntPtr process) {
+        var image = new StringBuilder(32768); uint size = (uint)image.Capacity;
+        return QueryFullProcessImageNameW(process, 0, image, ref size) ? image.ToString() : "";
+    }
+    public static string ImagePath(int pid) {
+        IntPtr process = OpenProcess(0x1000, false, pid);
+        if (process == IntPtr.Zero) return "";
+        try { return HandleImage(process); } finally { CloseHandle(process); }
+    }
+    public static string LongPath(string path) {
+        var result = new StringBuilder(32768);
+        uint length = GetLongPathNameW(path, result, (uint)result.Capacity);
+        return length == 0 || length >= result.Capacity ? path : result.ToString();
+    }
+    // Only an exact, already verified process of this gate (a stuck notice): its identity is
+    // re-checked against the creation time retained when it was verified.
+    public static bool TerminateExact(int pid, long created) {
+        IntPtr process = OpenProcess(0x101001, false, pid);
+        if (process == IntPtr.Zero) return false;
+        try {
+            long birth, exited, kernel, user;
+            if (!GetProcessTimes(process, out birth, out exited, out kernel, out user) || birth != created) return false;
+            return TerminateProcess(process, 1);
+        } finally { CloseHandle(process); }
+    }
+
+    static string TokenSid(IntPtr token, int kind) {
+        int needed;
+        GetTokenInformation(token, kind, IntPtr.Zero, 0, out needed);
+        IntPtr buffer = Marshal.AllocHGlobal(needed);
+        try {
+            if (!GetTokenInformation(token, kind, buffer, needed, out needed)) throw new Win32Exception();
+            IntPtr sid = Marshal.ReadIntPtr(buffer), text;
+            if (!ConvertSidToStringSidW(sid, out text)) throw new Win32Exception();
+            try { return Marshal.PtrToStringUni(text); } finally { LocalFree(text); }
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+    static uint TokenUInt(IntPtr token, int kind) {
+        IntPtr buffer = Marshal.AllocHGlobal(4); int written;
+        try {
+            if (!GetTokenInformation(token, kind, buffer, 4, out written)) throw new Win32Exception();
+            return (uint)Marshal.ReadInt32(buffer);
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+    static uint IntegrityRid(IntPtr token) {
+        int needed;
+        GetTokenInformation(token, 25, IntPtr.Zero, 0, out needed);
+        IntPtr buffer = Marshal.AllocHGlobal(needed);
+        try {
+            if (!GetTokenInformation(token, 25, buffer, needed, out needed)) throw new Win32Exception();
+            IntPtr sid = Marshal.ReadIntPtr(buffer);
+            int count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+            return (uint)Marshal.ReadInt32(GetSidSubAuthority(sid, (uint)(count - 1)));
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+    // key=value lines of the process's token: the user, the session, AppContainer,
+    // elevation, restriction and the mandatory integrity level (0x2000 is Medium).
+    public static string[] TokenFacts(IntPtr process) {
+        using (new DebugScope()) {
+            IntPtr token;
+            if (!OpenProcessToken(process, 8, out token)) throw new Win32Exception();
+            try {
+                return new[] {
+                    "user=" + TokenSid(token, 1),
+                    "session=" + TokenUInt(token, 12),
+                    "appcontainer=" + TokenUInt(token, 29),
+                    "elevated=" + TokenUInt(token, 20),
+                    "restricted=" + (IsTokenRestricted(token) ? 1 : 0),
+                    "integrity=0x" + IntegrityRid(token).ToString("x")
+                };
+            } finally { CloseHandle(token); }
+        }
+    }
+
+    public static GesherWindowInfo[] TopWindows() {
+        var list = new List<GesherWindowInfo>();
+        EnumProc visit = delegate (IntPtr window, IntPtr unused) {
+            int pid; GetWindowThreadProcessId(window, out pid);
+            var name = new StringBuilder(256); GetClassNameW(window, name, name.Capacity);
+            list.Add(new GesherWindowInfo { Handle = window, Pid = pid, ClassName = name.ToString(), Visible = IsWindowVisible(window) });
+            return true;
+        };
+        EnumWindows(visit, IntPtr.Zero);
+        GC.KeepAlive(visit);
+        return list.ToArray();
+    }
+    // The dialog's children with their control ids and live text. GetWindowText cannot
+    // read another process's EDIT contents; WM_GETTEXT is marshalled by Windows and bounded.
+    public static GesherControlInfo[] Controls(IntPtr dialog) {
+        var list = new List<GesherControlInfo>();
+        EnumProc visit = delegate (IntPtr child, IntPtr unused) {
+            var name = new StringBuilder(256); GetClassNameW(child, name, name.Capacity);
+            var text = new StringBuilder(16384); UIntPtr result;
+            string value = SendMessageTimeoutText(child, 0x000D, (IntPtr)text.Capacity, text, 0x3, 1000, out result) != IntPtr.Zero
+                ? text.ToString() : "";
+            list.Add(new GesherControlInfo { Handle = child, Id = GetDlgCtrlID(child), ClassName = name.ToString(), Text = value });
+            return true;
+        };
+        EnumChildWindows(dialog, visit, IntPtr.Zero);
+        GC.KeepAlive(visit);
+        return list.ToArray();
+    }
+    // BM_CLICK on the dialog's own button: its real click handler runs and answers the dialog.
+    public static bool Click(IntPtr dialog, int id) {
+        IntPtr button = GetDlgItem(dialog, id);
+        return button != IntPtr.Zero && PostMessageW(button, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+    }
+    public static bool Post(IntPtr window, uint message) { return PostMessageW(window, message, IntPtr.Zero, IntPtr.Zero); }
+
+    // Every process that starts while it runs: id, parent, creation time and image, so
+    // that "the notice started nothing before Restart" and "Restart ran the installed
+    // gesher-app.exe as the notice's own child" are observed, not assumed.
+    public sealed class Watch : IDisposable {
+        readonly object gate = new object();
+        readonly List<GesherProcessInfo> seen = new List<GesherProcessInfo>();
+        readonly HashSet<int> alive = new HashSet<int>();
+        readonly Thread thread;
+        volatile bool stop;
+        public Watch() { thread = new Thread(Run); thread.IsBackground = true; thread.Start(); }
+        void Run() { while (!stop) { try { Scan(); } catch (Exception) { } Thread.Sleep(20); } }
+        void Scan() {
+            IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
+            if (snapshot == new IntPtr(-1)) return;
+            var current = new HashSet<int>();
+            try {
+                var entry = new ProcessEntry();
+                entry.Size = (uint)Marshal.SizeOf(typeof(ProcessEntry));
+                bool more = Process32FirstW(snapshot, ref entry);
+                while (more) {
+                    int pid = (int)entry.ProcessId;
+                    current.Add(pid);
+                    if (!alive.Contains(pid)) Record(pid, (int)entry.ParentProcessId, entry.ExeFile);
+                    more = Process32NextW(snapshot, ref entry);
+                }
+            } finally { CloseHandle(snapshot); }
+            alive.IntersectWith(current);
+        }
+        void Record(int pid, int parent, string name) {
+            var item = new GesherProcessInfo { Pid = pid, Parent = parent, Name = name, Image = "" };
+            IntPtr process = OpenProcess(0x1000, false, pid);
+            if (process != IntPtr.Zero) {
+                try {
+                    long created, exited, kernel, user;
+                    if (GetProcessTimes(process, out created, out exited, out kernel, out user)) item.Created = created;
+                    item.Image = HandleImage(process);
+                } finally { CloseHandle(process); }
+            }
+            lock (gate) { seen.Add(item); }
+            alive.Add(pid);
+        }
+        // Processes created after `root` (same id and creation time) through parent links.
+        public GesherProcessInfo[] Descendants(int root, long created) {
+            lock (gate) {
+                var pids = new List<int> { root };
+                var times = new List<long> { created };
+                var result = new List<GesherProcessInfo>();
+                bool grew = true;
+                while (grew) {
+                    grew = false;
+                    foreach (var item in seen) {
+                        if (result.Contains(item)) continue;
+                        for (int i = 0; i < pids.Count; i++) {
+                            if (item.Parent == pids[i] && item.Created >= times[i]) {
+                                result.Add(item); pids.Add(item.Pid); times.Add(item.Created); grew = true; break;
+                            }
+                        }
+                    }
+                }
+                return result.ToArray();
+            }
+        }
+        // Processes with this image name that were created at or after a FILETIME.
+        public GesherProcessInfo[] Since(long fileTime, string name) {
+            lock (gate) {
+                var result = new List<GesherProcessInfo>();
+                foreach (var item in seen) {
+                    if (item.Created >= fileTime && string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase)) result.Add(item);
+                }
+                return result.ToArray();
+            }
+        }
+        public void Dispose() { stop = true; thread.Join(2000); }
+    }
+}
+'@
+
+# --- Constants of the isolated profile ---------------------------------------------------
+$temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+$customProfile = Join-Path $temp ('gesher-webview-restart-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$null = New-Item -ItemType Directory -Force $customProfile
+$customRealm = Get-GesherPrivateRealmForTest $customProfile
+$defaultRealm = Get-GesherPrivateRealmForTest ''
+$launchImage = [GesherWebViewRestart]::LongPath($gesherLaunch)
+$appImage = [GesherWebViewRestart]::LongPath($gesherApp)
+$offerEnglish = 'not saved before it closed is lost'
+$offerHebrew = [regex]::Unescape('\u05db\u05dc \u05de\u05d4 \u05e9\u05dc\u05d0 \u05e0\u05e9\u05de\u05e8 \u05dc\u05e4\u05e0\u05d9 \u05e9\u05e0\u05e1\u05d2\u05e8\u05d4 \u05d0\u05d1\u05d3')
+$deviceEnglish = 'export the Gesher logs from the Control Center'
+$deviceHebrew = [regex]::Unescape('\u05dc\u05d9\u05d9\u05e6\u05d0 \u05d0\u05ea \u05d9\u05d5\u05de\u05e0\u05d9 \u05d2\u05e9\u05e8')
+$restartLabels = @('Restart app', [regex]::Unescape('\u05d4\u05e4\u05e2\u05dc\u05d4 \u05de\u05d7\u05d3\u05e9'))
+$closeLabels = @('Close', [regex]::Unescape('\u05e1\u05d2\u05d9\u05e8\u05d4'))
+
+$script:Handles = [Collections.Generic.List[IntPtr]]::new()
+$script:Watch = $null
+$script:Notices = [Collections.Generic.List[object]]::new()
+
+# --- Logs: the elevated test host's sanctioned read of the private realm ----------------
+function Read-SharedText([string] $Path) {
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+        [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    try {
+        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8)
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+function Get-AppLog {
+    $path = Get-GesherPrivateAppLogForTest $package $customProfile -AllowMissing
+    $text = ''
+    if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) { $text = Read-SharedText $path }
+    [pscustomobject]@{ Path = $path; Text = $text }
+}
+function New-LogMark { $log = Get-AppLog; [pscustomobject]@{ Path = $log.Path; Length = $log.Text.Length } }
+function Get-LogSince($Mark) {
+    $log = Get-AppLog
+    # A reinstall gets a new installation owner and so a new log; a rotated one starts over.
+    if ($log.Path -ne $Mark.Path -or $log.Text.Length -lt $Mark.Length) { return $log.Text }
+    return $log.Text.Substring($Mark.Length)
+}
+function Get-AppProcessLines([string] $Text) {
+    @([regex]::Matches($Text, 'app process for ' + [regex]::Escape($package) + ': pid (\d+), start seq (\d+)'))
+}
+
+# --- The installed gesher-app.exe, in the isolated profile --------------------------------
+function Start-GesherCommand([string] $Label, [string[]] $Arguments) {
+    $log = Join-Path $evidence "$Label.log"
+    $quoted = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $start = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, ('/d /s /c ""{0}" {1} > "{2}" 2>&1"' -f $gesherApp, $quoted, $log))
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    # What the CI step set for its own headless runs must not reach this one; the
+    # desktop notice's launch has none of it either.
+    foreach ($name in 'GESHER_APP_WINDOW', 'GESHER_CRASH_DIALOGS', 'GESHER_LOG_EXECUTION',
+                      'GESHER_LAUNCH_DETACH', 'GESHER_PORTABLE') {
+        [void]$start.Environment.Remove($name)
+    }
+    $start.Environment['GESHER_PROFILE'] = $customProfile
+    $start.Environment['GESHER_SHORTCUTS'] = '0'
+    [pscustomobject]@{ Process = [Diagnostics.Process]::Start($start); Log = $log; Label = $Label }
+}
+function Wait-GesherCommand($Run, [int] $Seconds, [int[]] $Exit = @(0)) {
+    if (-not $Run.Process.WaitForExit($Seconds * 1000)) { Fail "$($Run.Label) did not finish within ${Seconds}s (see $($Run.Log))" }
+    [void]$Run.Process.WaitForExit()
+    $text = if (Test-Path -LiteralPath $Run.Log) { Get-Content -Raw -LiteralPath $Run.Log } else { '' }
+    if ($Exit -notcontains $Run.Process.ExitCode) { Fail "$($Run.Label) exited $($Run.Process.ExitCode): $text" }
+    $text
+}
+function Install-Fixture([string] $Label) {
+    $run = Start-GesherCommand $Label @('install', $apkPath)
+    $out = Wait-GesherCommand $run 300
+    if ($out -notmatch ('(?m)^installed\t' + [regex]::Escape($package) + '\t')) { Fail "install did not report $package`: $out" }
+}
+function Get-DevicePids {
+    $state = Join-Path $customRealm 'data\system\gesher-device'
+    if (-not (Test-Path -LiteralPath $state)) { return @() }
+    $found = foreach ($line in Get-Content -LiteralPath $state) {
+        if ($line -match '^(system_server|servicemanager|binderd)=(\d+)$') { [int]$Matches[2] }
+    }
+    @($found | Where-Object { $_ -and (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
+}
+
+# --- The failing app: the exact process, its exit code and its end time -----------------
+function Invoke-FailureRun([string] $Label) {
+    $authority = Get-Authority
+    $mark = New-LogMark
+    $run = Start-GesherCommand "$Label-launch" @('launch', $package, '--window', '--activity', $failureActivity)
+    $pattern = 'app process for ' + [regex]::Escape($package) + ': pid (\d+), start seq (\d+)'
+    $until = [DateTime]::UtcNow.AddSeconds(300)
+    $match = $null
+    while ($true) {
+        $match = [regex]::Match((Get-LogSince $mark), $pattern)
+        if ($match.Success) { break }
+        if ($run.Process.HasExited) { Fail "$Label`: the launch ended (exit $($run.Process.ExitCode)) before the app process started: $(Get-Content -Raw -LiteralPath $run.Log)" }
+        if ([DateTime]::UtcNow -ge $until) { Fail "$Label`: no app process started within 300 s" }
+        Start-Sleep -Milliseconds 100
+    }
+    $appPid = [int]$match.Groups[1].Value
+    try { $handle = [GesherWebViewRestart]::Open($appPid) }
+    catch { Fail "$Label`: could not retain app process ${appPid}: $($_.Exception.Message)" }
+    $script:Handles.Add($handle)
+    $image = [GesherWebViewRestart]::LongPath([GesherWebViewRestart]::HandleImage($handle))
+    $expectedImage = [GesherWebViewRestart]::LongPath((Join-Path $authority.Runtime 'dalvikvm.exe'))
+    if ($image -ine $expectedImage) { Fail "$Label`: app process $appPid is '$image', not the protected runtime's $expectedImage" }
+    $times = [GesherWebViewRestart]::Times($handle)
+    # The app ends by itself (the ordinary uncaught-failure exit); nobody kills it here.
+    $until = [DateTime]::UtcNow.AddSeconds(240)
+    while (-not [GesherWebViewRestart]::Exited($handle, 100)) {
+        if ([DateTime]::UtcNow -ge $until) { Fail "$Label`: app process $appPid did not end within 240 s of its start: $(Get-LogSince $mark)" }
+    }
+    $times = [GesherWebViewRestart]::Times($handle)
+    $code = [GesherWebViewRestart]::ExitCode($handle)
+    $text = ''
+    $logUntil = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $text = Get-LogSince $mark
+        $have = $text.Contains($crashMarker) -and $text.Contains($callbackMarker) -and $text.Contains($failureMarker)
+        if (-not $have) { Start-Sleep -Milliseconds 200 }
+    } while (-not $have -and [DateTime]::UtcNow -lt $logUntil)
+    Write-Evidence "$Label-app.log" $text
+    if ($code -ne 1) { Fail "$Label`: the app process exited with $code, not 1 (the ordinary uncaught-failure exit)`n$text" }
+    foreach ($need in $crashMarker, $callbackMarker, $failureMarker) {
+        if (-not $text.Contains($need)) { Fail "$Label`: the app's log lacks '$need' (the real renderer failure through the Java provider)`n$text" }
+    }
+    if ($text -match 'crash notice unavailable') { Fail "$Label`: the authority refused the report and the app fell back to its own notice`n$text" }
+    Step "$Label`: app pid $appPid ended with exit code 1 (renderer killed through CDP, onRenderProcessGone returned false)"
+    [pscustomobject]@{ Label = $Label; Mark = $mark; Handle = $handle; Pid = $appPid; Created = $times[0]; Exited = $times[1]
+        ExitCode = $code; Launch = $run; AppLines = @(Get-AppProcessLines $text).Count }
+}
+function Write-Evidence([string] $Name, [string] $Text) { [IO.File]::WriteAllText((Join-Path $evidence $Name), $Text) }
+
+# --- The notice, from the authority ----------------------------------------------------------
+function Get-NoticeWindows {
+    foreach ($window in [GesherWebViewRestart]::TopWindows()) {
+        if (-not $window.Visible -or $window.ClassName -ne '#32770') { continue }
+        $image = [GesherWebViewRestart]::ImagePath($window.Pid)
+        if ($image -and [GesherWebViewRestart]::LongPath($image) -ieq $launchImage) { $window }
+    }
+}
+function Get-NoticeText($Controls) { (@($Controls) | ForEach-Object { $_.Text }) -join "`n" }
+function Wait-Notice([string] $Label, [int] $Seconds) {
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ([DateTime]::UtcNow -lt $until) {
+        foreach ($window in @(Get-NoticeWindows)) {
+            $controls = @([GesherWebViewRestart]::Controls($window.Handle))
+            if ((Get-NoticeText $controls).Contains($package)) {
+                # The dialog's body and buttons are created in turn: settle on the buttons.
+                $settle = [DateTime]::UtcNow.AddSeconds(5)
+                while (-not ($controls | Where-Object { $_.Id -in $idOk, $idYes, $idCancel }) -and [DateTime]::UtcNow -lt $settle) {
+                    Start-Sleep -Milliseconds 100
+                    $controls = @([GesherWebViewRestart]::Controls($window.Handle))
+                }
+                return [pscustomobject]@{ Window = $window; Controls = $controls; Text = (Get-NoticeText $controls) }
+            }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    Fail "$Label`: no desktop notice for $package appeared within ${Seconds}s of the app's end (the authority's Reap -> CreateDesktop launch)"
+}
+function Find-Control($Notice, [int] $Id) { @($Notice.Controls | Where-Object { $_.Id -eq $Id }) | Select-Object -First 1 }
+
+# The notice is the authority's: the installed gesher-launch.exe with the fixed command,
+# created by the authority service after the exact app process ended, under the desktop
+# user's ordinary token, offering Restart app / Close.
+function Confirm-AuthorityNotice($Failure, $Notice) {
+    $label = $Failure.Label
+    $authority = Get-Authority -Running
+    $noticePid = $Notice.Window.Pid
+    $info = Get-CimInstance Win32_Process -Filter "ProcessId=$noticePid"
+    if (-not $info) { Fail "$label`: the notice process $noticePid is gone" }
+    $command = "$($info.CommandLine)"
+    if ($command -notmatch '^"?([^"]+?)"?\s+--app-crash\s+(\S+)\s+(\S+)\s*$' -or
+        [GesherWebViewRestart]::LongPath($Matches[1]) -ine $launchImage -or $Matches[2] -cne $package -or $Matches[3] -cne 'webview-restart') {
+        Fail "$label`: the notice's command line is not the authority's fixed '--app-crash $package webview-restart': $command"
+    }
+    $others = @(Get-CimInstance Win32_Process -Filter "Name = 'gesher-launch.exe'" |
+        Where-Object { "$($_.CommandLine)" -match '--app-crash' -and "$($_.CommandLine)" -match [regex]::Escape($package) })
+    if ($others.Count -ne 1) { Fail "$label`: expected exactly the authority's notice, found: $(($others | ForEach-Object { $_.CommandLine }) -join ' | ')" }
+    if ([int]$info.ParentProcessId -ne $authority.ProcessId) {
+        Fail "$label`: the notice's parent is process $($info.ParentProcessId), not the authority service $($authority.ProcessId)"
+    }
+    try { $handle = [GesherWebViewRestart]::Open($noticePid) } catch { Fail "$label`: could not retain the notice $noticePid`: $($_.Exception.Message)" }
+    $script:Handles.Add($handle)
+    $created = ([GesherWebViewRestart]::Times($handle))[0]
+    if ($Failure.Exited -le 0 -or $created -lt $Failure.Exited) {
+        Fail "$label`: the notice was created ($created) before the exact app process had ended ($($Failure.Exited))"
+    }
+    if ([GesherWebViewRestart]::Exited($handle, 0)) { Fail "$label`: the notice already ended" }
+    $facts = @{}
+    foreach ($line in [GesherWebViewRestart]::TokenFacts($handle)) { $key, $value = $line -split '=', 2; $facts[$key] = $value }
+    if ($facts.appcontainer -ne '0' -or $facts.restricted -ne '0' -or $facts.integrity -ne '0x2000' -or
+        $facts.user -ne $currentSid -or $facts.session -ne "$currentSession") {
+        Fail "$label`: the notice's token is not the interactive desktop user's ordinary token: $(($facts.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ') (expected user $currentSid, session $currentSession)"
+    }
+    # The window station / logon SID check of the notice (GesherInteractiveDesktopUser) is
+    # what offers Restart: without it the notice is the plain OK-only form.
+    $yes = Find-Control $Notice $idYes
+    $no = Find-Control $Notice $idCancel
+    if (-not $yes -or -not $no -or (Find-Control $Notice $idOk)) {
+        Fail "$label`: the notice has no Restart app / Close offer (controls: $(($Notice.Controls | ForEach-Object { "$($_.Id):$($_.ClassName)" }) -join ', ')). Under the authority's token the desktop-user check (logon SID against the window station's user) or gesher-app's presence failed, so only OK is offered: $($Notice.Text)"
+    }
+    if ($yes.Text.Trim() -notin $restartLabels -or $no.Text.Trim() -notin $closeLabels) {
+        Fail "$label`: unexpected button labels '$($yes.Text)' / '$($no.Text)'"
+    }
+    $text = $Notice.Text
+    if (-not ($text.Contains($offerEnglish) -or $text.Contains($offerHebrew)) -or
+        -not ($text.Contains($deviceEnglish) -or $text.Contains($deviceHebrew))) {
+        Fail "$label`: the notice lacks the unsaved-data warning or the device form's log pointer: $text"
+    }
+    if ($text -match '[A-Za-z]:\\' -or $text -match 'crash\.log') { Fail "$label`: the device form must not show a report path: $text" }
+    # The authority's environment: the desktop user's own, with the device's custom profile
+    # without inheriting the CI step or the guest process environment.
+    $environment = [PortableRuntimeProcess]::ReadEnvironment([uint32]$noticePid)
+    $profileEntry = @($environment | Where-Object { $_ -like 'GESHER_PROFILE=*' })
+    if ($profileEntry.Count -ne 1 -or $profileEntry[0].Substring('GESHER_PROFILE='.Length).TrimEnd('\') -ine $customProfile.TrimEnd('\')) {
+        Fail "$label`: the notice's GESHER_PROFILE is '$($profileEntry -join ';')', not the custom profile $customProfile"
+    }
+    $leaked = @($environment | Where-Object { $_ -match '^(GESHER_(LOCALES|SANDBOX|REQUIRE_BOOT_IMAGE|APP_WINDOW|BINDER|APP_PACKAGE|SHORTCUTS)|ANDROID_(DATA|ROOT|ART_ROOT|I18N_ROOT|TZDATA_ROOT))=' })
+    if ($leaked) { Fail "$label`: the notice inherited variables of the CI step or the app: $($leaked -join '; ')" }
+    $detail = [ordered]@{ pid = $noticePid; parent = [int]$info.ParentProcessId; authority = $authority.ProcessId
+        command = $command; created = $created; appExited = $Failure.Exited; token = $facts; text = $text
+        buttons = @($yes.Text, $no.Text); profile = $profileEntry[0] }
+    Write-Evidence "$label-notice.json" ($detail | ConvertTo-Json -Depth 5)
+    $script:Summary[$label] = $detail
+    $script:Notices.Add([pscustomobject]@{ Pid = $noticePid; Created = $created })
+    [pscustomobject]@{ Window = $Notice.Window; Controls = $Notice.Controls; Text = $text
+        Pid = $noticePid; Created = $created; Handle = $handle }
+}
+
+# Nothing child-like exists while the notice waits for the user: no process of the notice,
+# no new app process, no new gesher-app.exe launcher.
+function Confirm-NothingStarted($Failure, $Notice, [int] $Seconds, [string] $Reason) {
+    $label = $Failure.Label
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $children = @($script:Watch.Descendants($Notice.Pid, $Notice.Created))
+        if ($children) { Fail "$label`: $Reason, but the notice has started $(($children | ForEach-Object { "$($_.Name) $($_.Pid)" }) -join ', ')" }
+        $launchers = @($script:Watch.Since($Failure.Exited, 'gesher-app.exe') | Where-Object { $_.Parent -eq $Notice.Pid })
+        if ($launchers) { Fail "$label`: $Reason, but a gesher-app.exe was started by the notice" }
+        $lines = @(Get-AppProcessLines (Get-LogSince $Failure.Mark)).Count
+        if ($lines -gt $Failure.AppLines) { Fail "$label`: $Reason, but another app process started ($lines app process lines)" }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $until)
+}
+function Wait-NoticeEnded($Failure, $Notice, [int] $Seconds, [string] $Reason) {
+    if (-not [GesherWebViewRestart]::Exited($Notice.Handle, $Seconds * 1000)) {
+        Fail "$($Failure.Label)`: the notice (pid $($Notice.Pid)) did not end within ${Seconds}s of $Reason"
+    }
+    if (@(Get-NoticeWindows | Where-Object { $_.Pid -eq $Notice.Pid }).Count) { Fail "$($Failure.Label)`: the notice's window outlived its process" }
+    [GesherWebViewRestart]::ExitCode($Notice.Handle)
+}
+function Start-NoticeCase([string] $Label) {
+    $failure = Invoke-FailureRun $Label
+    $found = Wait-Notice $Label 90
+    $notice = Confirm-AuthorityNotice $failure $found
+    # The user has not answered yet: no app child may exist.
+    Confirm-NothingStarted $failure $notice 4 'before the user chose'
+    [pscustomobject]@{ Failure = $failure; Notice = $notice }
+}
+function Confirm-NoRestart($Case, [string] $Reason) {
+    Confirm-NothingStarted $Case.Failure $Case.Notice 8 $Reason
+    $windows = @(Get-NoticeWindows | Where-Object { $_.Pid -eq $Case.Notice.Pid })
+    if ($windows.Count) { Fail "$($Case.Failure.Label)`: the notice is still shown after $Reason" }
+}
+
+# --- Cases ---------------------------------------------------------------------------------------
+function Invoke-CloseCase([string] $Label, [bool] $Escape) {
+    $case = Start-NoticeCase $Label
+    if ($Escape) {
+        # The window's X: WM_CLOSE ends the dialog as IDCANCEL (host_dialog_theme.h).
+        if (-not [GesherWebViewRestart]::Post($case.Notice.Window.Handle, $wmClose)) { Fail "$Label`: could not close the notice window" }
+        $how = 'the notice window was closed (X)'
+    } else {
+        if (-not [GesherWebViewRestart]::Click($case.Notice.Window.Handle, $idCancel)) { Fail "$Label`: no Close button" }
+        $how = 'Close was chosen'
+    }
+    $code = Wait-NoticeEnded $case.Failure $case.Notice 30 $how
+    if ($code -ne 0) { Fail "$Label`: the notice exited $code after $how, expected 0" }
+    Confirm-NoRestart $case $how
+    Pass "an unhandled WebView renderer failure ends the installed protected app with exit 1; the authority's notice appears after it, and when $how nothing starts (no gesher-app.exe, no new app process in 8 s)"
+}
+function Invoke-UninstallCase {
+    $label = 'uninstall'
+    $case = Start-NoticeCase $label
+    $run = Start-GesherCommand "$label-command" @('uninstall', $package)
+    $null = Wait-GesherCommand $run 180
+    $null = Wait-NoticeEnded $case.Failure $case.Notice 60 'uninstalling the app'
+    Confirm-NoRestart $case 'the app was uninstalled before the user chose'
+    Install-Fixture 'uninstall-reinstall'
+    # After the reinstall there is no pending restart that fires late.
+    $mark = New-LogMark
+    Start-Sleep -Seconds 6
+    if (@(Get-AppProcessLines (Get-LogSince $mark)).Count) { Fail "$label`: an app process started after the uninstall and reinstall" }
+    Pass 'uninstalling the failed app before the user chose closes the notice and starts nothing, not even after a reinstall'
+}
+function Invoke-ShutdownCase {
+    $label = 'shutdown'
+    $case = Start-NoticeCase $label
+    $run = Start-GesherCommand "$label-command" @('shutdown')
+    $null = Wait-GesherCommand $run 180
+    $until = [DateTime]::UtcNow.AddSeconds(90)
+    while ((Get-DevicePids).Count -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 500 }
+    if ((Get-DevicePids).Count) { Fail "$label`: shutdown left the device running: $(Get-DevicePids)" }
+    $null = Wait-NoticeEnded $case.Failure $case.Notice 90 'the device was shut down'
+    Confirm-NoRestart $case 'the device was shut down before the user chose'
+    Pass 'shutting the device down before the user chose ends the notice and starts nothing'
+}
+function Invoke-RestartCase {
+    $label = 'restart'
+    $case = Start-NoticeCase $label
+    $failure = $case.Failure
+    $notice = $case.Notice
+    $mark = New-LogMark
+    if (-not [GesherWebViewRestart]::Click($notice.Window.Handle, $idYes)) { Fail "$label`: no Restart app button" }
+    $clicked = [DateTime]::UtcNow
+    # The notice runs the installed gesher-app.exe as its own child: `launch PACKAGE`,
+    # the default activity (no --activity), observed while that child lives.
+    $pattern = 'app process for ' + [regex]::Escape($package) + ': pid (\d+), start seq (\d+)'
+    $until = [DateTime]::UtcNow.AddSeconds(300)
+    $commandLines = [Collections.Generic.List[string]]::new()
+    $match = $null
+    while ($true) {
+        foreach ($child in @($script:Watch.Descendants($notice.Pid, $notice.Created) | Where-Object { $_.Name -ieq 'gesher-app.exe' -and $_.Parent -eq $notice.Pid })) {
+            $info = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.Pid)" -ErrorAction SilentlyContinue
+            if ($info -and "$($info.CommandLine)" -and -not $commandLines.Contains("$($info.CommandLine)")) { $commandLines.Add("$($info.CommandLine)") }
+        }
+        $text = Get-LogSince $mark
+        $match = [regex]::Match($text, $pattern)
+        if ($match.Success) { break }
+        if ([DateTime]::UtcNow -ge $until) { Fail "$label`: no new app process within 300 s of Restart app`n$text" }
+        Start-Sleep -Milliseconds 100
+    }
+    $newPid = [int]$match.Groups[1].Value
+    if ($newPid -eq $failure.Pid) { Fail "$label`: Restart reused the failed process id $newPid" }
+    $newHandle = [GesherWebViewRestart]::Open($newPid)
+    $script:Handles.Add($newHandle)
+    $authority = Get-Authority -Running
+    $newImage = [GesherWebViewRestart]::LongPath([GesherWebViewRestart]::HandleImage($newHandle))
+    if ($newImage -ine [GesherWebViewRestart]::LongPath((Join-Path $authority.Runtime 'dalvikvm.exe'))) { Fail "$label`: new app process $newPid is '$newImage', not the protected runtime's" }
+    if (([GesherWebViewRestart]::Times($newHandle))[0] -le $failure.Exited) { Fail "$label`: the new process $newPid started before the failed one ended" }
+    $children = @($script:Watch.Descendants($notice.Pid, $notice.Created))
+    $launchers = @($children | Where-Object { $_.Name -ieq 'gesher-app.exe' -and $_.Parent -eq $notice.Pid })
+    if (-not @($launchers | Where-Object { $_.Image -and [GesherWebViewRestart]::LongPath($_.Image) -ieq $appImage }).Count) {
+        Fail "$label`: Restart did not run the installed gesher-app.exe ($appImage) as the notice's child: $(($children | ForEach-Object { "$($_.Name) $($_.Pid) [$($_.Image)]" }) -join ', ')"
+    }
+    foreach ($line in $commandLines) {
+        if ($line -notmatch '^"?[^"]+?gesher-app\.exe"?\s+launch\s+com\.gesher\.webapp\s*$') {
+            Fail "$label`: the restart's gesher-app.exe was not the ordinary `launch $package`: $line"
+        }
+    }
+    if (-not $commandLines.Count) { Step "$label`: the gesher-app.exe command line was not observed in time (the child and its default activity are); not required" }
+    # The ordinary application lifecycle: the default WebActivity resumes and shows its window.
+    $appUntil = [DateTime]::UtcNow.AddSeconds(240)
+    $window = $null
+    while ($true) {
+        $text = Get-LogSince $mark
+        $frame = [regex]::Match($text.Substring($match.Index), 'first frame drawn \(\d+ presented\), shown, hwnd 0x([0-9a-f]+)')
+        if ($frame.Success -and $text.Contains($restartActivityMarker)) {
+            $window = [IntPtr][Convert]::ToInt64($frame.Groups[1].Value, 16)
+            break
+        }
+        if ([GesherWebViewRestart]::Exited($newHandle, 0)) { Fail "$label`: the restarted app $newPid ended before it resumed`n$text" }
+        if ([DateTime]::UtcNow -ge $appUntil) { Fail "$label`: the restarted app did not resume and draw within 240 s`n$text" }
+        Start-Sleep -Milliseconds 200
+    }
+    $owner = ([GesherWebViewRestart]::TopWindows() | Where-Object { $_.Handle -eq $window } | Select-Object -First 1)
+    if (-not $owner -or $owner.Pid -ne $newPid -or -not $owner.Visible) { Fail "$label`: the restarted app's window 0x$($window.ToString('x')) is not a visible window of process $newPid" }
+    $text = Get-LogSince $mark
+    if ($text.Contains('ProcessFailureActivity') -or $text.Contains($crashMarker) -or $text.Contains($callbackMarker)) {
+        Fail "$label`: the restart ran the failure fixture again (a crash loop), not the app's ordinary launcher activity`n$text"
+    }
+    if (@(Get-AppProcessLines $text).Count -ne 1) { Fail "$label`: more than one new app process started: $text" }
+    # The same custom profile, not the default one.
+    $customList = Join-Path $customRealm 'data\system\packages.list'
+    if (-not (Test-Path -LiteralPath $customList) -or -not (Select-String -LiteralPath $customList -Pattern ('^' + [regex]::Escape($package) + "`t") -Quiet)) {
+        Fail "$label`: $package is not installed in the custom profile's realm $customRealm"
+    }
+    $defaultList = Join-Path $defaultRealm 'data\system\packages.list'
+    if ((Test-Path -LiteralPath $defaultList) -and (Select-String -LiteralPath $defaultList -Pattern ('^' + [regex]::Escape($package) + "`t") -Quiet)) {
+        Fail "$label`: $package appeared in the default profile's realm: the restart left the custom profile"
+    }
+    # The restarted app is stable (no crash loop) and no second notice appears.
+    if ([GesherWebViewRestart]::Exited($newHandle, 12000)) {
+        Fail "$label`: the restarted app $newPid ended within 12 s (exit $([GesherWebViewRestart]::ExitCode($newHandle)))`n$(Get-LogSince $mark)"
+    }
+    if (@(Get-NoticeWindows | Where-Object { (Get-NoticeText @([GesherWebViewRestart]::Controls($_.Handle))).Contains($package) }).Count) {
+        Fail "$label`: another failure notice appeared after the restart"
+    }
+    $noticeExit = $null
+    if ([GesherWebViewRestart]::Exited($notice.Handle, 300000)) { $noticeExit = [GesherWebViewRestart]::ExitCode($notice.Handle) }
+    if ($noticeExit -ne 0) { Fail "$label`: the notice/launcher did not end with exit 0 once the app's window was up (exit: $noticeExit)" }
+    $script:Summary['restart']['restart'] = [ordered]@{ newPid = $newPid; failedPid = $failure.Pid; window = '0x' + $window.ToString('x')
+        launchers = @($launchers | ForEach-Object { "$($_.Name) $($_.Pid) <- $($_.Parent)" }); commandLines = @($commandLines)
+        noticeExit = $noticeExit; consentToLaunchSeconds = [int]([DateTime]::UtcNow - $clicked).TotalSeconds }
+    # Close the restarted app through its own window, as a user does.
+    [void][GesherWebViewRestart]::Post($window, $wmClose)
+    if (-not [GesherWebViewRestart]::Exited($newHandle, 60000)) { Step "$label`: the restarted app did not end after its window was closed; the uninstall below ends it" }
+    Pass "Restart app (explicit consent) runs the installed gesher-app.exe 'launch $package' as the notice's child in the same custom profile: new app pid $newPid (was $($failure.Pid)), the default activity resumed with its window, no crash loop and no second notice"
+}
+
+# --- Run -------------------------------------------------------------------------------------
+$problem = $null
+$cleanup = [Collections.Generic.List[string]]::new()
+$script:Watch = [GesherWebViewRestart+Watch]::new()
+try {
+    Step "custom profile $customProfile (private realm $customRealm); authority and runtime: $((Get-Authority).Image)"
+    Install-Fixture 'install'
+    foreach ($case in $Cases) {
+        switch ($case) {
+            'close' { Invoke-CloseCase 'close' $false }
+            'close-window' { Invoke-CloseCase 'close-window' $true }
+            'uninstall' { Invoke-UninstallCase }
+            'shutdown' { Invoke-ShutdownCase }
+            'restart' { Invoke-RestartCase }
+        }
+    }
+} catch {
+    $problem = $_
+    Write-Host "FAIL  webview restart: $($_.Exception.Message)"
+    try { Write-GesherPrivateOperatorFailureForTest $customProfile } catch { Write-Host "No operator evidence: $_" }
+} finally {
+    # Every dialog, app and the device are ended through the ordinary CLI and the dialogs'
+    # own Close; only an exact notice of this gate that ignores that is terminated.
+    try {
+        foreach ($window in @(Get-NoticeWindows)) {
+            if ((Get-NoticeText @([GesherWebViewRestart]::Controls($window.Handle))).Contains($package)) { [void][GesherWebViewRestart]::Post($window.Handle, $wmClose) }
+        }
+    } catch { $cleanup.Add("closing notices: $_") }
+    foreach ($command in @('uninstall', $package), @('shutdown')) {
+        try {
+            $run = Start-GesherCommand "cleanup-$($command[0])" $command
+            $null = Wait-GesherCommand $run 180
+        } catch { $cleanup.Add("cleanup $($command[0]): $_") }
+    }
+    try {
+        $until = [DateTime]::UtcNow.AddSeconds(90)
+        while ((Get-DevicePids).Count -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 500 }
+        if ((Get-DevicePids).Count) { $cleanup.Add('the custom profile device is still running') }
+    } catch { $cleanup.Add("waiting for the device: $_") }
+    try {
+        foreach ($notice in $script:Notices) {
+            $handle = $null
+            try { $handle = [GesherWebViewRestart]::Open($notice.Pid) } catch { continue }
+            try {
+                if (([GesherWebViewRestart]::Times($handle))[0] -eq $notice.Created -and -not [GesherWebViewRestart]::Exited($handle, 15000)) {
+                    if ([GesherWebViewRestart]::TerminateExact($notice.Pid, $notice.Created)) { $cleanup.Add("terminated stuck notice $($notice.Pid)") }
+                }
+            } finally { [GesherWebViewRestart]::Close($handle) }
+        }
+    } catch { $cleanup.Add("ending notices: $_") }
+    try {
+        $logs = Join-Path $customRealm 'logs'
+        if (Test-Path -LiteralPath $logs -PathType Container) {
+            Copy-Item -LiteralPath $logs -Destination (Join-Path $evidence 'custom-realm-logs') -Recurse -Force
+        }
+        ($script:Summary | ConvertTo-Json -Depth 8) | Set-Content -LiteralPath (Join-Path $evidence 'summary.json') -Encoding utf8
+    } catch { $cleanup.Add("evidence: $_") }
+    foreach ($handle in $script:Handles) { [GesherWebViewRestart]::Close($handle) }
+    if ($script:Watch) { $script:Watch.Dispose() }
+    # The profile directory is this gate's own temporary folder; the private realm is the
+    # service's and is retired with the installation.
+    try { Remove-Item -LiteralPath $customProfile -Recurse -Force -ErrorAction Stop } catch { Write-Host "INFO  webview restart: the temporary profile folder was not removed: $_" }
+}
+if ($problem) { throw $problem }
+if ($cleanup.Count) { Fail "cleanup problems: $($cleanup -join '; ')" }

@@ -1943,7 +1943,7 @@ jobs:
   # The Windows installer (tools/package/gesher.iss), installed and tried on a
   # clean runner: Hello through the installed `gesher` command, then uninstall.
   package:
-    needs: [plan, build, framework, graphics, angle, boot-image, media, arm64, exec]
+    needs: [plan, build, framework, graphics, angle, boot-image, media, arm64, exec, webview]
     if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'package') }}
     runs-on: windows-2022
     env:
@@ -2003,6 +2003,18 @@ jobs:
             python tools/surface/assemble-artifacts.py --source "ci-suppliers/package/artifacts/$owner" --destination dist --ledger ci-owners.json --owner $owner
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      # webapp.apk (tests/apps/webapp) is a test fixture of the webview job, not an installer
+      # input: it stays out of dist and out of the installer, and only the installed
+      # WebView failure notice gate below installs it (into its own GESHER_PROFILE).
+      - name: Verify and stage webapp.apk for the installed WebView failure gate
+        shell: pwsh
+        run: |
+          python tools/ci/artifact_receipt.py --name webview --producer "webview / build" --destination ci-suppliers/webview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/surface/assemble-artifacts.py --source ci-suppliers/webview --destination ci-webview --ledger ci-owners-webview.json --owner webview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath ci-webview/webapp.apk -PathType Leaf)) { throw 'The verified webview supplier has no webapp.apk' }
 
       - name: Verify installer input is production-only and excludes the query fixture
         shell: pwsh
@@ -2209,7 +2221,7 @@ jobs:
 
       - name: Install, run Hello, uninstall
         if: ${{ !cancelled() && steps.build_installer.outcome == 'success' }}
-        timeout-minutes: 30
+        timeout-minutes: 45
         shell: pwsh
         env:
           # Exercise the candidate through the installed launcher before changing the shipping default.
@@ -2868,6 +2880,13 @@ jobs:
           'PASS  installer: gesher-app runs uiapp.apk on the Gesher device in a Win32 window of its app process (hwui''s frame read back with PrintWindow; the Activity''s label, AppUserModelID Gesher.App.com.gesher.uiapp, its icon); closing it ends the app' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           'PASS  installer: input reaches uiapp.apk''s views on the Gesher device (a click runs the Button''s onClick, keys and a WM_CHAR type into its EditText, the wheel scrolls, the resized window redraws at 600x700)' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           tests/windows/shell/InstalledAppIsolationChecks.ps1 -RuntimeDirectory $app -EvidenceDirectory "$PWD/out/installed-isolation"
+          # An installed app's unhandled WebView2 failure through the protected authority
+          # (docs/app-crash-notices.md): webapp.apk's renderer is killed through the real
+          # CDP host, the app ends with exit 1, the authority starts the desktop notice, and
+          # Close, X, uninstall and shutdown start nothing while Restart app runs the installed
+          # gesher-app.exe in the same custom GESHER_PROFILE. The gate fails, it never skips,
+          # without the authority, the WebView2 runtime or the notice.
+          tests/windows/shell/WebViewProtectedRestartChecks.ps1 -RuntimeDirectory $app -Apk "$PWD/ci-webview/webapp.apk" -EvidenceDirectory "$PWD/out/webview-protected-restart"
           # gesher-launch's splash (compat/shell/gesher_launch.cc, docs/installer.md):
           # `gesher-launch install` shows none; `gesher-launch launch com.gesher.uiapp`
           # (the shortcut's command, the app's window shown) shows a GesherSplash
@@ -3234,6 +3253,7 @@ jobs:
             ${{ runner.temp }}/gesher-standard-install.log
             ${{ runner.temp }}/gesher-authority-setup-*.log
             out/installed-isolation/**
+            out/webview-protected-restart/**
             out/installed-private-device/**
           if-no-files-found: warn
 
