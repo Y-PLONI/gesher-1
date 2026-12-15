@@ -176,7 +176,11 @@ HANDLE OpenAudioCapture(bool info_only);
 // Exact private SystemServer publishes its live permission owner pipe.
 bool AttachCapturePolicy(HANDLE source_pipe);
 HANDLE OpenCamera(bool info_only);
-// Guests only: an authenticated reader-mode NFC connection (brokered_nfc.h).
+// Whether this process's NFC reader-mode sessions go through the broker: a
+// developer device's guests and installed private applications. Both run
+// where the Smart Card service is not available to them.
+bool UsesBrokeredNfcSessions();
+// Those processes only: an authenticated reader-mode NFC connection (brokered_nfc.h).
 HANDLE OpenNfc();
 // The private system server, whose Windows identity may not use the Smart Card
 // service, asks the desktop-user host how many readers count as NFC through

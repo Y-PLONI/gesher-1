@@ -19,6 +19,7 @@
 #include <gesher/binder_endpoint.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -61,14 +62,14 @@ nfc::Session* AsSession(jlong handle) { return reinterpret_cast<nfc::Session*>(h
 
 // How many readers count as the PC's NFC readers now (marked by the user, or
 // named contactless), or -1 when that cannot be known. Never connects to a card.
-// - An application process never calls PC/SC (its sessions go through the
-//   broker): -1.
+// - A process whose sessions go through the broker (a developer device's
+//   guest, an installed private application) never calls PC/SC: -1.
 // - The private system server, whose Windows identity may not use the Smart
 //   Card service, asks the desktop-user host through binderd; only the count
 //   crosses, and the host applies the markings the authority gave it.
 // - The desktop user's own processes (the unprotected runtime) ask winscard.
 jint WindowsNfc_readerCount(JNIEnv* env, jclass, jstring markings) {
-  if (gesher::binder_endpoint::Current().IsGuest()) return -1;
+  if (gesher::binder_endpoint::UsesBrokeredNfcSessions()) return -1;
   uint32_t count = 0;
   int32_t rc = nfc::kScardSuccess;
   if (gesher::binder_endpoint::UsesBrokeredNfcReaders()) {
@@ -97,8 +98,15 @@ jint WindowsNfc_readerCount(JNIEnv* env, jclass, jstring markings) {
 jlong WindowsNfc_open(JNIEnv* env, jclass, jstring markings, jint flags, jintArray status) {
   std::unique_ptr<nfc::Session> session;
   int32_t rc = nfc::kScardSuccess;
-  if (gesher::binder_endpoint::Current().IsGuest()) {
-    // In an AppContainer: the broker's markings apply, not this process's.
+  const bool brokered = gesher::binder_endpoint::UsesBrokeredNfcSessions();
+  static std::once_flag path_logged;
+  std::call_once(path_logged, [brokered] {
+    ALOGI("nfc: reader mode in this process goes %s", brokered
+              ? "through the broker (desktop-user host)" : "to winscard directly");
+  });
+  if (brokered) {
+    // A developer device's guest or an installed private application: the
+    // broker's markings apply, not this process's.
     session = nfc::OpenBrokeredSession(gesher::binder_endpoint::OpenNfc(),
                                        static_cast<uint32_t>(flags), &rc);
   } else {
@@ -176,10 +184,11 @@ void WindowsNfc_release(JNIEnv*, jclass, jlong handle, jlong serial) {
 // Ends the session: the held card is released (reset when held exclusively).
 void WindowsNfc_close(JNIEnv*, jclass, jlong handle) { delete AsSession(handle); }
 
-// Whether this process's sessions go through the broker (an AppContainer app),
-// which also means it cannot list the readers itself.
+// Whether this process's sessions go through the broker (a developer device's
+// guest or an installed private application), which also means it cannot list
+// the readers itself.
 jboolean WindowsNfc_brokered(JNIEnv*, jclass) {
-  return gesher::binder_endpoint::Current().IsGuest() ? JNI_TRUE : JNI_FALSE;
+  return gesher::binder_endpoint::UsesBrokeredNfcSessions() ? JNI_TRUE : JNI_FALSE;
 }
 
 const JNINativeMethod gWindowsNfcMethods[] = {
