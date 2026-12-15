@@ -434,7 +434,17 @@ public final class NfcHost {
                         historical, generation, this);
                 deliver(tag);
                 // The card stays this session's tag until it leaves the field.
-                while (!mStopped && session.present(serial) == SUCCESS) {
+                while (!mStopped) {
+                    long began = System.nanoTime();
+                    int present = session.present(serial);
+                    long ms = (System.nanoTime() - began) / 1000000;
+                    // Diagnostics (lengths and timings, never card data): a slow or failed
+                    // presence check is what a stuck reader looks like from here.
+                    if (present != SUCCESS || ms >= 500) {
+                        Log.i(TAG, "presence check: 0x" + Integer.toHexString(present)
+                                + " after " + ms + " ms");
+                    }
+                    if (present != SUCCESS) break;
                     if (!pause(presenceMs)) return;
                 }
             }
@@ -495,9 +505,31 @@ public final class NfcHost {
             }
             if (session == null) {
                 status[0] = REMOVED_CARD;
+                Log.i(TAG, "transceive: no session (reader mode ended)");
                 return null;
             }
-            return session.transceive(serial, command, status);
+            long began = System.nanoTime();
+            byte[] response = session.transceive(serial, command, status);
+            long ms = (System.nanoTime() - began) / 1000000;
+            // Diagnostics: the command's class and instruction bytes, sizes, the status
+            // word and the time taken; the card's data is never logged.
+            StringBuilder line = new StringBuilder("transceive: cmd ").append(command.length)
+                    .append(" bytes");
+            if (command.length >= 2) {
+                line.append(String.format(" (cla %02x ins %02x)", command[0] & 0xFF,
+                        command[1] & 0xFF));
+            }
+            line.append(" -> rc 0x").append(Integer.toHexString(status[0]));
+            if (response != null) {
+                line.append(", ").append(response.length).append(" bytes");
+                if (response.length >= 2) {
+                    line.append(String.format(", sw %02x%02x",
+                            response[response.length - 2] & 0xFF,
+                            response[response.length - 1] & 0xFF));
+                }
+            }
+            Log.i(TAG, line.append(", ").append(ms).append(" ms").toString());
+            return response;
         }
 
         private void logOnce(String what, int status) {

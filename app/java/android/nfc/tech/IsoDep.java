@@ -46,9 +46,17 @@ public final class IsoDep implements TagTechnology {
 
     @Override
     public void connect() throws IOException {
-        if (!mTag.isLocal()) throw new IOException("Tag is not available to this process");
-        if (mTag.present() != NfcHost.SUCCESS) throw new IOException();
+        if (!mTag.isLocal()) {
+            android.util.Log.i("Nfc", "IsoDep.connect: tag not available to this process");
+            throw new IOException("Tag is not available to this process");
+        }
+        long began = System.nanoTime();
+        int present = mTag.present();
+        android.util.Log.i("Nfc", "IsoDep.connect: present 0x" + Integer.toHexString(present)
+                + " after " + (System.nanoTime() - began) / 1000000 + " ms");
+        if (present != NfcHost.SUCCESS) throw new IOException();
         if (!mConnected && !mTag.setConnectedTechnology(TagTechnology.ISO_DEP)) {
+            android.util.Log.i("Nfc", "IsoDep.connect: another technology is connected");
             throw new IOException("Only one TagTechnology can be connected at a time.");
         }
         mConnected = true;
@@ -128,15 +136,20 @@ public final class IsoDep implements TagTechnology {
      * card, whose reader answer carries no ATS.
      */
     public byte[] getHistoricalBytes() {
-        return mTag.getHistoricalBytes();
+        byte[] bytes = mTag.getHistoricalBytes();
+        android.util.Log.i("Nfc", "IsoDep.getHistoricalBytes: "
+                + (bytes == null ? "null" : bytes.length + " bytes"));
+        return bytes;
     }
 
     /** Null: the reader does not report an ATTRIB answer. */
     public byte[] getHiLayerResponse() {
+        android.util.Log.i("Nfc", "IsoDep.getHiLayerResponse: null");
         return null;
     }
 
     public boolean isExtendedLengthApduSupported() {
+        android.util.Log.i("Nfc", "IsoDep.isExtendedLengthApduSupported: false");
         return false;
     }
 }
