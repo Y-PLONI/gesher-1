@@ -195,10 +195,20 @@ process identity with real processes, the desktop environment block, profile
 selection, the device form's environment and environment replacement.
 `tests/native/protected_app_failure_test.cc` (Windows CI and the Linux sanitizer
 job) runs the authority's production admission, exit-code, stop/uninstall and
-bound decisions and the command it builds. None of these runs the authority
-itself (its session, Reap, CreateDesktop launch or the 5-second exit wait), a
-real app's WebView2 failure, the installed `gesher-app.exe` restart or the
-desktop-user check under the authority's token on Windows.
+bound decisions and the command it builds. These component tests do not run
+the authority or establish an installed restart.
+
+The installer's `tests/windows/shell/WebViewProtectedRestartChecks.ps1` gate
+runs the installed protected authority and `webapp.apk` in a separate custom
+profile. The fixture crashes its own renderer through CDP; the gate checks the
+exact app process ends with exit 1 before the authority's desktop notice,
+the notice token and profile, no launch before consent, Close and window X,
+uninstall and shutdown without a restart, and explicit Restart through the
+installed launcher to the default Activity in a fresh protected process. It
+requires real Windows, WebView2 and the installed service and fails if any is
+missing. The workflow retains its per-case process and window evidence. Wiring
+this gate is not proof of a successful run: review the final head's Windows
+job and artifacts before approving a merge.
 
 `python tools/test_app_crash_runtime.py --runtime RUNTIME --fixture crashnotice.apk
 --output OUTPUT` runs on Windows without a Bluetooth radio. The isolated fixture
