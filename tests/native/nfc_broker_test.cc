@@ -94,7 +94,11 @@ class FakeBackend final : public Backend {
     return true;
   }
 
+  int32_t list_error = kScardSuccess;  // e.g. the Smart Card service refusing this identity
+
   int32_t ListReaders(std::vector<std::string>* readers) override {
+    readers->clear();
+    if (list_error != kScardSuccess) return list_error;
     readers->assign(1, kReader);
     return kScardSuccess;
   }
@@ -415,6 +419,45 @@ void UnmarkedReader() {
   Check(fake.Connects() == 0, "unmarked: nothing connected");
 }
 
+// The protected system server's question, answered by the desktop host.
+uint32_t CountThroughHost(FakeBackend& fake, const ReaderPolicy& readers, int32_t* status) {
+  HANDLE host = INVALID_HANDLE_VALUE, app = INVALID_HANDLE_VALUE;
+  Check(PipePair(&host, &app), "count: pipe pair");
+  std::thread serve([&] {
+    ServeBrokeredReaderCount(host, fake, readers);
+    CloseHandle(host);
+  });
+  uint32_t count = 99;
+  *status = QueryBrokeredReaderCount(app, &count);
+  serve.join();
+  return count;
+}
+
+void ReaderCountQuery() {
+  FakeBackend fake;
+  fake.Insert();
+  int32_t status = 0;
+  Check(CountThroughHost(fake, Marked(), &status) == 1 && status == kScardSuccess,
+        "count: a marked reader counts");
+  Check(CountThroughHost(fake, ReaderPolicy{}, &status) == 0 && status == kScardSuccess,
+        "count: an unmarked contact-named reader does not");
+  fake.list_error = static_cast<int32_t>(0x00000005);
+  Check(CountThroughHost(fake, Marked(), &status) == 0 && status == 5,
+        "count: the host's failure reaches the system server, with no readers");
+  Check(fake.Connects() == 0, "count: no card connected");
+  uint32_t count = 7;
+  Check(QueryBrokeredReaderCount(INVALID_HANDLE_VALUE, &count) == kBrokerLost && count == 0,
+        "count: no broker, no readers");
+  // A host that never answers: the query gives up instead of blocking the system server.
+  HANDLE host = INVALID_HANDLE_VALUE, app = INVALID_HANDLE_VALUE;
+  Check(PipePair(&host, &app), "count: pipe pair");
+  const ULONGLONG started = GetTickCount64();
+  Check(QueryBrokeredReaderCount(app, &count) == kBrokerLost && count == 0 &&
+            GetTickCount64() - started < 8000,
+        "count: a silent host is bounded");
+  CloseHandle(host);
+}
+
 void Direct() {
   FakeBackend fake;
   fake.Insert();
@@ -452,6 +495,7 @@ int main() {
   RevokedAtDiscovery();
   NoPollingFlags();
   UnmarkedReader();
+  ReaderCountQuery();
   Direct();
   if (g_failures != 0) {
     fprintf(stderr, "nfc_broker_test: %d of %d checks failed\n", g_failures, g_checks);

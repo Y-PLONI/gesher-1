@@ -182,10 +182,12 @@ enum Op : uint32_t {
   kResolveName = 36,
   kDesktopFilesystem = 37,
   kRawDns = 38,
-  // Guests only: one reader-mode NFC session over the desktop user's PC/SC
-  // reader (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). The payload is
-  // {version, 0}; then brokered_nfc.h's protocol. The broker authenticates the
-  // peer and asks the capture policy (android.permission.NFC, foreground).
+  // NFC over the desktop user's PC/SC reader
+  // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). The payload is
+  // {version, info}. info 0, applications only: one reader-mode session, then
+  // brokered_nfc.h's protocol; the broker asks the capture policy
+  // (android.permission.NFC, foreground). info 1, the private system server
+  // only: how many readers the user's markings count as NFC (a bounded count).
   kNfc = 39,
   // Duplicates a datagram's group for MSG_PEEK. The broker retains its handles.
   // The request and reply have the kRightsClaim layout.

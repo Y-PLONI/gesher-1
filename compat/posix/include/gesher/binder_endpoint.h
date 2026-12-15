@@ -178,6 +178,12 @@ bool AttachCapturePolicy(HANDLE source_pipe);
 HANDLE OpenCamera(bool info_only);
 // Guests only: an authenticated reader-mode NFC connection (brokered_nfc.h).
 HANDLE OpenNfc();
+// The private system server, whose Windows identity may not use the Smart Card
+// service, asks the desktop-user host how many readers count as NFC through
+// this query (brokered_nfc.h's QueryBrokeredReaderCount). Other processes get
+// INVALID_HANDLE_VALUE and UsesBrokeredNfcReaders() false.
+bool UsesBrokeredNfcReaders();
+HANDLE OpenNfcReaderQuery();
 HANDLE OpenDropWorker();
 // The host retains the exact PC-local endpoint. The returned byte/half-close
 // request pipe is authenticated and owned by the caller; no socket crosses it.

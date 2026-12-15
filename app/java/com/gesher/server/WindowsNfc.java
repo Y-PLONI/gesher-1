@@ -7,9 +7,6 @@ package com.gesher.server;
 import android.nfc.NfcHost;
 
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 
 /**
  * The PC's contactless PC/SC readers for Android's NFC reader mode
@@ -66,19 +63,17 @@ public final class WindowsNfc {
     }
 
     /**
-     * The readers counted as the PC's NFC readers now; null when the Smart Card service
-     * cannot be asked from this process (stopped, or an AppContainer), empty when it
-     * reports none. Never connects to a card.
+     * How many readers count as the PC's NFC readers now; -1 when that cannot be known
+     * (the Smart Card service stopped, the desktop host did not answer, or an application
+     * process, which never calls PC/SC). The private system server's identity may not use
+     * the Smart Card service: its count comes from the desktop-user host through binderd,
+     * a number only. Never connects to a card.
      */
-    public static List<String> readers() {
+    public static int readerCount() {
         try {
-            String[] names = nativeReaders(markings());
-            if (names == null) return null;
-            List<String> list = new ArrayList<>();
-            Collections.addAll(list, names);
-            return Collections.unmodifiableList(list);
+            return nativeReaderCount(markings());
         } catch (UnsatisfiedLinkError e) {
-            return null;  // Not Gesher's runtime: no readers.
+            return -1;  // Not Gesher's runtime: no readers.
         }
     }
 
@@ -97,9 +92,7 @@ public final class WindowsNfc {
      * system server found at the device's start) is all it knows.
      */
     static boolean enabled() {
-        if (brokered()) return true;
-        List<String> found = readers();
-        return found != null && !found.isEmpty();
+        return brokered() || readerCount() > 0;
     }
 
     /** A reader-mode session over the natives; every call is serialized. */
@@ -151,7 +144,7 @@ public final class WindowsNfc {
         }
     }
 
-    private static native String[] nativeReaders(String markings);
+    private static native int nativeReaderCount(String markings);
     private static native long nativeOpen(String markings, int flags, int[] status);
     private static native int nativeNext(long session, int timeoutMs, long[] found, Object[] bytes);
     private static native byte[] nativeTransceive(long session, long serial, byte[] command,

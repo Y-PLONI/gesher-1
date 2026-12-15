@@ -1039,6 +1039,27 @@ HANDLE binder_endpoint::OpenNfc() {
   return OpenRecordDevice(wire::kNfc, false);
 }
 
+bool binder_endpoint::UsesBrokeredNfcReaders() {
+  return usb_storage::ProtectedRuntimeIsSystemServer() && ProtectedBinderEndpoint() != nullptr;
+}
+
+HANDLE binder_endpoint::OpenNfcReaderQuery() {
+  if (!UsesBrokeredNfcReaders()) return INVALID_HANDLE_VALUE;
+  const std::wstring name = RecordPipeName();
+  if (name.empty()) return INVALID_HANDLE_VALUE;
+  RecordPipe pipe{ConnectPipe(name)};
+  DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+  if (pipe.handle == INVALID_HANDLE_VALUE ||
+      !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return INVALID_HANDLE_VALUE;
+  // kNfc with the info flag: the reader count, not a session.
+  uint32_t request[] = {4 * sizeof(uint32_t), wire::kNfc, wire::kMagic, wire::kVersion, 1};
+  if (!binder_bootstrap::Transfer(pipe.handle, request, sizeof(request), true,
+                                  GetTickCount64() + 5000)) return INVALID_HANDLE_VALUE;
+  const HANDLE connected = pipe.handle;
+  pipe.handle = INVALID_HANDLE_VALUE;
+  return connected;
+}
+
 HANDLE binder_endpoint::OpenDropWorker() {
   if (!binder_endpoint::Current().IsGuest()) return INVALID_HANDLE_VALUE;
   const std::wstring name = RecordPipeName();
