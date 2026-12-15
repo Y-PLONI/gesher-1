@@ -113,8 +113,13 @@ present):
   connecting is checked again; a mismatch leaves the card untouched.
 
 Discovery sends nothing to the card. Connecting powers it, as entering a phone's field does;
-the only command is the reader's GET DATA for the UID. When the reader does not answer it
-(readers may not for Calypso cards), the tag's id is empty rather than invented. A card is
+the only command is the reader's GET DATA for the UID, sent to ISO-DEP cards only: a
+Calypso-form card is sent nothing and its tag has no id, because the reader that presents
+it by its own ATR may pass the class FF command on to the card, where it failed
+(`SCARD_E_COMM_DATA_LOST`) and, on a real Rav-Kav in a laptop's reader, the application's
+SELECT and READ RECORD that followed were all answered `6D00` (a Windows local reader
+software reads the same card through the same reader). When the reader does not answer
+GET DATA, the tag's id is empty rather than invented. A card is
 delivered once per arrival (the reader's insertion count tells a swapped card from the same
 one) and again only after it leaves and returns.
 

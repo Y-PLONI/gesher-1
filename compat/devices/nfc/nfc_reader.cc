@@ -251,23 +251,30 @@ int32_t TagReader::TryConnect(Slot* slot, Tag* tag) {
     slot->delivered = true;
     return kSkipped;
   }
-  std::vector<uint8_t> command(std::begin(kGetUid), std::end(kGetUid));
-  std::vector<uint8_t> response;
   std::vector<uint8_t> id;
-  if (share == Share::kShared) {
-    rc = backend_.BeginTransaction(card);
-    if (rc != kScardSuccess) {
+  // A Calypso-form card is sent nothing here: the reader that presents it by
+  // its own ATR may pass the pseudo-APDU (class FF) on to the card, which fails
+  // (SCARD_E_COMM_DATA_LOST on the reader this was observed on) and was seen to
+  // leave the card answering the application's next commands with 6D00. Its tag
+  // has no id, as when the reader does not answer GET DATA.
+  if (info.type != CardType::kCalypso) {
+    std::vector<uint8_t> command(std::begin(kGetUid), std::end(kGetUid));
+    std::vector<uint8_t> response;
+    if (share == Share::kShared) {
+      rc = backend_.BeginTransaction(card);
+      if (rc != kScardSuccess) {
+        backend_.Disconnect(card, false);
+        return rc;
+      }
+    }
+    rc = backend_.Transmit(card, protocol, command, &response);
+    if (share == Share::kShared) backend_.EndTransaction(card);
+    if (rc == kScardSuccess && StatusWord(response) == 0x9000) {
+      id.assign(response.begin(), response.end() - 2);
+    } else if (rc == kScardRemovedCard || rc == kScardResetCard) {
       backend_.Disconnect(card, false);
       return rc;
     }
-  }
-  rc = backend_.Transmit(card, protocol, command, &response);
-  if (share == Share::kShared) backend_.EndTransaction(card);
-  if (rc == kScardSuccess && StatusWord(response) == 0x9000) {
-    id.assign(response.begin(), response.end() - 2);
-  } else if (rc == kScardRemovedCard || rc == kScardResetCard) {
-    backend_.Disconnect(card, false);
-    return rc;
   }
   slot->delivered = true;
   tag->serial = ++serial_;

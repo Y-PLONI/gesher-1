@@ -430,6 +430,9 @@ public final class NfcHost {
                 long serial = found[0];
                 int type = (int) found[1];
                 byte[] historical = type == CARD_ISO_DEP ? (byte[]) bytes[1] : null;
+                Log.i(TAG, "tag delivered: type " + type + ", id "
+                        + (bytes[0] == null ? 0 : ((byte[]) bytes[0]).length) + " bytes, historical "
+                        + (historical == null ? "none" : historical.length + " bytes"));
                 Tag tag = new Tag((byte[]) bytes[0], new int[] {TagTechnology.ISO_DEP}, serial,
                         historical, generation, this);
                 deliver(tag);
@@ -516,8 +519,12 @@ public final class NfcHost {
             StringBuilder line = new StringBuilder("transceive: cmd ").append(command.length)
                     .append(" bytes");
             if (command.length >= 2) {
-                line.append(String.format(" (cla %02x ins %02x)", command[0] & 0xFF,
+                line.append(String.format(" (cla %02x ins %02x", command[0] & 0xFF,
                         command[1] & 0xFF));
+                for (int i = 2; i < Math.min(command.length, 5); i++) {
+                    line.append(String.format(" %02x", command[i] & 0xFF));
+                }
+                line.append(")");
             }
             line.append(" -> rc 0x").append(Integer.toHexString(status[0]));
             if (response != null) {
