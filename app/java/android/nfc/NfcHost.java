@@ -50,6 +50,14 @@ public final class NfcHost {
     public static final int ACCESS_DENIED = 0x80070005;
     public static final int BROKER_LOST = 0x8007006D;
 
+    /**
+     * nfc_refusal.h's reasons (0x80040A01..0x80040A09), why the broker refused or
+     * ended a session (e.g. 0x80040A09: the app's window is not the foreground).
+     */
+    public static boolean isRefusal(int status) {
+        return status >= 0x80040A01 && status <= 0x80040A09;
+    }
+
     // nfc_reader.h's CardType for the tags a session delivers.
     public static final int CARD_ISO_DEP = 1;
     public static final int CARD_CALYPSO = 3;

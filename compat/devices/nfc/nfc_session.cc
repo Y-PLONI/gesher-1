@@ -49,8 +49,10 @@ ReaderPolicy ParseReaderMarkings(std::string_view text) {
   return policy;
 }
 
-DirectSession::DirectSession(Backend& backend, ReaderPolicy policy, uint32_t flags)
-    : reader_(backend, std::move(policy), Share::kExclusive, /*shared_fallback=*/true),
+DirectSession::DirectSession(Backend& backend, ReaderPolicy policy, uint32_t flags,
+                             uint32_t exclusive_wait_ms)
+    : reader_(backend, std::move(policy), Share::kExclusive, /*shared_fallback=*/true,
+              exclusive_wait_ms),
       polls_((flags & (kFlagNfcA | kFlagNfcB)) != 0) {}
 
 DirectSession::~DirectSession() {
@@ -111,6 +113,11 @@ void DirectSession::Release(uint64_t serial) {
 bool DirectSession::HeldShared() {
   std::lock_guard<std::mutex> lock(mutex_);
   return current_.card != 0 && current_.share == Share::kShared;
+}
+
+bool DirectSession::HoldsTag() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return current_.card != 0;
 }
 
 int32_t ContactlessReaders(Backend& backend, const ReaderPolicy& policy,

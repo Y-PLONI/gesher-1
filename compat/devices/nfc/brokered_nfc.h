@@ -40,6 +40,18 @@ inline constexpr uint32_t kMaxPollMs = 250;
 // when the broker refused the session (kAccessDenied) or was unreachable.
 std::unique_ptr<Session> OpenBrokeredSession(HANDLE pipe, uint32_t flags, int32_t* status);
 
+// How long a session tolerates the app's window not being Windows' foreground
+// (ADR 0099's foreground rule), and how long it prefers an exclusive connection.
+// - transient: any moment without the foreground shorter than this is ignored.
+//   GetForegroundWindow is briefly null or another window while activation
+//   moves (a click, a flyout, the shell's device-arrival UI).
+// - held tag: while the session holds a card the app was given in the
+//   foreground, exchanges with that card go on this long after the foreground
+//   was last seen, so a read the user started is not cut in the middle. A new
+//   card is never delivered without the foreground (transient rule only).
+inline constexpr uint32_t kForegroundTransientMs = 1000;
+inline constexpr uint32_t kForegroundHeldTagMs = 15000;
+
 struct BrokerPolicy {
   std::function<bool()> live;        // the requesting process is still the broker's peer
   // May this app start reader mode now? kScardSuccess, or why not: a refusal
@@ -47,6 +59,13 @@ struct BrokerPolicy {
   std::function<int32_t()> start;
   std::function<bool()> authorized;  // may it still use it? (asked every 50 ms)
   std::function<bool()> finish;      // the session ended
+  // Is the app's window Windows' foreground now? Asked with `authorized`; a
+  // session without it (empty) has no foreground rule beyond `start`'s.
+  std::function<bool()> foreground = {};
+  uint32_t foreground_transient_ms = kForegroundTransientMs;
+  uint32_t foreground_held_tag_ms = kForegroundHeldTagMs;
+  // DirectSession's exclusive preference (nfc_session.h).
+  uint32_t exclusive_wait_ms = kExclusiveWaitMs;
 };
 
 // The host side: serves one app's session on `pipe` until it stops, the pipe
