@@ -52,4 +52,17 @@ struct BrokerPolicy {
 void ServeBrokeredNfc(HANDLE pipe, Backend& backend, const ReaderPolicy& readers,
                       const BrokerPolicy& policy);
 
+// The protected system server's android.hardware.nfc. Its Windows identity may
+// not use the Smart Card service, so it asks the desktop-user host how many
+// readers the user's markings count as NFC now. Only that bounded count crosses:
+// no reader name, state, ATR or card. The host connects to no card.
+inline constexpr uint32_t kMaxReaderCount = 64;
+
+// The system server side: `pipe` is binderd's reader query
+// (binder_endpoint::OpenNfcReaderQuery), taken over and closed here.
+int32_t QueryBrokeredReaderCount(HANDLE pipe, uint32_t* count);
+
+// The host side of that query.
+void ServeBrokeredReaderCount(HANDLE pipe, Backend& backend, const ReaderPolicy& readers);
+
 }  // namespace gesher::devices::nfc

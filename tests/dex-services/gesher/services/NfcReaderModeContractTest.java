@@ -355,11 +355,10 @@ public final class NfcReaderModeContractTest {
     private static void features() {
         try {
             android.util.ArrayMap<String, android.content.pm.FeatureInfo> features = new android.util.ArrayMap<>();
-            com.gesher.server.PackageManagerService.addNfcFeatures(features, null);
-            com.gesher.server.PackageManagerService.addNfcFeatures(features, Collections.emptyList());
-            check(features.isEmpty(), "no reader counted as NFC: no NFC feature");
-            com.gesher.server.PackageManagerService.addNfcFeatures(features,
-                    Collections.singletonList("Example Corp Contacted SmartCard 0"));
+            com.gesher.server.PackageManagerService.addNfcFeatures(features, -1);
+            com.gesher.server.PackageManagerService.addNfcFeatures(features, 0);
+            check(features.isEmpty(), "no reader counted as NFC, or unknown: no NFC feature");
+            com.gesher.server.PackageManagerService.addNfcFeatures(features, 1);
             check(features.containsKey(PackageManager.FEATURE_NFC)
                     && !features.containsKey(PackageManager.FEATURE_NFC_HOST_CARD_EMULATION),
                     "a counted reader: android.hardware.nfc only, no card emulation");

@@ -4,7 +4,8 @@
 // com.gesher.server.WindowsNfc (gesher-app.jar): NFC reader mode over the PC's
 // contactless PC/SC reader (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
 // Registered by devices_jni.cc's register_gesher_devices.
-// - The system server lists the readers counted as NFC (android.hardware.nfc).
+// - The system server counts the readers that count as NFC (android.hardware.nfc),
+//   through the desktop-user host when it runs as the private service identity.
 // - An app process opens a reader-mode session: DirectSession over winscard in
 //   the unprotected runtime (the desktop user's own process); in an
 //   AppContainer, the session the broker authenticated (brokered_nfc.h), so
@@ -58,25 +59,37 @@ jbyteArray Bytes(JNIEnv* env, const std::vector<uint8_t>& bytes) {
 
 nfc::Session* AsSession(jlong handle) { return reinterpret_cast<nfc::Session*>(handle); }
 
-// The readers counted as the PC's NFC readers now, or null when the Smart
-// Card service cannot be asked (stopped, or not reachable from this identity).
-jobjectArray WindowsNfc_readers(JNIEnv* env, jclass, jstring markings) {
+// How many readers count as the PC's NFC readers now (marked by the user, or
+// named contactless), or -1 when that cannot be known. Never connects to a card.
+// - An application process never calls PC/SC (its sessions go through the
+//   broker): -1.
+// - The private system server, whose Windows identity may not use the Smart
+//   Card service, asks the desktop-user host through binderd; only the count
+//   crosses, and the host applies the markings the authority gave it.
+// - The desktop user's own processes (the unprotected runtime) ask winscard.
+jint WindowsNfc_readerCount(JNIEnv* env, jclass, jstring markings) {
+  if (gesher::binder_endpoint::Current().IsGuest()) return -1;
+  uint32_t count = 0;
+  int32_t rc = nfc::kScardSuccess;
+  if (gesher::binder_endpoint::UsesBrokeredNfcReaders()) {
+    rc = nfc::QueryBrokeredReaderCount(gesher::binder_endpoint::OpenNfcReaderQuery(), &count);
+    if (rc != nfc::kScardSuccess) {
+      ALOGI("nfc: the desktop host did not count NFC readers: 0x%08X", static_cast<unsigned>(rc));
+      return -1;
+    }
+    ALOGI("nfc: the desktop host counts %u NFC reader(s)", count);
+    return static_cast<jint>(count);
+  }
   std::vector<std::string> readers;
-  const int32_t rc = nfc::ContactlessReaders(nfc::WinScardBackend(),
-                                             nfc::ParseReaderMarkings(Utf8(env, markings)), &readers);
+  rc = nfc::ContactlessReaders(nfc::WinScardBackend(),
+                               nfc::ParseReaderMarkings(Utf8(env, markings)), &readers);
   if (rc != nfc::kScardSuccess) {
     ALOGI("nfc: listing PC/SC readers failed: 0x%08X", static_cast<unsigned>(rc));
-    return nullptr;
+    return -1;
   }
-  jclass string = env->FindClass("java/lang/String");
-  if (string == nullptr) return nullptr;
-  jobjectArray result = env->NewObjectArray(static_cast<jsize>(readers.size()), string, nullptr);
-  for (size_t i = 0; result != nullptr && i < readers.size(); ++i) {
-    jstring name = env->NewStringUTF(readers[i].c_str());
-    env->SetObjectArrayElement(result, static_cast<jsize>(i), name);
-    env->DeleteLocalRef(name);
-  }
-  return result;
+  ALOGI("nfc: %u PC/SC reader(s) count as NFC", static_cast<unsigned>(readers.size()));
+  return static_cast<jint>(readers.size() > nfc::kMaxReaderCount ? nfc::kMaxReaderCount
+                                                                  : readers.size());
 }
 
 // A reader-mode session for `flags` (NfcAdapter.FLAG_READER_*): a handle, or 0
@@ -170,7 +183,7 @@ jboolean WindowsNfc_brokered(JNIEnv*, jclass) {
 }
 
 const JNINativeMethod gWindowsNfcMethods[] = {
-    {"nativeReaders", "(Ljava/lang/String;)[Ljava/lang/String;", GESHER_JNI(WindowsNfc_readers)},
+    {"nativeReaderCount", "(Ljava/lang/String;)I", GESHER_JNI(WindowsNfc_readerCount)},
     {"nativeOpen", "(Ljava/lang/String;I[I)J", GESHER_JNI(WindowsNfc_open)},
     {"nativeNext", "(JI[J[Ljava/lang/Object;)I", GESHER_JNI(WindowsNfc_next)},
     {"nativeTransceive", "(JJ[B[I)[B", GESHER_JNI(WindowsNfc_transceive)},
