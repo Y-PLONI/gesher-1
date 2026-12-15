@@ -194,20 +194,19 @@ struct Policy {
   uint32_t exclusive_wait_ms = 0;
 
   BrokerPolicy Callbacks() {
-    BrokerPolicy callbacks{
-        [this] { return live.load(); },
-        [this]() -> int32_t {
-          ++starts;
-          return start.load() ? kScardSuccess : refusal.load();
-        },
-        [this] {
-          ++checks;
-          return authorized.load();
-        },
-        [this] {
-          ++finishes;
-          return true;
-        },
+    BrokerPolicy callbacks;
+    callbacks.live = [this] { return live.load(); };
+    callbacks.start = [this]() -> int32_t {
+      ++starts;
+      return start.load() ? static_cast<int32_t>(kScardSuccess) : refusal.load();
+    };
+    callbacks.authorized = [this] {
+      ++checks;
+      return authorized.load();
+    };
+    callbacks.finish = [this] {
+      ++finishes;
+      return true;
     };
     if (use_foreground) callbacks.foreground = [this] { return foreground.load(); };
     callbacks.foreground_transient_ms = transient_ms;

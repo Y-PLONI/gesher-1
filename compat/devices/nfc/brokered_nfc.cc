@@ -317,7 +317,9 @@ void Serve(HANDLE pipe, Backend& backend, const ReaderPolicy& readers, const Bro
         if (now - foreground_seen >= allowance) return kRefusedNotForeground;
       }
     }
-    return policy.authorized() ? kScardSuccess : kAccessDenied;
+    // pcsc.h's and nfc_session.h's codes are different anonymous enums.
+    return policy.authorized() ? static_cast<int32_t>(kScardSuccess)
+                               : static_cast<int32_t>(kAccessDenied);
   };
   uint8_t op = 0;
   for (;;) {
