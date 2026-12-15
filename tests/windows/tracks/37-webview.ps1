@@ -174,7 +174,8 @@ if (-not (Test-Path -LiteralPath $processFailureExe -PathType Leaf)) {
   $processFailureMissing = @(
     'Page.crash produced the actual renderer kProcessFailed (kind 1)',
     'Browser.crash produced the actual browser kProcessFailed (kind 0)',
-    'a global cookie operation replaced the dead hidden service host and works',
+    'a global cookie read succeeded while the failed visible host was alive',
+    'the replacement hidden service host works with no visible host',
     'every host destroyed and the WebView thread joined (ShutdownIdle 1)') |
     Where-Object { -not "$processFailureOut".Contains($_) }
   if (-not $processFailureDone) {
