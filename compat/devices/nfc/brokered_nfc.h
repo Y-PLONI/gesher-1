@@ -42,7 +42,9 @@ std::unique_ptr<Session> OpenBrokeredSession(HANDLE pipe, uint32_t flags, int32_
 
 struct BrokerPolicy {
   std::function<bool()> live;        // the requesting process is still the broker's peer
-  std::function<bool()> start;       // may this app start reader mode now?
+  // May this app start reader mode now? kScardSuccess, or why not: a refusal
+  // code (nfc_refusal.h) or kAccessDenied, which reaches the app unchanged.
+  std::function<int32_t()> start;
   std::function<bool()> authorized;  // may it still use it? (asked every 50 ms)
   std::function<bool()> finish;      // the session ended
 };
