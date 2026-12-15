@@ -27,5 +27,9 @@
             android:exported="true" />
         <activity android:name=".DarkeningActivity" android:exported="true" />
         <activity android:name=".GeolocationPermissionActivity" android:exported="true" />
+        <activity android:name=".ProcessFailureActivity$RendererHandled" android:exported="true" />
+        <activity android:name=".ProcessFailureActivity$BrowserHandled" android:exported="true" />
+        <activity android:name=".ProcessFailureActivity$RendererUnhandled" android:exported="true" />
+        <activity android:name=".ProcessFailureActivity$BackgroundUnhandled" android:exported="true" />
     </application>
 </manifest>
