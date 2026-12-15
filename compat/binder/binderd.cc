@@ -2925,6 +2925,23 @@ std::mutex g_nfc_lock;
 std::set<std::pair<DWORD, uint64_t>> g_nfc_sessions;
 uint64_t g_nfc_next_session = 1;
 
+// Why binderd refused an NFC request: one line per reason and process, at most
+// once a minute, as reader mode asks again every second. Only the reason, the
+// process and its role: nothing about a card.
+void LogNfcRefusal(const char* reason, DWORD pid, uint32_t role) {
+  static std::mutex lock;
+  static std::map<std::pair<std::string, DWORD>, ULONGLONG> logged;
+  const ULONGLONG now = GetTickCount64();
+  {
+    std::lock_guard guard(lock);
+    if (logged.size() > 256) logged.clear();
+    ULONGLONG& last = logged[{reason, pid}];
+    if (last != 0 && now - last < 60000) return;
+    last = now;
+  }
+  Log("nfc: refused for pid %lu (role %u): %s", static_cast<unsigned long>(pid), role, reason);
+}
+
 // NFC over the desktop user's PC/SC reader
 // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). binderd carries no Smart
 // Card code: the closed desktop-user host does the PC/SC work.
@@ -2939,9 +2956,17 @@ void ServeNfc(HANDLE pipe, In in) {
   if (!in.Get(&version) || version != wire::kVersion ||
       !in.Get(&info) || info > 1 || in.p != in.end) return;
   const auto process = AuthenticateBroker(pipe);
-  if (!process) return;
+  if (!process) {
+    LogNfcRefusal("the peer did not authenticate", 0, 0);
+    return;
+  }
+  const DWORD pid = process->generation.pid;
+  const auto role = static_cast<uint32_t>(process->role);
   if (info) {
-    if (process->role != peer::Role::kSystemServer) return;
+    if (process->role != peer::Role::kSystemServer) {
+      LogNfcRefusal("the reader count is for the system server only", pid, role);
+      return;
+    }
 #ifdef GESHER_PROTECTED_BINDER
     if (g_desktop_media) {
       namespace media = gesher::binder::desktop_media_wire;
@@ -2949,12 +2974,17 @@ void ServeNfc(HANDLE pipe, In in) {
       // system server is still live, and answers nothing else.
       ServeDesktopMedia(pipe, media::Kind::kNfc, true, [&] { return LiveBroker(process); },
           [](media::Check, const gesher::capture_policy::Attribution&) { return false; });
+      return;
     }
 #endif
+    LogNfcRefusal("no desktop media host to count readers", pid, role);
     return;
   }
   // As for the camera: CaptureAuthorized admits the isolated application role.
-  if (process->role != peer::Role::kApplication) return;
+  if (process->role != peer::Role::kApplication) {
+    LogNfcRefusal("not an isolated application", pid, role);
+    return;
+  }
   const auto identity = std::pair{process->generation.pid, process->generation.birth};
   uint64_t session = 0;
   {
@@ -2964,8 +2994,22 @@ void ServeNfc(HANDLE pipe, In in) {
     if (g_nfc_sessions.size() < 16 && g_nfc_next_session &&
         g_nfc_sessions.insert(identity).second) session = g_nfc_next_session++;
   }
-  if (!session) return;
+  if (!session) {
+    LogNfcRefusal("this process already has a session, or 16 are open", pid, role);
+    return;
+  }
   using Kind = gesher::capture_policy::Kind;
+  // The policy's answer; a refusal names the step, ProtectedNfcPolicy the reason.
+  [[maybe_unused]] const auto ask = [&](Kind kind, const char* refused) {
+    if (CaptureAuthorized(process, kind, session)) return true;
+    bool attached = false;
+    {
+      std::lock_guard lock(g_capture_policy_lock);
+      attached = static_cast<bool>(g_capture_policy);
+    }
+    LogNfcRefusal(attached ? refused : "no capture policy channel from the system server", pid, role);
+    return false;
+  };
   auto finish = [&] {
     if (!session) return false;
     const bool stopped = CaptureAuthorized(process, Kind::kNfcFinish, session);
@@ -2982,8 +3026,8 @@ void ServeNfc(HANDLE pipe, In in) {
         [&](media::Check check, const gesher::capture_policy::Attribution&) {
           if (check == media::Check::kNfcFinish) return finish();
           if (!session) return false;
-          if (check == media::Check::kNfcStart) return CaptureAuthorized(process, Kind::kNfcStart, session);
-          return check == media::Check::kNfcCheck && CaptureAuthorized(process, Kind::kNfcCheck, session);
+          if (check == media::Check::kNfcStart) return ask(Kind::kNfcStart, "the policy refused the start");
+          return check == media::Check::kNfcCheck && ask(Kind::kNfcCheck, "the policy ended the session");
         });
     finish();
     return;
@@ -2991,6 +3035,7 @@ void ServeNfc(HANDLE pipe, In in) {
 #endif
   // Without the protected desktop host there is nobody to serve PC/SC: binderd
   // itself carries no Smart Card code (its imports are a fixed, reviewed set).
+  LogNfcRefusal("no desktop media host to serve the session", pid, role);
   finish();
 }
 #endif
