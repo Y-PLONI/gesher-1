@@ -16,6 +16,7 @@
 #pragma once
 
 #include "nfc_reader.h"
+#include "nfc_refusal.h"
 
 #include <stdint.h>
 

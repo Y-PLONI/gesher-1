@@ -110,6 +110,8 @@ final class ProtectedNfcPolicy {
         if (last != null && now - last < LOG_INTERVAL_MS) return;
         if (mLogged.size() > 256) mLogged.clear();
         mLogged.put(key, now);
-        SystemServer.log("Nfc: uid " + uid + " " + message);
+        // logcat (system_server.logcat), where the runtime's other NFC lines go;
+        // SystemServer.log writes to system_server.log instead.
+        android.util.Log.i("Nfc", "uid " + uid + " " + message);
     }
 }

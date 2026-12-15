@@ -33,13 +33,16 @@ int wmain(int argc, wchar_t** argv) {
   DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
   if (!SetNamedPipeHandleState(policy, &mode, nullptr, nullptr)) return GetLastError();
   std::mutex policy_mutex;
-  const auto exchange = [&](Policy request) {
+  // The broker's answer: 1 allowed; for NFC a refusal may name its reason
+  // (nfc_refusal.h); 0 on any failure.
+  const auto answer = [&](Policy request) -> uint32_t {
     std::lock_guard guard(policy_mutex);
     uint32_t allowed = 0;
     const auto deadline = GetTickCount64() + 1500;
     return gesher::binder_bootstrap::Transfer(policy, &request, sizeof(request), true, deadline) &&
-        gesher::binder_bootstrap::Transfer(policy, &allowed, sizeof(allowed), false, deadline) && allowed == 1;
+        gesher::binder_bootstrap::Transfer(policy, &allowed, sizeof(allowed), false, deadline) ? allowed : 0;
   };
+  const auto exchange = [&](Policy request) { return answer(request) == 1; };
   const auto check = [&](Check query, gesher::capture_policy::Attribution attribution = {}) {
     Policy request; request.check = query; request.attribution = attribution; return exchange(request);
   };
@@ -57,10 +60,15 @@ int wmain(int argc, wchar_t** argv) {
       nfc_broker::ServeBrokeredReaderCount(data, nfc_broker::WinScardBackend(),
           nfc_broker::ParseReaderMarkings(markings));
     } else {
+      const auto start = [&]() -> int32_t {
+        Policy request; request.check = Check::kNfcStart;
+        const auto reason = static_cast<int32_t>(answer(request));
+        if (reason == 1) return nfc_broker::kScardSuccess;
+        return nfc_broker::IsRefusal(reason) ? reason : nfc_broker::kAccessDenied;
+      };
       nfc_broker::ServeBrokeredNfc(data, nfc_broker::WinScardBackend(),
-          nfc_broker::ParseReaderMarkings(markings), nfc_broker::BrokerPolicy{live,
-              [&] { return check(Check::kNfcStart); }, [&] { return check(Check::kNfcCheck); },
-              [&] { return check(Check::kNfcFinish); }});
+          nfc_broker::ParseReaderMarkings(markings), nfc_broker::BrokerPolicy{live, start,
+              [&] { return check(Check::kNfcCheck); }, [&] { return check(Check::kNfcFinish); }});
     }
   } else if (kind == 1) {
     gesher::devices::camera::ServeBrokeredCamera(data, info != 0, live,

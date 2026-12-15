@@ -232,8 +232,9 @@ void Serve(HANDLE pipe, Backend& backend, const ReaderPolicy& readers, const Bro
       hello.magic != kBrokerMagic || hello.version != kBrokerVersion) {
     return;
   }
-  const bool started = policy.live() && policy.start();
-  if (started) status = kScardSuccess;
+  status = policy.live() ? policy.start() : kRefusedNotLive;
+  if (status != kScardSuccess && status != kAccessDenied && !IsRefusal(status)) status = kAccessDenied;
+  const bool started = status == kScardSuccess;
   if (!Transfer(pipe, status, true, GetTickCount64() + kExchangeMs)) return;
   if (!started) {
     AwaitAck(pipe);
@@ -328,7 +329,8 @@ std::unique_ptr<Session> OpenBrokeredSession(HANDLE pipe, uint32_t flags, int32_
     uint8_t ack = kAck;
     Transfer(pipe, ack, true, GetTickCount64() + kAckMs);
     CloseHandle(pipe);
-    *status = answer == kAccessDenied ? kAccessDenied : kBrokerLost;
+    // The reason binderd, the policy or the host gave, for the app's log.
+    *status = answer == kAccessDenied || IsRefusal(answer) ? answer : kBrokerLost;
     return nullptr;
   }
   *status = kScardSuccess;
@@ -337,7 +339,8 @@ std::unique_ptr<Session> OpenBrokeredSession(HANDLE pipe, uint32_t flags, int32_
 
 void ServeBrokeredNfc(HANDLE pipe, Backend& backend, const ReaderPolicy& readers,
                       const BrokerPolicy& policy) {
-  if (Nonblocking(pipe) && policy.live()) Serve(pipe, backend, readers, policy);
+  // Serve asks live() itself, so a process that is gone still gets the reason.
+  if (Nonblocking(pipe)) Serve(pipe, backend, readers, policy);
   policy.finish();
 }
 
