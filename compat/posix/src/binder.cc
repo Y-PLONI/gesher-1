@@ -1017,19 +1017,36 @@ static HANDLE OpenRecordDevice(uint32_t op, bool info_only) {
   return ConnectRecordRequest(op, info_only);
 }
 
-bool binder_endpoint::AttachCapturePolicy(HANDLE source_pipe) {
-  if (!usb_storage::ProtectedRuntimeIsSystemServer() || !ProtectedBinderEndpoint() ||
-      !source_pipe || source_pipe == INVALID_HANDLE_VALUE || GetFileType(source_pipe) != FILE_TYPE_PIPE) return false;
-  const std::wstring name = RecordPipeName(); if (name.empty()) return false;
+bool binder_endpoint::AttachCapturePolicy(HANDLE source_pipe, const char** stage, DWORD* error) {
+  // Diagnostics only: the failed step and its Windows error (binderd's status
+  // for "broker-refused"); nothing about the pipe's peer or contents.
+  const auto fail = [&](const char* step, DWORD code) {
+    if (stage) *stage = step;
+    if (error) *error = code;
+    return false;
+  };
+  if (!usb_storage::ProtectedRuntimeIsSystemServer()) return fail("not-private-system-server", ERROR_ACCESS_DENIED);
+  if (!ProtectedBinderEndpoint()) return fail("no-protected-endpoint", ERROR_NOT_FOUND);
+  if (!source_pipe || source_pipe == INVALID_HANDLE_VALUE || GetFileType(source_pipe) != FILE_TYPE_PIPE)
+    return fail("source-not-pipe", ERROR_INVALID_HANDLE);
+  const std::wstring name = RecordPipeName(); if (name.empty()) return fail("no-record-pipe", ERROR_NOT_FOUND);
   RecordPipe pipe{ConnectPipe(name)};
+  if (pipe.handle == INVALID_HANDLE_VALUE) return fail("connect-broker", GetLastError());
   DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
-  if (pipe.handle == INVALID_HANDLE_VALUE || !SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return false;
+  if (!SetNamedPipeHandleState(pipe.handle, &mode, nullptr, nullptr)) return fail("broker-nowait", GetLastError());
   Message request; request.Put<uint32_t>(wire::kAttachCapturePolicy); request.Put<uint32_t>(wire::kMagic); request.Put<uint32_t>(wire::kVersion);
   request.Put<uint64_t>(reinterpret_cast<uintptr_t>(source_pipe));
   const uint32_t size = static_cast<uint32_t>(request.bytes.size() - 4); std::memcpy(request.bytes.data(), &size, 4);
   const auto deadline = GetTickCount64() + 5000; uint32_t reply[2]{};
-  return binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), static_cast<DWORD>(request.bytes.size()), true, deadline) &&
-      binder_bootstrap::Transfer(pipe.handle, reply, sizeof(reply), false, deadline) && reply[0] == 4 && reply[1] == ERROR_SUCCESS && Current().VerifyPipe(pipe.handle);
+  if (!binder_bootstrap::Transfer(pipe.handle, request.bytes.data(), static_cast<DWORD>(request.bytes.size()), true, deadline))
+    return fail("send-request", GetLastError());
+  // No reply: binderd did not route the request (not the system-server role) or closed it.
+  if (!binder_bootstrap::Transfer(pipe.handle, reply, sizeof(reply), false, deadline))
+    return fail("receive-reply", GetLastError());
+  if (reply[0] != 4) return fail("malformed-reply", ERROR_INVALID_DATA);
+  if (reply[1] != ERROR_SUCCESS) return fail("broker-refused", reply[1]);
+  if (!Current().VerifyPipe(pipe.handle)) return fail("verify-broker", ERROR_ACCESS_DENIED);
+  return true;
 }
 
 HANDLE binder_endpoint::OpenAudioCapture(bool info_only) {
