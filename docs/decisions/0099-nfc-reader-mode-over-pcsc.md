@@ -214,7 +214,13 @@ this must not be widened).
   without the protected desktop host the session is refused. In system_server `ProtectedNfcPolicy` allows a
   session for the uid's current installation while it holds `android.permission.NFC` and
   the top resumed activity (`topResumedUid`) in the foreground Windows process
-  (`ownsForegroundProcess`). The cohost permission host routes non-microphone kinds to the
+  (`ownsForegroundProcess`). *Revised 2026-12-15:* the private system server's AppContainer
+  cannot open the app's process (`WindowsHost.foregroundProcess` is null there), so the
+  Windows foreground check moved to the desktop host: binderd passes the authenticated
+  process id as the request's `owner` (it holds the process handle, so the id cannot be
+  reused), and the host requires `GetForegroundWindow` to belong to it at start and on
+  every check (refusal 0x80040A09); the policy keeps the permission, installation and top
+  resumed activity. The cohost permission host routes non-microphone kinds to the
   camera policy, which refuses the NFC kinds: NFC is unavailable there.
 - **The system server's feature (revised 2026-12-15 after the installed protected runtime
   logged `nfc: listing PC/SC readers failed: 0x00000005`).** The private system server's

@@ -35,8 +35,10 @@ void Refuse(const std::wstring& executable, unsigned kind, unsigned info, unsign
   startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
   startup.StartupInfo.hStdInput = inherited[0]; startup.StartupInfo.hStdOutput = inherited[1];
   startup.StartupInfo.hStdError = inherited[2]; startup.lpAttributeList = attributes;
+  // An NFC session names the requesting process (owner); everything else names none.
+  const DWORD owner = kind == 8 && info == 0 ? GetCurrentProcessId() : 0;
   std::wstring command = L"\"" + executable + L"\" " + std::to_wstring(kind) + L" " +
-      std::to_wstring(info) + L" 0 \"\"";
+      std::to_wstring(info) + L" " + std::to_wstring(owner) + L" \"\"";
   PROCESS_INFORMATION child{};
   const BOOL started = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
       CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &child);

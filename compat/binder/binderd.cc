@@ -3053,7 +3053,9 @@ void ServeNfc(HANDLE pipe, In in) {
     namespace media = gesher::binder::desktop_media_wire;
     ServeDesktopMedia(pipe, media::Kind::kNfc, false, live,
         [](media::Check, const gesher::capture_policy::Attribution&) { return false; },
-        nullptr, 0, {}, [&](media::Check check) -> uint32_t {
+        // owner: the authenticated process, whose window the host must find in
+        // the foreground; this lease holds its handle, so the id is not reused.
+        nullptr, static_cast<uint32_t>(pid), {}, [&](media::Check check) -> uint32_t {
           if (check == media::Check::kNfcFinish) return finish() ? 1 : 0;
           if (!session) return 0;
           if (check == media::Check::kNfcStart) return ask(Kind::kNfcStart, "the policy refused the start");

@@ -24,11 +24,12 @@ enum : int32_t {
   kRefusedByPolicy = static_cast<int32_t>(0x80040A07),         // ProtectedNfcPolicy said no (its log says why)
   // the desktop host:
   kRefusedNotLive = static_cast<int32_t>(0x80040A08),          // the requesting process is gone
+  kRefusedNotForeground = static_cast<int32_t>(0x80040A09),    // its window is not Windows' foreground
 };
 
 inline bool IsRefusal(int32_t status) {
   const uint32_t value = static_cast<uint32_t>(status);
-  return value >= 0x80040A01u && value <= 0x80040A08u;
+  return value >= 0x80040A01u && value <= 0x80040A09u;
 }
 
 inline const char* DescribeRefusal(int32_t status) {
@@ -41,6 +42,7 @@ inline const char* DescribeRefusal(int32_t status) {
     case kRefusedPolicyLost: return "binderd: the capture policy channel failed and was dropped";
     case kRefusedByPolicy: return "the system server's policy refused (see its Nfc log)";
     case kRefusedNotLive: return "the desktop host: the process is no longer live";
+    case kRefusedNotForeground: return "the desktop host: the app's window is not in the foreground";
     default: return nullptr;
   }
 }

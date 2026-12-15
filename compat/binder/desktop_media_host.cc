@@ -27,7 +27,8 @@ int wmain(int argc, wchar_t** argv) {
   if (!number(argv[1], &kind) || ((kind < 1 || kind > 3) && kind != nfc) ||
       !number(argv[2], &info) || info > 1 || !number(argv[3], &owner) ||
       std::wcslen(argv[4]) > (kind == nfc ? gesher::devices::nfc::kMaxMarkingsText : size_t{120}) ||
-      (kind == nfc && owner != 0)) return ERROR_INVALID_PARAMETER;
+      // NFC: a session names the requesting process (owner), the reader count none.
+      (kind == nfc && (info == 0) != (owner != 0))) return ERROR_INVALID_PARAMETER;
   HANDLE data = GetStdHandle(STD_INPUT_HANDLE), policy = GetStdHandle(STD_OUTPUT_HANDLE);
   if (GetFileType(data) != FILE_TYPE_PIPE || GetFileType(policy) != FILE_TYPE_PIPE) return ERROR_INVALID_HANDLE;
   DWORD mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
@@ -60,7 +61,21 @@ int wmain(int argc, wchar_t** argv) {
       nfc_broker::ServeBrokeredReaderCount(data, nfc_broker::WinScardBackend(),
           nfc_broker::ParseReaderMarkings(markings));
     } else {
+      // Android's NFC service polls only for the resumed activity; on Windows that
+      // activity's window must also be the foreground window. This host is the
+      // desktop user's, in the user's session, so it sees that window (the
+      // protected system server's AppContainer may not open the app's process to
+      // compare). `owner` is the process binderd authenticated for this session;
+      // binderd holds a handle to it while the session lasts, so its id cannot be
+      // reused by another process meanwhile, and live() is asked first.
+      const DWORD app = static_cast<DWORD>(owner);
+      const auto foreground = [app] {
+        DWORD pid = 0;
+        const HWND window = GetForegroundWindow();
+        return window != nullptr && GetWindowThreadProcessId(window, &pid) != 0 && pid == app;
+      };
       const auto start = [&]() -> int32_t {
+        if (!foreground()) return nfc_broker::kRefusedNotForeground;
         Policy request; request.check = Check::kNfcStart;
         const auto reason = static_cast<int32_t>(answer(request));
         if (reason == 1) return nfc_broker::kScardSuccess;
@@ -68,7 +83,8 @@ int wmain(int argc, wchar_t** argv) {
       };
       nfc_broker::ServeBrokeredNfc(data, nfc_broker::WinScardBackend(),
           nfc_broker::ParseReaderMarkings(markings), nfc_broker::BrokerPolicy{live, start,
-              [&] { return check(Check::kNfcCheck); }, [&] { return check(Check::kNfcFinish); }});
+              [&] { return foreground() && check(Check::kNfcCheck); },
+              [&] { return check(Check::kNfcFinish); }});
     }
   } else if (kind == 1) {
     gesher::devices::camera::ServeBrokeredCamera(data, info != 0, live,
