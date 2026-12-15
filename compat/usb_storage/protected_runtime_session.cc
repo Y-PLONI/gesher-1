@@ -1523,9 +1523,13 @@ DWORD Session::StopInstallation(const std::wstring& package, const std::wstring&
   const auto key = std::make_pair(package, installation);
   auto found = installation_jobs_.find(key);
   DWORD result = found == installation_jobs_.end() ? ERROR_SUCCESS : StopOwnedJob(found->second.get());
-  for (auto& [id, compiler] : compilers_) if (compiler.package == package) {
-    const DWORD status = compiler.worker->Stop();
-    if (status != ERROR_SUCCESS) result = status;
+  for (auto it = compilers_.begin(); it != compilers_.end();) {
+    if (it->second.package != package) { ++it; continue; }
+    const DWORD status = it->second.worker->Stop();
+    // As in the explicit compiler stop path, release the drained job's
+    // installation directory and APK pins before the server moves its code.
+    if (status == ERROR_SUCCESS) it = compilers_.erase(it);
+    else { result = status; ++it; }
   }
   // A stopped, updated or uninstalled app is not offered a restart: its pending
   // failure record is dropped and an open notice for the package closes.
