@@ -40,6 +40,10 @@ public abstract class ProcessFailureActivity extends Activity {
     public static final class RendererUnhandled extends ProcessFailureActivity {
         protected boolean handled() { return false; }
     }
+    public static final class BrowserUnhandled extends ProcessFailureActivity {
+        protected boolean handled() { return false; }
+        protected boolean browser() { return true; }
+    }
     public static final class BackgroundUnhandled extends ProcessFailureActivity {
         protected boolean handled() { return false; }
         protected boolean background() { return true; }

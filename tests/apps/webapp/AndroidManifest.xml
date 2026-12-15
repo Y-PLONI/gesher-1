@@ -30,6 +30,7 @@
         <activity android:name=".ProcessFailureActivity$RendererHandled" android:exported="true" />
         <activity android:name=".ProcessFailureActivity$BrowserHandled" android:exported="true" />
         <activity android:name=".ProcessFailureActivity$RendererUnhandled" android:exported="true" />
+        <activity android:name=".ProcessFailureActivity$BrowserUnhandled" android:exported="true" />
         <activity android:name=".ProcessFailureActivity$BackgroundUnhandled" android:exported="true" />
     </application>
 </manifest>

@@ -6,6 +6,7 @@ foreach ($case in @(
   @{ Name = 'RendererHandled'; Code = 0; Background = 'false'; Handled = 'true' },
   @{ Name = 'BrowserHandled'; Code = 0; Background = 'false'; Handled = 'true' },
   @{ Name = 'RendererUnhandled'; Code = 1; Background = 'false'; Handled = 'false' },
+  @{ Name = 'BrowserUnhandled'; Code = 1; Background = 'false'; Handled = 'false' },
   @{ Name = 'BackgroundUnhandled'; Code = 1; Background = 'true'; Handled = 'false' }
 )) {
   $name = $case.Name
