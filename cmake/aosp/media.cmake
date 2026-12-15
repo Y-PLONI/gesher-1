@@ -79,6 +79,14 @@ target_compile_options(gesher-media-host PRIVATE -Wall -Wextra -Werror -municode
 target_link_options(gesher-media-host PRIVATE -municode)
 target_link_libraries(gesher-media-host PRIVATE gesher_media_audio mfuuid bcrypt advapi32 ole32 uuid winscard)
 
+# The private system server's capture-policy channel: binderd's pipe offered to
+# one process (compat/binder/capture_policy_channel.h), with an AppContainer part.
+add_executable(capture_policy_channel_test EXCLUDE_FROM_ALL
+  ${CMAKE_SOURCE_DIR}/tests/native/capture_policy_channel_test.cc)
+target_compile_options(capture_policy_channel_test PRIVATE -Wall -Wextra -Werror -municode)
+target_link_options(capture_policy_channel_test PRIVATE -municode)
+target_link_libraries(capture_policy_channel_test PRIVATE advapi32)
+
 add_executable(desktop_media_host_test EXCLUDE_FROM_ALL
   ${CMAKE_SOURCE_DIR}/tests/native/desktop_media_host_test.cc)
 target_compile_options(desktop_media_host_test PRIVATE -Wall -Wextra -Werror)
