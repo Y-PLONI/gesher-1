@@ -1,4 +1,4 @@
-// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Gesher Authors; All rights reserved.
 #pragma once
 
 // The desktop crash notice's arguments, and what it checks before it may offer
@@ -203,24 +203,12 @@ static inline std::wstring GesherEnvironmentValue(const std::vector<std::wstring
   return std::wstring();
 }
 
-// The protected authority's notice (kind webview-restart) runs with the
-// environment the authority built: the desktop user's own (CreateEnvironmentBlock
-// of the WTS token), its profile as GESHER_PROFILE. Its token grants the user only
-// TOKEN_QUERY, so it cannot build one itself, and the authority's choice of
-// profile must be kept. This process's environment without the variables Gesher
-// gives guest processes (ANDROID_* and GESHER_* other than GESHER_PROFILE), so
-// that none of a guest's reaches a restart even if this form is started another way.
-static inline bool GesherGuestPrivateVariable(const std::wstring& name) {
-  auto prefixed = [&](const wchar_t* prefix) {
-    const size_t length = wcslen(prefix);
-    return name.size() > length &&
-           CompareStringOrdinal(name.c_str(), static_cast<int>(length), prefix,
-                                static_cast<int>(length), TRUE) == CSTR_EQUAL;
-  };
-  if (CompareStringOrdinal(name.c_str(), -1, L"GESHER_PROFILE", -1, TRUE) == CSTR_EQUAL) return false;
-  return prefixed(L"ANDROID_") || prefixed(L"GESHER_");
-}
-
+// The protected authority constructs this environment with CreateEnvironmentBlock
+// of the desktop token, without inheriting any guest environment, and selects
+// its session's GESHER_PROFILE. Keep those desktop settings intact, including
+// the user's language and launch preferences. The helper's query-only token
+// cannot rebuild the block itself. This grammar is not an authentication
+// credential: a desktop user can already invoke the ordinary launch command.
 static inline bool GesherAuthorityEnvironment(std::vector<std::wstring>* out) {
   out->clear();
   wchar_t* current = GetEnvironmentStringsW();
@@ -228,7 +216,6 @@ static inline bool GesherAuthorityEnvironment(std::vector<std::wstring>* out) {
   for (const wchar_t* at = current; *at != L'\0'; at += wcslen(at) + 1) {
     const wchar_t* equals = wcschr(at + 1, L'=');
     if (at[0] == L'=' || equals == nullptr) continue;
-    if (GesherGuestPrivateVariable(std::wstring(at, equals))) continue;
     out->emplace_back(at);
   }
   FreeEnvironmentStringsW(current);

@@ -1,4 +1,4 @@
-/* Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0 */
+/* Copyright (C) 2026 The Gesher Authors; All rights reserved. */
 package com.gesher.app.webview;
 
 /** Host-test access to the production factory and dispatch, which are package-private. */

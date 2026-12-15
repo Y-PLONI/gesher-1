@@ -78,7 +78,7 @@ jobs:
           grep -E 'error|undefined|FAILED' probe-build.log | head -120 || true
           {
             echo "### WebView2 probes"
-            for exe in webview2_probe webview2_probe_dll; do
+            for exe in webview2_probe webview2_probe_dll webview_process_failure_test; do
               if [[ -f out-webview/$exe.exe ]]; then echo "- $exe.exe built"; else echo "- **$exe.exe failed**"; fi
             done
             echo
@@ -87,6 +87,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           test -f out-webview/webview2_probe_dll.exe
+          test -f out-webview/webview_process_failure_test.exe
 
       - name: Build native origin admission and its inert negative control
         run: |

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Gesher Authors; All rights reserved.
 #pragma once
 
 // The crash notice's fixed grammar shared by gesher-launch (compat/shell) and

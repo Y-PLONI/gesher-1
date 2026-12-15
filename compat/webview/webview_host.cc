@@ -2608,7 +2608,8 @@ void WithCoreWebView(std::function<void(ICoreWebView2*)> fn) {
     g_service->closing = true;
     g_service->bridge_guarded = false;
     CancelBridgeRequests(g_service.get());
-    FinishDestroy(g_service);
+    const bool cleaned = FinishDestroy(g_service);
+    g_owner_cleanup_ok = g_owner_cleanup_ok && cleaned;
     g_service.reset();
   }
   if (!g_service) {

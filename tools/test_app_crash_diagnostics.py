@@ -401,15 +401,16 @@ def restart_test(launcher):
         #    registered process ended with exit 1: `--app-crash PACKAGE webview-restart`,
         #    its environment the authority's (the desktop user's own, with the device's
         #    profile). Here the test starts it as the authority would, with a custom
-        #    profile and guest variables that must not reach the launch. The authority
+        #    profile and desktop settings that must remain intact. The authority
         #    itself, its process checks and the real gesher-app are not run here.
         device_offer = offer_en + ('export the Gesher logs',)
         custom = str(root / 'Custom Profile')
 
         def device(case, lang='en', extra=()):
-            env = dict(os.environ, GESHER_LOCALES=lang, GESHER_PROFILE=custom, GESHER_SPLASH='0',
-                       GESHER_BINDER='guest-binder-' + case, GESHER_APP_PACKAGE=package,
-                       ANDROID_DATA='C:\\guest-data')
+            env = dict(os.environ)
+            for private in ('GESHER_BINDER', 'GESHER_APP_PACKAGE', 'ANDROID_DATA', 'GESHER_LOG_FILE'):
+                env.pop(private, None)
+            env.update(GESHER_LOCALES=lang, GESHER_PROFILE=custom, GESHER_SPLASH='0')
             return subprocess.Popen([str(helper), '--app-crash', package, 'webview-restart', *extra], env=env)
 
         for lang, texts in (('en', device_offer), ('he', offer_he + ('לייצא את יומני גשר',))):
@@ -453,7 +454,7 @@ def restart_test(launcher):
             time.sleep(.5)
             lines = record.read_text(encoding='utf-8-sig').splitlines()
             assert lines[0] == 'args=launch|' + package, lines
-            assert 'profile=' + custom in lines, lines  # the authority's profile is kept
+            assert 'profile=' + custom in lines and 'locales=en' in lines, lines
             assert 'binder=' in lines and 'package=' in lines and 'android=' in lines, lines
             assert 'detach=1' in lines, lines
             record.unlink()
@@ -462,7 +463,7 @@ def restart_test(launcher):
             finish(notice)
     print('PASS: %d actual Windows WebView crash notices: refusal, Esc, unavailable restart, '
           'restart only after the exact process ended, reused id, bounded wait, the protected '
-          "device's notice (refusal, Esc, grammar, profile kept, guest variables dropped)" % checks)
+          "device's notice (refusal, Esc, grammar, profile and desktop settings kept)" % checks)
 
 
 if __name__ == '__main__':

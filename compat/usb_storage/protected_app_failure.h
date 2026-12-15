@@ -1,5 +1,5 @@
 // Copyright (C) 2026 The Gesher Authors
-// SPDX-License-Identifier: Apache-2.0
+// All rights reserved.
 #pragma once
 
 // The protected authority's policy for an installed app's WebView failure

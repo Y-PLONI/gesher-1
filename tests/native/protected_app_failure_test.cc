@@ -1,5 +1,5 @@
 // Copyright (C) 2026 The Gesher Authors
-// SPDX-License-Identifier: Apache-2.0
+// All rights reserved.
 // The protected authority's production policy for an installed app's WebView
 // failure notice (compat/usb_storage/protected_app_failure.h) and the notice's
 // fixed grammar (compat/shell/app_crash_grammar.h), as the session applies them.

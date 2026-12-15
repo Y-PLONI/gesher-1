@@ -92,9 +92,9 @@ device's authority (`kReportWebViewFailure`,
   with the device. One notice per package, at most 8 at once. Stopping, updating
   or uninstalling the app closes its notice and drops a pending report.
 - The notice checks that it runs as the interactive desktop user (below) and
-  that `gesher-app` is beside it. It keeps the environment it was given, without
-  the variables Gesher gives guest processes (`ANDROID_*`, and `GESHER_*` other
-  than `GESHER_PROFILE`): the device's profile, including a custom one, stays.
+  that `gesher-app` is beside it. It keeps the fresh desktop environment the
+  authority supplied, including the user's language and launch settings and
+  the device's profile, including a custom one. No guest environment is inherited.
   Its text has no report path; it points to exporting the Gesher logs from the
   Control Center. Restart then launches the package as above, so the device's
   own admission, isolation mode and profile apply, as for a Start menu shortcut.
@@ -189,7 +189,7 @@ process with the id but another creation time is not waited on, and a process
 that does not end in time is not restarted. The device's form is started as the
 authority would start it: Close and Esc start nothing, extra arguments are
 refused, the text has no report path, and Restart launches the package with the
-given custom `GESHER_PROFILE` and without guest variables.
+given custom `GESHER_PROFILE` and the desktop user's language settings.
 `tests/native/app_crash_restart_test.cc` (Windows CI) checks both grammars,
 process identity with real processes, the desktop environment block, profile
 selection, the device form's environment and environment replacement.

@@ -633,13 +633,28 @@ drawing in a window that is covered or off the desktop;
   webview.yml's probe job and `37-webview.ps1`, on the installed runtime, with
   an isolated user-data folder and no mocks): the production `Host` loads local
   HTML and runs JavaScript, then DevTools `Page.crash` must give its renderer
-  `kProcessFailed` (kind 1) and `Browser.crash` its browser `kProcessFailed`
-  (kind 0). The test destroys and recreates hosts itself, as an app that handled
-  the failure does (Gesher replays nothing), a new host after the browser's
-  death must be ready and run JavaScript with no `ShutdownIdle` in between, and a
-  cookie operation must replace the primed hidden service host. The process
-  events are the assertions (the crash commands may not complete); a missing
-  runtime, an unsupported command or a missing event fails.
+  `kProcessFailed` (exactly one, kind 1, no kind 0) and `Browser.crash` its
+  browser `kProcessFailed` (kind 0 must be seen; other kinds may accompany it).
+  The failed Host stays alive for a bounded 4 second observation window with its
+  messages pumped: no ready, page, source, content, DOM or title event may
+  follow the failure (Gesher replays nothing); this window is a negative
+  observation, not a delay that hides a failing operation. In the browser phase
+  one global cookie read then runs while the failed visible Host is still alive
+  and must succeed, which covers the live-host selection that skips a WebView
+  whose browser process exited and replaces the dead hidden service host. The
+  test then destroys and recreates hosts itself, as an app that handled the
+  failure does; a new host after the browser's death must be ready and run
+  JavaScript with no `ShutdownIdle` in between, and the replacement hidden
+  service host must still work with no visible host. The process events are the
+  assertions (the crash commands may not complete; their completion is printed
+  also when the event is missing); a missing runtime, an unsupported command or a
+  missing event fails. The APK cases (`ProcessFailureActivity`,
+  `tests/windows/webview/ProcessFailure.ps1`) cover the app's callback, the typed
+  whole-app failure (renderer: kind 1; a browser crash may report the renderer
+  first, so that case accepts kind 0 or 1 and only the native probe asserts kind
+  0), and a new WebView plus cookie operations through the hidden service after it
+  was destroyed. They do not by themselves prove that nothing is replayed: the
+  view is destroyed inside the callback.
 - **webapp.apk** (`tests/apps/webapp`, built by webview.yml from the
   framework job's artifacts; `tests/windows/tracks/37-webview.ps1`), in a
   single process and on the Gesher device: see the script's header and

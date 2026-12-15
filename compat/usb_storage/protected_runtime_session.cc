@@ -1533,8 +1533,11 @@ DWORD Session::StopInstallation(const std::wstring& package, const std::wstring&
   }
   // A stopped, updated or uninstalled app is not offered a restart: its pending
   // failure record is dropped and an open notice for the package closes.
-  if (const auto notice = app_failure_notices_.find(package); notice != app_failure_notices_.end() &&
-      notice->second->Stop(5000) == ERROR_SUCCESS) app_failure_notices_.erase(notice);
+  if (const auto notice = app_failure_notices_.find(package); notice != app_failure_notices_.end()) {
+    const DWORD status = notice->second->Stop(5000);
+    if (status == ERROR_SUCCESS) app_failure_notices_.erase(notice);
+    else result = status;
+  }
   for (auto& [id, child] : processes_) {
     if (child->package != package || child->installation != installation) continue;
     child->webview_failure = false;

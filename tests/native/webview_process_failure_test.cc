@@ -12,21 +12,32 @@
 //   2. Renderer: a visible Host loads local HTML (NavigateToString) and runs
 //      JavaScript; DevTools "Page.crash" must produce the Host's own
 //      kProcessFailed with COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-//      (1). The test then does what an app that handled the failure does: it
-//      Destroys the Host and creates a new one; Gesher itself must not reload
-//      or replay anything into the failed WebView.
+//      (1), exactly one fatal failure and none of kind 0. The failed Host then
+//      stays ALIVE for a bounded negative observation window (kReplayWindowMs,
+//      messages pumped): no kReady, page, source, content, DOM or title event may
+//      follow the failure, i.e. Gesher neither reloads nor recreates the failed
+//      WebView by itself. Only then does the test do what an app that handled
+//      the failure does: Destroy the Host and create a new one.
 //   3. Browser: DevTools "Browser.crash" must produce kProcessFailed with
-//      COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED (0). The test
-//      Destroys that Host, and with no ShutdownIdle in between (that would
-//      reset the environment by itself) creates a new Host, which must reach
-//      kReady and evaluate JavaScript in a new browser process.
-//   4. With every visible Host destroyed (OnDestroyed seen), a global cookie
-//      operation must succeed: the dead hidden service host of step 1 has to be
-//      replaced by a new one rather than answer from a dead browser process.
+//      COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED (0); other kinds
+//      may accompany it (the renderer dies with the browser) but kind 0 must be
+//      seen. The same bounded observation runs on the failed visible Host, which
+//      is still alive. After it (the failure callbacks have drained) ONE global
+//      cookie read must succeed: the failed visible Host is still in the live
+//      set, so this is what proves the live-host selection skips a WebView whose
+//      browser process exited and replaces the dead hidden service host, instead
+//      of answering from a dead browser. It is not retried. The test then
+//      Destroys that Host, and with no ShutdownIdle anywhere in between (that
+//      would reset the environment by itself) creates a new Host, which must reach
+//      kReady and evaluate JavaScript in the new browser process.
+//   4. With every visible Host destroyed (OnDestroyed seen), only the hidden
+//      service host of step 3 is left: global cookie operations must still work
+//      on it.
 //
 // The assertion is always the actual process event. The crash command itself
 // may fail or never complete because the process it talks to dies, so its
-// completion is only reported. Missing runtime, a DevTools protocol without
+// completion is only reported (also when the event does not come, to tell an
+// unsupported command from a slow event). Missing runtime, a DevTools protocol without
 // those crash commands, or a missing process event within its bound FAIL; the
 // test never skips.
 //
@@ -69,6 +80,11 @@ constexpr DWORD kReadyMs = 90000;      // a first browser process on a cold runn
 constexpr DWORD kPageMs = 30000;
 constexpr DWORD kScriptMs = 20000;
 constexpr DWORD kProcessFailedMs = 30000;
+// The bounded negative observation after an actual failure: the failed Host is
+// alive and its messages are pumped for this long. It is not a delay that hides
+// an operation failing; an automatic reload or recreation would have to show
+// up as an event within it.
+constexpr DWORD kReplayWindowMs = 4000;
 constexpr DWORD kDestroyMs = 30000;
 constexpr DWORD kGlobalMs = 60000;     // may start a new hidden browser process
 constexpr uint32_t kShutdownMs = 30000;
@@ -198,7 +214,7 @@ class TestListener final : public gesher::webview::Listener {
     switch (type) {
       case gesher::webview::kReady:
         ++ready_;
-        MarkActivityLocked();
+        MarkActivityLocked(L"kReady");
         break;
       case gesher::webview::kFailed:
         failed_ = true;
@@ -206,12 +222,24 @@ class TestListener final : public gesher::webview::Listener {
         failed_text_ = a;
         break;
       case gesher::webview::kPageStarted:
+        MarkActivityLocked(L"kPageStarted");
+        break;
       case gesher::webview::kPageFinished:
-        if (type == gesher::webview::kPageFinished) {
-          ++finished_;
-          last_finished_status_ = arg;
-        }
-        MarkActivityLocked();
+        ++finished_;
+        last_finished_status_ = arg;
+        MarkActivityLocked(L"kPageFinished");
+        break;
+      case gesher::webview::kSourceChanged:
+        MarkActivityLocked(L"kSourceChanged");
+        break;
+      case gesher::webview::kContentLoading:
+        MarkActivityLocked(L"kContentLoading");
+        break;
+      case gesher::webview::kDomContentLoaded:
+        MarkActivityLocked(L"kDomContentLoaded");
+        break;
+      case gesher::webview::kTitle:
+        MarkActivityLocked(L"kTitle");
         break;
       case gesher::webview::kScriptResult:
         scripts_[id] = {arg, a};
@@ -286,9 +314,15 @@ class TestListener final : public gesher::webview::Listener {
     return out.empty() ? L" none" : out;
   }
   size_t FailureCount() { std::lock_guard<std::mutex> lock(mutex_); return failures_.size(); }
-  // A ready/navigation event after a process failure: Gesher recreating or
-  // reloading the failed WebView by itself.
+  size_t FailureCount(int32_t kind) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<size_t>(std::count_if(
+        failures_.begin(), failures_.end(), [&](const ProcessFailure& f) { return f.kind == kind; }));
+  }
+  // A ready, navigation, source, content, DOM or title event after a process
+  // failure: Gesher recreating or reloading the failed WebView by itself.
   bool ReplayedAfterFailure() { std::lock_guard<std::mutex> lock(mutex_); return replayed_; }
+  std::wstring ReplayedWhat() { std::lock_guard<std::mutex> lock(mutex_); return replayed_what_; }
   bool Unexpected() { std::lock_guard<std::mutex> lock(mutex_); return unexpected_; }
   bool Destroyed() const { return destroyed_.load(); }
 
@@ -297,8 +331,10 @@ class TestListener final : public gesher::webview::Listener {
     int32_t hr;
     std::wstring json;
   };
-  void MarkActivityLocked() {
-    if (!failures_.empty()) replayed_ = true;
+  void MarkActivityLocked(const wchar_t* what) {
+    if (failures_.empty()) return;
+    if (!replayed_) replayed_what_ = what;
+    replayed_ = true;
   }
 
   std::mutex mutex_;
@@ -309,6 +345,7 @@ class TestListener final : public gesher::webview::Listener {
   int32_t failed_hr_ = 0;
   std::wstring failed_text_;
   bool replayed_ = false;
+  std::wstring replayed_what_;
   bool unexpected_ = false;
   std::map<int64_t, Result> scripts_;
   std::map<int64_t, Result> devtools_;
@@ -391,6 +428,28 @@ void ReportCrashCommand(TestListener* listener, int64_t id, const wchar_t* metho
   }
 }
 
+[[noreturn]] void FailNoProcessEvent(TestListener* listener, int64_t id, const wchar_t* method,
+                                     const wchar_t* expected) {
+  ReportCrashCommand(listener, id, method);  // an unsupported command shows here
+  std::wprintf(L"FAIL  webview process failure: %ls produced no %ls kProcessFailed; events:%ls\n",
+               method, expected, listener->Failures().c_str());
+  std::fflush(stdout);
+  TerminateProcess(GetCurrentProcess(), 1);
+  for (;;) Sleep(1000);
+}
+
+// The bounded negative observation on the failed Host, which is still alive:
+// pumps messages for kReplayWindowMs and fails if it replays anything.
+void ObserveNoReplay(TestListener* listener, const char* what) {
+  if (WaitUntil(kReplayWindowMs, [&] { return listener->ReplayedAfterFailure(); })) {
+    std::wprintf(L"FAIL  webview process failure: %hs: %ls arrived after the process failure "
+                 L"(automatic reload or recreation); events:%ls\n", what,
+                 listener->ReplayedWhat().c_str(), listener->Failures().c_str());
+    std::fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 1);
+  }
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -450,22 +509,26 @@ int wmain(int argc, wchar_t** argv) {
   std::wstring detail;
   if (!WaitUntil(kProcessFailedMs,
                  [&] { return renderer.listener->HasFailure(kRenderProcessExited, &detail); })) {
-    std::wprintf(L"FAIL  webview process failure: Page.crash produced no renderer kProcessFailed "
-                 L"(kind 1); events:%ls\n", renderer.listener->Failures().c_str());
-    std::fflush(stdout);
-    TerminateProcess(GetCurrentProcess(), 1);
+    FailNoProcessEvent(renderer.listener, page_crash, L"Page.crash", L"renderer (kind 1)");
   }
-  std::wstring none;
-  Check(!renderer.listener->HasFailure(kBrowserProcessExited, &none),
-        "a renderer crash did not end the browser process");
-  ReportCrashCommand(renderer.listener, page_crash, L"Page.crash");
   Info(L"renderer failure (kind 1): " + detail);
   Pass("Page.crash produced the actual renderer kProcessFailed (kind 1)");
+  // The failed Host stays alive: nothing may reload or recreate it.
+  ObserveNoReplay(renderer.listener, "renderer failure, Host alive");
+  ReportCrashCommand(renderer.listener, page_crash, L"Page.crash");
+  Check(renderer.listener->FailureCount(kRenderProcessExited) == 1,
+        "a renderer crash produced exactly one fatal renderer failure");
+  Check(renderer.listener->FailureCount(kBrowserProcessExited) == 0,
+        "a renderer crash did not end the browser process");
+  Check(!renderer.listener->Unexpected(), "no unexpected request interception");
+  Pass("the failed renderer host stayed alive for the observation window; nothing replayed");
   DestroyVisible(&renderer, "OnDestroyed after the renderer failure");
   Check(!renderer.listener->ReplayedAfterFailure(),
-        "no automatic page replay or recreation after a renderer failure");
-  Check(!renderer.listener->Unexpected(), "no unexpected request interception");
-  Pass("the failed host was Destroyed explicitly; nothing replayed or recreated by Gesher");
+        "no automatic page replay or recreation after the renderer host was destroyed");
+  Check(renderer.listener->FailureCount(kRenderProcessExited) == 1 &&
+            renderer.listener->FailureCount(kBrowserProcessExited) == 0,
+        "no further fatal failure after the renderer host was destroyed");
+  Pass("the failed host was Destroyed explicitly afterwards");
 
   Visible recreated = StartVisible(hwnd, "recreated after renderer");
   Pass("a new host created after the renderer failure is ready and evaluates JavaScript");
@@ -476,19 +539,32 @@ int wmain(int argc, wchar_t** argv) {
   recreated.host->CallDevTools(L"Browser.crash", L"{}", browser_crash);
   if (!WaitUntil(kProcessFailedMs,
                  [&] { return recreated.listener->HasFailure(kBrowserProcessExited, &detail); })) {
-    std::wprintf(L"FAIL  webview process failure: Browser.crash produced no browser kProcessFailed "
-                 L"(kind 0); events:%ls\n", recreated.listener->Failures().c_str());
-    std::fflush(stdout);
-    TerminateProcess(GetCurrentProcess(), 1);
+    FailNoProcessEvent(recreated.listener, browser_crash, L"Browser.crash", L"browser (kind 0)");
   }
-  ReportCrashCommand(recreated.listener, browser_crash, L"Browser.crash");
   Info(L"browser failure (kind 0): " + detail);
   Pass("Browser.crash produced the actual browser kProcessFailed (kind 0)");
+  ObserveNoReplay(recreated.listener, "browser failure, Host alive");
+  ReportCrashCommand(recreated.listener, browser_crash, L"Browser.crash");
+  Info(L"all process failures of the browser crash:" + recreated.listener->Failures());
+  Check(recreated.listener->HasFailure(kBrowserProcessExited, &detail),
+        "the browser failure is still the observed kind 0 failure");
+  Check(!recreated.listener->Unexpected(), "no unexpected request interception");
+
+  // The failed visible Host is still alive and in the live set, and the
+  // callbacks of the dead processes have drained. ONE global read, not retried:
+  // it must skip this Host (its browser process exited), replace the dead hidden
+  // service host and succeed.
+  const std::wstring during = GetCookiesOk("global cookie read while a failed visible host is alive");
+  Info(L"cookies from the replacement service host: " + during);
+  Pass("a global cookie read succeeded while the failed visible host was alive");
+  Check(!recreated.listener->ReplayedAfterFailure(),
+        "the global cookie operation did not make the failed host replay anything");
+
   DestroyVisible(&recreated, "OnDestroyed after the browser failure");
   Check(!recreated.listener->ReplayedAfterFailure(),
-        "no automatic page replay or recreation after a browser failure");
+        "no automatic page replay or recreation after the browser host was destroyed");
   Check(!recreated.listener->Unexpected(), "no unexpected request interception");
-  Pass("the host of the dead browser was Destroyed explicitly; nothing replayed or recreated");
+  Pass("the host of the dead browser was Destroyed explicitly afterwards; nothing replayed or recreated");
 
   // A new host after the actual browser death: a new environment and browser
   // process, with no ShutdownIdle in between.
@@ -501,14 +577,15 @@ int wmain(int argc, wchar_t** argv) {
   Check(after_browser.listener->FailureCount() == 0,
         "the new browser process reported no process failure");
 
-  // 4. Only the hidden service host is left, and it is the dead one of step 1.
-  const std::wstring after = GetCookiesOk("global cookie read replaced the dead hidden service host");
+  // 4. No visible Host is left: the replacement hidden service host (step 3)
+  // answers on its own, with a cookie of its own.
+  const std::wstring after = GetCookiesOk("global cookie read with only the hidden service host");
   Info(L"cookies from the replacement service host: " + after);
   SetCookieOk(L"gesher_after", L"replaced", "set a cookie on the replacement service host");
   const std::wstring replaced = GetCookiesOk("read the cookie of the replacement service host");
   Check(replaced.find(L"gesher_after=replaced") != std::wstring::npos,
         "the replacement service host returns its own cookie");
-  Pass("a global cookie operation replaced the dead hidden service host and works");
+  Pass("the replacement hidden service host works with no visible host");
 
   // Final cleanup: the window, the WebView thread and the folder.
   DestroyWindow(hwnd);

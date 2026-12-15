@@ -1,4 +1,4 @@
-// Copyright (C) 2026 The Gesher Authors; SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Gesher Authors; All rights reserved.
 // Run on Windows: the crash notice's restart checks (compat/shell/app_crash_restart.h)
 // against real processes, the real environment block and real files. The dialog and
 // the launch itself are covered by tools/test_app_crash_diagnostics.py --launcher.
@@ -249,30 +249,34 @@ int wmain(int argc, wchar_t** argv) {
 
   std::printf("interactive desktop user: %s\n", GesherInteractiveDesktopUser() ? "yes" : "no");
 
-  // The authority's environment, as the device notice keeps it: the authority's
-  // profile and the user's own variables stay; what Gesher gives guest processes
-  // (ANDROID_*, GESHER_* but GESHER_PROFILE) never reaches a restart.
-  SetEnvironmentVariableW(L"GESHER_PROFILE", L"D:\\Custom Gesher Profile");
-  SetEnvironmentVariableW(L"Gesher_App_Package", L"leaked.package");
-  SetEnvironmentVariableW(L"ANDROID_DATA", L"C:\\leaked-data");
-  SetEnvironmentVariableW(L"GESHER_LOG_FILE", L"C:\\leaked.logcat");
-  SetEnvironmentVariableW(L"USER_OWN_SETTING", L"kept");
+  // The authority uses a fresh desktop environment, tested above, and supplies
+  // its selected profile. The helper must preserve the user's own settings.
+  std::vector<std::wstring> source;
+  for (const auto& entry : desktop) {
+    const auto equals = entry.find(L'=');
+    const auto name = entry.substr(0, equals);
+    if (CompareStringOrdinal(name.c_str(), -1, L"GESHER_PROFILE", -1, TRUE) != CSTR_EQUAL &&
+        CompareStringOrdinal(name.c_str(), -1, L"GESHER_LOCALES", -1, TRUE) != CSTR_EQUAL &&
+        CompareStringOrdinal(name.c_str(), -1, L"GESHER_LAUNCH_DETACH", -1, TRUE) != CSTR_EQUAL)
+      source.push_back(entry);
+  }
+  source.push_back(L"GESHER_PROFILE=D:\\Custom Gesher Profile");
+  source.push_back(L"GESHER_LOCALES=he");
+  source.push_back(L"GESHER_LAUNCH_DETACH=0");
+  source.push_back(L"USER_OWN_SETTING=kept");
+  Check(GesherReplaceEnvironment(source), "authority's fresh desktop source");
   std::vector<std::wstring> authority;
   Check(GesherAuthorityEnvironment(&authority), "authority environment");
   Check(GesherEnvironmentValue(authority, L"GESHER_PROFILE") == L"D:\\Custom Gesher Profile",
         "the authority's custom profile is kept");
+  Check(GesherEnvironmentValue(authority, L"GESHER_LOCALES") == L"he" &&
+            GesherEnvironmentValue(authority, L"GESHER_LAUNCH_DETACH") == L"0",
+        "the user's language and launch settings are kept");
   Check(GesherEnvironmentValue(authority, L"USER_OWN_SETTING") == L"kept" &&
             !GesherEnvironmentValue(authority, L"SystemRoot").empty(), "the user's variables are kept");
-  Check(GesherEnvironmentValue(authority, L"GESHER_APP_PACKAGE").empty() &&
-            GesherEnvironmentValue(authority, L"ANDROID_DATA").empty() &&
-            GesherEnvironmentValue(authority, L"GESHER_LOG_FILE").empty() &&
-            GesherEnvironmentValue(authority, L"GESHER_BINDER").empty(),
-        "guest variables are dropped, in any letter case");
+  Check(GesherEnvironmentValue(authority, L"GESHER_BINDER").empty(),
+        "guest binder is absent from the fresh desktop source");
   for (const std::wstring& entry : authority) Check(!entry.empty() && entry[0] != L'=', "no drive entries");
-  Check(GesherGuestPrivateVariable(L"android_root") && GesherGuestPrivateVariable(L"GESHER_X") &&
-            !GesherGuestPrivateVariable(L"GESHER_") && !GesherGuestPrivateVariable(L"gesher_profile") &&
-            GesherGuestPrivateVariable(L"GESHER_PROFILEX") && !GesherGuestPrivateVariable(L"PATH"),
-        "guest variable names");
 
   // Last: replacing this process's environment drops what it inherited.
   Check(GesherReplaceEnvironment({L"GESHER_RESTART_TEST=1", L"SystemRoot=C:\\Windows"}),
