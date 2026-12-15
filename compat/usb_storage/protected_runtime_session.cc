@@ -3209,9 +3209,11 @@ DWORD Session::LaunchDesktopMedia(const binder::desktop_media_wire::Request& req
   std::wstring label;
   if (request.kind == media::Kind::kNfc) {
     // The NFC host serves only the user's marked readers; the broker names
-    // none, and no volume controls or owner apply. info_only is the system
-    // server's reader count, answered with a number only.
-    if (request.owner || request.label_chars || request.controls_handle)
+    // none, and no volume controls apply. info_only is the system server's
+    // reader count, answered with a number only. A session's owner is the
+    // process binderd authenticated, whose window must be in the foreground.
+    if ((request.info_only ? request.owner != 0 : request.owner == 0) ||
+        request.label_chars || request.controls_handle)
       return ERROR_INVALID_PARAMETER;
     label = NfcReaderMarkings(desktop_resources_ ? desktop_resources_->directory() : std::wstring());
   }

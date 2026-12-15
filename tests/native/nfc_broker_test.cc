@@ -311,6 +311,16 @@ void Refused() {
           "refused: an unexpected answer becomes E_ACCESSDENIED");
   }
   Check(fake.Connects() == 0, "refused: still no card connected");
+  Policy background;
+  background.start = false;
+  background.refusal = kRefusedNotForeground;  // the host: the app's window is not foreground
+  {
+    Host host(fake, Marked(), background, &app);
+    int32_t status = 0;
+    Check(!OpenBrokeredSession(app, kFlagNfcA, &status) && status == kRefusedNotForeground &&
+              DescribeRefusal(status) != nullptr,
+          "refused: not in the foreground reaches the app as its own code");
+  }
 }
 
 void Malformed() {

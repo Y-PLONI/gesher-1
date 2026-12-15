@@ -16,9 +16,10 @@ import java.util.UUID;
  * (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). binderd supplies the uid and the
  * installation of the authenticated app process; the session may start, and continues,
  * only while that installation is current, holds android.permission.NFC and owns the top
- * resumed activity in the foreground Windows process, as Android's NFC service polls only
- * for the resumed activity that enabled reader mode. A refused check ends the session; the
- * desktop host then releases the card.
+ * resumed activity, as Android's NFC service polls only for the resumed activity that
+ * enabled reader mode. The desktop host adds that this process's window is Windows'
+ * foreground window (it sees it; this AppContainer cannot open the app's process). A
+ * refused check ends the session; the desktop host then releases the card.
  *
  * <p>Each refusal is logged with the condition that failed, the uid and the pids involved,
  * once per condition and uid a minute (reader mode asks again every second); nothing about
@@ -90,11 +91,9 @@ final class ProtectedNfcPolicy {
         }
         int top = mAtm.topResumedUid();
         if (top != uid) return "not the top resumed activity (top uid " + top + ")";
-        long[] foreground = WindowsHost.foregroundProcess();
-        if (!mAtm.ownsForegroundProcess(uid, foreground)) {
-            return "the foreground Windows window is not this app's process (foreground pid "
-                    + (foreground != null && foreground.length > 0 ? foreground[0] : -1) + ")";
-        }
+        // The Windows foreground window is checked by the desktop host, which sees
+        // it and knows the exact requesting process; this AppContainer may not open
+        // another container's process (WindowsHost.foregroundProcess is null here).
         return null;
     }
 
