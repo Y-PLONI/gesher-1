@@ -275,10 +275,15 @@ def restart_test(launcher):
         helper.write_bytes(Path(launcher).read_bytes())
         record = root / 'launched.txt'
         (root / 'gesher-app.ps1').write_text(
-            "$lines = @('args=' + ($args -join '|'), 'binder=' + $env:GESHER_BINDER,\n"
-            "  'package=' + $env:GESHER_APP_PACKAGE, 'detach=' + $env:GESHER_LAUNCH_DETACH,\n"
-            "  'locales=' + $env:GESHER_LOCALES, 'profile=' + $env:GESHER_PROFILE,\n"
-            "  'android=' + $env:ANDROID_DATA)\n"
+            "$lines = @(\n"
+            "  ('args=' + ($args -join '|'))\n"
+            "  ('binder=' + $env:GESHER_BINDER)\n"
+            "  ('package=' + $env:GESHER_APP_PACKAGE)\n"
+            "  ('detach=' + $env:GESHER_LAUNCH_DETACH)\n"
+            "  ('locales=' + $env:GESHER_LOCALES)\n"
+            "  ('profile=' + $env:GESHER_PROFILE)\n"
+            "  ('android=' + $env:ANDROID_DATA)\n"
+            ")\n"
             "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'launched.txt') -Value $lines -Encoding UTF8\n"
             "exit 0\n", encoding='utf-8')
         package = 'com.example.crash'
