@@ -567,6 +567,13 @@ line names the failure kind and, where the runtime gives them
 `WebView2's process failed (kind 0) [reason=3 exit=0xc0000005 process=...]; the app did not
 handle it`, then `WebView2 recovery 1/3 this minute: a new WebView2, loading the last page
 again`. Page state (JavaScript variables, a form being filled) is lost, as after a reload.
+A crashing WebView2 process is caught by the runtime's own crash handler (Crashpad), not by
+Windows Error Reporting, so a crash leaves no Event Log entry and WER's LocalDumps never
+fire. The log line therefore also names the environment's failure report folder
+(`ICoreWebView2Environment11::FailureReportFolderPath`, under the user data folder) and what
+it holds: `reports=<folder> dumps=N newest=<file> (<size> bytes, <age> s old)`, or
+`dumps=0` when the handler wrote none. Only names, sizes and ages are logged; collecting a
+dump (it is in the app's protected data) is left to whoever diagnoses the crash.
 
 The user data folder is the app's `app_webview` directory (as Android's
 WebView), under the package's data directory, so each app has its own

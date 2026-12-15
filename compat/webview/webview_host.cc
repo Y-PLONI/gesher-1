@@ -363,6 +363,47 @@ std::wstring Hex(HRESULT hr) {
   return buf;
 }
 
+// A WebView2 process that crashes is caught by the runtime's own crash handler
+// (Crashpad), never by Windows Error Reporting: no Event Log entry, no WER
+// LocalDumps. Its minidumps, if it wrote any, are under the environment's
+// failure report folder. Which ones are there, for whoever collects the
+// diagnostics: their count and the newest one's name, size and age, no contents.
+std::wstring CrashReports(const std::wstring& folder) {
+  size_t count = 0;
+  std::wstring newest;
+  ULONGLONG newest_size = 0;
+  FILETIME newest_time{};
+  for (const wchar_t* sub : {L"", L"\\reports", L"\\completed", L"\\pending", L"\\new"}) {
+    WIN32_FIND_DATAW found;
+    const std::wstring pattern = folder + sub + L"\\*.dmp";
+    HANDLE find = FindFirstFileW(pattern.c_str(), &found);
+    if (find == INVALID_HANDLE_VALUE) continue;
+    do {
+      if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+      ++count;
+      if (newest.empty() || CompareFileTime(&found.ftLastWriteTime, &newest_time) > 0) {
+        newest = std::wstring(*sub ? sub + 1 : L"") + (*sub ? L"\\" : L"") + found.cFileName;
+        newest_time = found.ftLastWriteTime;
+        newest_size = (static_cast<ULONGLONG>(found.nFileSizeHigh) << 32) | found.nFileSizeLow;
+      }
+    } while (FindNextFileW(find, &found));
+    FindClose(find);
+  }
+  if (count == 0) return L"dumps=0";
+  FILETIME now_ft;
+  GetSystemTimeAsFileTime(&now_ft);
+  const auto ticks = [](const FILETIME& t) {
+    return (static_cast<ULONGLONG>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+  };
+  const ULONGLONG now = ticks(now_ft), then = ticks(newest_time);
+  const unsigned long long age_s = now > then ? (now - then) / 10000000ULL : 0;
+  wchar_t buf[96];
+  swprintf(buf, 96, L"dumps=%zu newest=", count);
+  wchar_t tail[64];
+  swprintf(tail, 64, L" (%llu bytes, %llu s old)", static_cast<unsigned long long>(newest_size), age_s);
+  return buf + newest + tail;
+}
+
 // --- The environment -------------------------------------------------------
 
 std::mutex g_config_mutex;
@@ -1999,6 +2040,16 @@ bool AddHandlers(const std::shared_ptr<Impl>& shared) {
                               !description.str().empty())
                             detail += (detail.empty() ? L"" : L" ") + std::wstring(L"process=") +
                                       description.str();
+                        }
+                        // Where the runtime's crash handler keeps its reports, and
+                        // what is there now (CrashReports): the only trace of a crash.
+                        Com<ICoreWebView2Environment11> env11;
+                        CoString reports;
+                        if (impl->env && impl->env.As(IID_ICoreWebView2Environment11, &env11) &&
+                            SUCCEEDED(env11->get_FailureReportFolderPath(reports.Put())) &&
+                            !reports.str().empty()) {
+                          detail += (detail.empty() ? L"" : L" ") + std::wstring(L"reports=") +
+                                    reports.str() + L" " + CrashReports(reports.str());
                         }
                         // The browser process ended with this environment: a WebView created
                         // from now on (the app's WebView recovering) needs a new environment,
