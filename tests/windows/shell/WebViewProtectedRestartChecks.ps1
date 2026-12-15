@@ -399,8 +399,15 @@ public static class GesherWebViewRestart {
 '@
 
 # --- Constants of the isolated profile ---------------------------------------------------
-$temp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
-$customProfile = Join-Path $temp ('gesher-webview-restart-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+# The installed launcher requires GESHER_PROFILE on its own drive. Hosted
+# runners put RUNNER_TEMP on D: while this installed runtime is on C:.
+# Use the desktop user's actual local app-data directory, so the medium-token
+# notice and its ordinary launcher can also access the isolated test profile.
+$profileParent = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+if (-not $profileParent -or [IO.Path]::GetPathRoot($profileParent) -ine [IO.Path]::GetPathRoot($runtime)) {
+    Fail 'the desktop local app-data directory must be on the installed runtime drive for this gate'
+}
+$customProfile = Join-Path $profileParent ('gesher-webview-restart-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $null = New-Item -ItemType Directory -Force $customProfile
 $customRealm = Get-GesherPrivateRealmForTest $customProfile
 $defaultRealm = Get-GesherPrivateRealmForTest ''
