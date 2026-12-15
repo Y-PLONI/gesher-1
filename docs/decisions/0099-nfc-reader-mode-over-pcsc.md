@@ -123,6 +123,16 @@ GET DATA, the tag's id is empty rather than invented. A card is
 delivered once per arrival (the reader's insertion count tells a swapped card from the same
 one) and again only after it leaves and returns.
 
+A SELECT by AID that carries no Le is a case 3 APDU, and Android's IsoDep hands it to the
+card as it is and returns whatever the card answers (a Calypso card answers with its FCI).
+A reader that presents the card as T=0 keeps to case 3 and returned the status word alone
+(`9000`, no data): the Rav-Kav application then read the card's serial number and startup
+information from an FCI that was empty and failed in its own parser
+(`ArrayIndexOutOfBoundsException`, length 0, after all records were read). So when a case 3
+SELECT is answered with `9000` and no data it is sent once more with Le = 00; the second
+answer replaces the first only when it brings data (or `61xx`, fetched with GET RESPONSE).
+SELECT only selects, so repeating it has no other effect.
+
 ### Transceive
 
 The application's APDU goes to the card and the card's answer, data and status word, comes
