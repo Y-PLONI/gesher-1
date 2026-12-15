@@ -9,6 +9,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <chrono>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -268,12 +270,14 @@ jlongArray WindowsHost_foregroundProcess(JNIEnv* env, jclass) {
     // Why the foreground owner is unknown (clipboard reads, BiometricPrompt and
     // NFC depend on it): once per step a minute, no window or process names.
     static std::mutex lock;
-    static std::map<std::string, ULONGLONG> logged;
-    const ULONGLONG now = GetTickCount64();
+    static std::map<std::string, uint64_t> logged;
+    const uint64_t now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) + 1;
     bool log = false;
     {
       std::lock_guard<std::mutex> guard(lock);
-      ULONGLONG& last = logged[stage != nullptr ? stage : "unknown"];
+      uint64_t& last = logged[stage != nullptr ? stage : "unknown"];
       if (last == 0 || now - last >= 60000) {
         last = now;
         log = true;
