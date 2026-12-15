@@ -75,6 +75,7 @@
 #include "raw_dns.h"
 #include "loopback_relay.h"
 #include "../posix/include/gesher/capture_policy.h"
+#include "capture_policy_channel.h"
 #include <gesher/directory_reopen.h>
 #ifdef GESHER_AUDIO_RENDER_BROKER
 #include "brokered_audio.h"
@@ -3090,6 +3091,72 @@ void ServeNfc(HANDLE pipe, In in) {
 }
 #endif
 
+#if defined(GESHER_PROTECTED_BINDER) && defined(GESHER_RECORD_LOCK_BROKER)
+// The private system server's capture-policy channel (capture_policy_channel.h,
+// binder_wire.h's kOpenCapturePolicy): the broker creates the pipe the system
+// server's AppContainer may not, and hands only that process its end.
+void ServeOpenCapturePolicy(HANDLE pipe, In in) {
+  namespace channel = gesher::capture_policy_channel;
+  const auto refuse = [&](DWORD status) {
+    WireReply reply;
+    reply.Put<int32_t>(static_cast<int32_t>(status));
+    if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
+  };
+  uint32_t version = 0;
+  const auto caller = AuthenticateBroker(pipe);
+  if (!caller || caller->role != peer::Role::kSystemServer || !in.Get(&version) ||
+      version != wire::kVersion || in.p != in.end) {
+    refuse(ERROR_ACCESS_DENIED);
+    return;
+  }
+  {
+    std::lock_guard lock(g_capture_policy_lock);
+    // The end of a system server that is gone (a restart) no longer answers.
+    if (g_capture_policy && !PeekNamedPipe(g_capture_policy.get(), nullptr, 0, nullptr, nullptr, nullptr))
+      g_capture_policy.reset();
+    if (g_capture_policy) {
+      refuse(ERROR_ALREADY_EXISTS);
+      return;
+    }
+  }
+  peer::OwnedHandle server, kept;
+  launch::PrivatePipeFailure failure;
+  if (!launch::PrivatePipe(&server, &kept, true, &failure)) {
+    refuse(failure.error != ERROR_SUCCESS ? failure.error : ERROR_GEN_FAILURE);
+    return;
+  }
+  if (!LiveBroker(caller)) {
+    refuse(ERROR_ACCESS_DENIED);
+    return;
+  }
+  HANDLE offered = nullptr;
+  const DWORD status = channel::Offer(caller->process.get(), server.get(), &offered);
+  server.reset();  // the system server's copy is the only server end left
+  if (status != ERROR_SUCCESS) {
+    refuse(status);
+    return;
+  }
+  struct Pending {
+    HANDLE process, value;
+    ~Pending() { gesher::capture_policy_channel::Reclaim(process, value); }
+  } pending{caller->process.get(), offered};
+  WireReply offer;
+  offer.Put<int32_t>(0);
+  offer.Put<uint64_t>(launch::EncodeHandle(offered));
+  if (!WriteMessage(pipe, offer) || !WaitRecordClient(pipe, true) ||
+      AuthenticateBroker(pipe) != caller || !LiveBroker(caller)) return;
+  {
+    std::lock_guard lock(g_capture_policy_lock);
+    WireReply commit;
+    commit.Put<int32_t>(g_capture_policy ? ERROR_ALREADY_EXISTS : 0);
+    if (!WriteMessage(pipe, commit) || g_capture_policy) return;
+    g_capture_policy = std::move(kept);
+    pending.value = nullptr;
+  }
+  WaitRecordClient(pipe, false);
+}
+#endif
+
 void ServeReopenDirectory(HANDLE pipe, In in) {
   uint32_t version = 0;
   uint64_t source = 0;
@@ -6062,6 +6129,11 @@ void Serve(HANDLE pipe) {
       } else if (op == wire::kNfc) {
         ServeNfc(pipe, in);
 #endif
+#endif
+#if defined(GESHER_PROTECTED_BINDER) && defined(GESHER_RECORD_LOCK_BROKER)
+      } else if (op == wire::kOpenCapturePolicy && protected_peer &&
+                 protected_peer->role() == gesher::binder::PeerRole::kSystemServer) {
+        ServeOpenCapturePolicy(pipe, in);
 #endif
 #ifdef GESHER_PROTECTED_BINDER
       } else if (op == wire::kAttachCapturePolicy && protected_peer &&

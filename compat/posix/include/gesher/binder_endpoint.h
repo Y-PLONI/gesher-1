@@ -174,9 +174,12 @@ audio_state::DeviceState* OpenAudioDeviceControls(bool writable);
 HANDLE OpenAudioRender(const std::u16string& label);
 HANDLE OpenAudioCapture(bool info_only);
 // Exact private SystemServer publishes its live permission owner pipe.
-// On failure `stage` names the step and `error` its Windows error (binderd's
-// status for "broker-refused"), for the system server's log.
-bool AttachCapturePolicy(HANDLE source_pipe, const char** stage = nullptr, DWORD* error = nullptr);
+// The private system server's capture-policy channel: binderd creates the
+// private pipe (its AppContainer may not) and hands this process the
+// overlapped server end (capture_policy_channel.h). On failure `stage` names
+// the step and `error` its Windows error (binderd's status for "broker-refused"
+// and "broker-commit"), for the system server's log.
+bool OpenCapturePolicy(HANDLE* server, const char** stage = nullptr, DWORD* error = nullptr);
 HANDLE OpenCamera(bool info_only);
 // Whether this process's NFC reader-mode sessions go through the broker: a
 // developer device's guests and installed private applications. Both run

@@ -222,10 +222,19 @@ class CapturePolicyServer {
       if (error) *error = code;
       return false;
     };
+    const bool private_server = usb_storage::ProtectedRuntimeIsSystemServer();
     peer::OwnedHandle writer;
-    launch::PrivatePipeFailure pipe_failure;
-    if (!launch::PrivatePipe(&pipe_, &writer, true, &pipe_failure)) {
-      return fail(pipe_failure.stage ? pipe_failure.stage : "private-pipe", pipe_failure.error);
+    if (private_server) {
+      // Its AppContainer may not create the named pipe: binderd creates it and
+      // hands this process the server end; binderd keeps the end it writes to.
+      HANDLE server = nullptr;
+      if (!binder_endpoint::OpenCapturePolicy(&server, stage, error)) return false;
+      pipe_.reset(server);
+    } else {
+      launch::PrivatePipeFailure pipe_failure;
+      if (!launch::PrivatePipe(&pipe_, &writer, true, &pipe_failure)) {
+        return fail(pipe_failure.stage ? pipe_failure.stage : "private-pipe", pipe_failure.error);
+      }
     }
     stop_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     ready_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -233,9 +242,7 @@ class CapturePolicyServer {
     allowed_ = std::move(allowed);
     thread_.reset(CreateThread(nullptr, 0, Serve, this, 0, nullptr));
     if (!thread_) return fail("thread", GetLastError());
-    if (usb_storage::ProtectedRuntimeIsSystemServer()) {
-      return binder_endpoint::AttachCapturePolicy(writer.get(), stage, error);
-    }
+    if (private_server) return true;
     HANDLE remote = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), writer.get(), broker, &remote,
                          0, FALSE, DUPLICATE_SAME_ACCESS)) return fail("duplicate-to-broker", GetLastError());
