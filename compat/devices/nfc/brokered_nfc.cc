@@ -14,9 +14,12 @@
 //   kPresent {serial:u64}                               <- {status:i32}
 //   kRelease {serial:u64}                               <- {status:i32}
 //   kStop                                               <- {status:i32}
-// A reply with kAccessDenied (or a refused Hello) ends the session; the app
-// then writes one acknowledgement byte, so the reply is read before the host
-// returns and the broker disconnects the pipe.
+// A reply with kAccessDenied or a refusal code (nfc_refusal.h), or a refused
+// Hello, ends the session; the app then writes one acknowledgement byte, so the
+// reply is read before the host returns and the broker disconnects the pipe.
+// When the policy ends a session while a command waits, the host answers that
+// command with the reason (kRefusedNotLive, kRefusedNotForeground or
+// kAccessDenied) instead of leaving the app to its exchange deadline.
 
 #include "brokered_nfc.h"
 
@@ -94,6 +97,9 @@ bool Nonblocking(HANDLE pipe) {
   return SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr) != FALSE;
 }
 
+// A reply that ends the session: the policy's E_ACCESSDENIED or a reason code.
+bool EndsSession(int32_t status) { return status == kAccessDenied || IsRefusal(status); }
+
 // --- the app side ---------------------------------------------------------------------
 
 class BrokeredSession final : public Session {
@@ -117,7 +123,7 @@ class BrokeredSession final : public Session {
   int32_t NextTag(uint32_t timeout_ms, TagInfo* tag) override {
     *tag = TagInfo{};
     std::lock_guard<std::mutex> lock(mutex_);
-    if (lost_) return kBrokerLost;
+    if (lost_) return lost_status_;
     uint32_t wait = (std::min)(timeout_ms, kMaxPollMs);
     const ULONGLONG deadline = GetTickCount64() + wait + kExchangeMs;
     uint8_t op = kNext;
@@ -126,7 +132,7 @@ class BrokeredSession final : public Session {
         !Transfer(pipe_, status, false, deadline)) {
       return Lost();
     }
-    if (status == kAccessDenied) return Ended(status);
+    if (EndsSession(status)) return Ended(status);
     if (status != kScardSuccess) return status;
     uint64_t serial = 0;
     uint32_t type = 0;
@@ -151,7 +157,7 @@ class BrokeredSession final : public Session {
       return kScardInvalidParameter;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (lost_) return kBrokerLost;
+    if (lost_) return lost_status_;
     const ULONGLONG deadline = GetTickCount64() + kExchangeMs;
     uint8_t op = kTransceive;
     int32_t status = 0;
@@ -161,7 +167,10 @@ class BrokeredSession final : public Session {
       response->clear();
       return Lost();
     }
-    if (status == kAccessDenied) return Ended(status);
+    if (EndsSession(status)) {
+      response->clear();
+      return Ended(status);
+    }
     if (status != kScardSuccess) response->clear();
     return status;
   }
@@ -173,49 +182,70 @@ class BrokeredSession final : public Session {
  private:
   int32_t Simple(uint8_t op, uint64_t serial) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (lost_) return kBrokerLost;
+    if (lost_) return lost_status_;
     const ULONGLONG deadline = GetTickCount64() + kExchangeMs;
     int32_t status = 0;
     if (!Transfer(pipe_, op, true, deadline) || !Transfer(pipe_, serial, true, deadline) ||
         !Transfer(pipe_, status, false, deadline)) {
       return Lost();
     }
-    if (status == kAccessDenied) return Ended(status);
+    if (EndsSession(status)) return Ended(status);
     return status;
   }
 
   int32_t Lost() {
     lost_ = true;
+    lost_status_ = kBrokerLost;
     return kBrokerLost;
   }
 
-  // The host ended the session after this reply: acknowledge it.
+  // The host ended the session after this reply: acknowledge it. Later calls
+  // answer with the same reason, so the poller's log says why the session ended.
   int32_t Ended(int32_t status) {
     uint8_t ack = kAck;
     Transfer(pipe_, ack, true, GetTickCount64() + kAckMs);
     lost_ = true;
+    lost_status_ = status;
     return status;
   }
 
   HANDLE pipe_;
   std::mutex mutex_;  // one exchange at a time
   bool lost_ = false;
+  int32_t lost_status_ = kBrokerLost;  // what calls answer once lost_
 };
 
 // --- the host side --------------------------------------------------------------------
 
 // Waits for the app's next command, asking the policy every 50 ms meanwhile.
-bool AwaitCommand(HANDLE pipe, uint8_t* op, const std::function<bool()>& allowed) {
+// kScardSuccess with *op read; the policy's reason to end the session (with
+// *op read and *pending set when a command was waiting for an answer); or
+// kBrokerLost when the pipe broke.
+int32_t AwaitCommand(HANDLE pipe, uint8_t* op, bool* pending,
+                     const std::function<int32_t()>& refusal) {
+  *pending = false;
   ULONGLONG next_check = 0;
   for (;;) {
     const ULONGLONG now = GetTickCount64();
     if (now >= next_check) {
-      if (!allowed()) return false;
+      const int32_t refused = refusal();
+      if (refused != kScardSuccess) {
+        // A command already waiting gets the reason as its answer.
+        DWORD waiting = 0;
+        *pending = PeekNamedPipe(pipe, nullptr, 0, nullptr, &waiting, nullptr) && waiting &&
+                   Transfer(pipe, *op, false, now + kExchangeMs);
+        return refused;
+      }
       next_check = now + kAuthorizationProbeMs;
     }
     DWORD ready = 0;
-    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &ready, nullptr)) return false;
-    if (ready) return allowed() && Transfer(pipe, *op, false, now + kExchangeMs);
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &ready, nullptr)) return kBrokerLost;
+    if (ready) {
+      if (!Transfer(pipe, *op, false, now + kExchangeMs)) return kBrokerLost;
+      const int32_t refused = refusal();
+      *pending = refused != kScardSuccess;
+      return refused;
+    }
     Sleep(kCommandPollMs);
   }
 }
@@ -223,6 +253,34 @@ bool AwaitCommand(HANDLE pipe, uint8_t* op, const std::function<bool()>& allowed
 void AwaitAck(HANDLE pipe) {
   uint8_t ack = 0;
   Transfer(pipe, ack, false, GetTickCount64() + kAckMs);
+}
+
+// The session ends while the app waits for the answer to `op`: read the rest of
+// the command and answer it with `reason`, in the shape of its reply, so the app
+// learns why at once instead of at its exchange deadline.
+void RefuseCommand(HANDLE pipe, uint8_t op, int32_t reason) {
+  const ULONGLONG deadline = GetTickCount64() + kExchangeMs;
+  if (op == kNext) {
+    uint32_t wait = 0;
+    if (!Transfer(pipe, wait, false, deadline) || !Transfer(pipe, reason, true, deadline)) return;
+  } else if (op == kTransceive) {
+    uint64_t serial = 0;
+    std::vector<uint8_t> command;
+    if (!Transfer(pipe, serial, false, deadline) ||
+        !ReceiveBytes(pipe, kMaxTransceiveLength, &command, deadline) ||
+        !Transfer(pipe, reason, true, deadline) || !SendBytes(pipe, {}, deadline)) {
+      return;
+    }
+  } else if (op == kPresent || op == kRelease) {
+    uint64_t serial = 0;
+    if (!Transfer(pipe, serial, false, deadline) || !Transfer(pipe, reason, true, deadline)) return;
+  } else if (op == kStop) {
+    int32_t stopped = kScardSuccess;  // the app is ending it anyway: no reason needed
+    if (!Transfer(pipe, stopped, true, deadline)) return;
+  } else {
+    return;  // not a command of this protocol
+  }
+  AwaitAck(pipe);
 }
 
 void Serve(HANDLE pipe, Backend& backend, const ReaderPolicy& readers, const BrokerPolicy& policy) {
@@ -240,23 +298,51 @@ void Serve(HANDLE pipe, Backend& backend, const ReaderPolicy& readers, const Bro
     AwaitAck(pipe);
     return;
   }
-  const auto allowed = [&] { return policy.live() && policy.authorized(); };
-  DirectSession session(backend, readers, hello.flags);
+  DirectSession session(backend, readers, hello.flags, policy.exclusive_wait_ms);
+  // Why the session may not go on now, or kScardSuccess. `new_tag`: a card is
+  // about to be given to the app, which needs the foreground (transient rule);
+  // otherwise a held tag keeps the longer allowance (BrokerPolicy).
+  ULONGLONG foreground_seen = GetTickCount64();  // start() found the foreground
+  const auto refusal = [&](bool new_tag) -> int32_t {
+    if (!policy.live()) return kRefusedNotLive;
+    if (policy.foreground) {
+      const ULONGLONG now = GetTickCount64();
+      if (policy.foreground()) {
+        foreground_seen = now;
+      } else {
+        const uint32_t allowance =
+            !new_tag && session.HoldsTag()
+                ? (std::max)(policy.foreground_held_tag_ms, policy.foreground_transient_ms)
+                : policy.foreground_transient_ms;
+        if (now - foreground_seen >= allowance) return kRefusedNotForeground;
+      }
+    }
+    return policy.authorized() ? kScardSuccess : kAccessDenied;
+  };
   uint8_t op = 0;
-  while (AwaitCommand(pipe, &op, allowed)) {
+  for (;;) {
+    bool pending = false;
+    status = AwaitCommand(pipe, &op, &pending, [&] { return refusal(false); });
+    if (status != kScardSuccess) {
+      if (pending) RefuseCommand(pipe, op, status);
+      break;
+    }
     const ULONGLONG deadline = GetTickCount64() + kExchangeMs;
     if (op == kNext) {
       uint32_t wait = 0;
       if (!Transfer(pipe, wait, false, deadline)) return;
       TagInfo tag;
       status = session.NextTag((std::min)(wait, kMaxPollMs), &tag);
-      if (status == kScardSuccess && !allowed()) {
-        session.Release(tag.serial);
-        status = kAccessDenied;
+      if (status == kScardSuccess) {
+        const int32_t refused = refusal(true);
+        if (refused != kScardSuccess) {
+          session.Release(tag.serial);
+          status = refused;
+        }
       }
       const ULONGLONG reply = GetTickCount64() + kExchangeMs;
       if (!Transfer(pipe, status, true, reply)) return;
-      if (status == kAccessDenied) {
+      if (EndsSession(status)) {
         AwaitAck(pipe);
         return;
       }
@@ -275,15 +361,16 @@ void Serve(HANDLE pipe, Backend& backend, const ReaderPolicy& readers, const Bro
         return;
       }
       std::vector<uint8_t> response;
-      status = allowed() ? session.Transceive(serial, command, &response) : kAccessDenied;
+      const int32_t refused = refusal(false);
+      status = refused == kScardSuccess ? session.Transceive(serial, command, &response) : refused;
       if (status != kScardSuccess || response.size() > kMaxResponseLength) {
         if (status == kScardSuccess) status = kScardInvalidParameter;
         response.clear();
       }
-      if (status == kAccessDenied) session.Release(serial);
+      if (refused != kScardSuccess) session.Release(serial);
       const ULONGLONG reply = GetTickCount64() + kExchangeMs;
       if (!Transfer(pipe, status, true, reply) || !SendBytes(pipe, response, reply)) return;
-      if (status == kAccessDenied) {
+      if (refused != kScardSuccess) {
         AwaitAck(pipe);
         return;
       }

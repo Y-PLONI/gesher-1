@@ -129,10 +129,16 @@ class TagReader {
   // refused because another client holds a shared connection to the card
   // (Windows' certificate propagation, a vendor's security service), connect
   // shared instead, with the shared rules above. The tag says which it got.
+  // `exclusive_wait_ms` (with shared_fallback): for this long after the card
+  // arrived, a refused exclusive connection is retried (every kRetryMs) rather
+  // than settled for shared: a client that probes each arriving card and lets
+  // it go is waited out, one that keeps holding it is shared with.
   explicit TagReader(Backend& backend, ReaderPolicy policy = {},
-                     Share share = Share::kExclusive, bool shared_fallback = false)
+                     Share share = Share::kExclusive, bool shared_fallback = false,
+                     uint32_t exclusive_wait_ms = 0)
       : backend_(backend), policy_(std::move(policy)), share_(share),
-        shared_fallback_(shared_fallback && share == Share::kExclusive) {}
+        shared_fallback_(shared_fallback && share == Share::kExclusive),
+        exclusive_wait_ms_(exclusive_wait_ms) {}
   TagReader(const TagReader&) = delete;
   TagReader& operator=(const TagReader&) = delete;
 
@@ -168,6 +174,7 @@ class TagReader {
     uint32_t state = kStateUnaware;
     std::vector<uint8_t> atr;  // as last reported without connecting
     bool delivered = false;    // the card now present was already handled
+    uint64_t arrived_ms = 0;   // when the card now present was first seen
   };
 
   int32_t Refresh();
@@ -179,6 +186,7 @@ class TagReader {
   ReaderPolicy policy_;
   Share share_;
   bool shared_fallback_;
+  uint32_t exclusive_wait_ms_;
   std::mutex mutex_;  // card operations; NextTag's wait runs without it
   std::vector<Slot> slots_;
   uint32_t pnp_state_ = kStateUnaware;

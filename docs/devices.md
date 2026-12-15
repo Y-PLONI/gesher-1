@@ -543,12 +543,15 @@ applies, as PC/SC gives no portable bound for one exchange. Card emulation, Beam
 tags and the other technologies are not available.
 
 **Connections.** Gesher connects to a card exclusively and resets it when the tag is
-released (reader mode stops, the activity pauses, or a newer card replaces it). When
-another client of the Smart Card service holds a shared connection to the card (Windows'
-Certificate Propagation service, a vendor's security services), it connects shared
-instead: each APDU, with the GET RESPONSE exchanges that carry its answer, runs in one
-PC/SC transaction, and the card is released without a reset. Between two of an app's APDUs
-another client may still send its own commands.
+released (reader mode stops, the activity pauses, or a newer card replaces it). Windows'
+own clients connect to every card that arrives (the Smart Card Device Enumeration service,
+whose device node plays the device-arrival sound, and Certificate Propagation probe it and
+may reset it when done), so for 1.5 s after a card arrives a refused exclusive connection
+is retried every 100 ms rather than settled for shared. When another client still holds a
+shared connection to the card after that (a vendor's security service that keeps every
+card), it connects shared instead: each APDU, with the GET RESPONSE exchanges that carry
+its answer, runs in one PC/SC transaction, and the card is released without a reset.
+Between two of an app's APDUs another client may still send its own commands.
 
 **Where PC/SC is called.** The unprotected runtime's app process (the desktop user's own)
 calls winscard itself. An app in an AppContainer never does: `WindowsNfc` opens an NFC
@@ -584,9 +587,20 @@ app's window is not Windows' foreground window.
 The foreground is split between two checks: the system server's policy requires the top
 resumed activity, and the desktop host requires that the foreground window belongs to the
 exact process binderd authenticated for the session (binderd passes its id and holds a
-handle to it, so the id cannot be reused while the session lasts). The protected system
+handle to it, so the id cannot be reused while the session lasts); a window the app's
+window owns (its root owner is the app's) counts as the app's. The protected system
 server's AppContainer cannot make the second check itself: it may not open another
-container's process.
+container's process. The start needs the foreground; while the session lasts, the broker
+(`brokered_nfc.h`) ignores a moment without it shorter than 1 s (activation moving), and
+while the app holds a card it was given in the foreground it may finish with that card
+for 15 s after the foreground was last seen, so a read the user started is not cut in the
+middle; a new card is never delivered without the foreground. When the session ends while
+a command waits, the host answers that command with the reason (09, 08, or
+E_ACCESSDENIED for the system server's policy), which `IsoDep.transceive` reports as a
+TagLostException and the app's log shows as `nfc: transceive failed: 0x80040A09 (...)` and
+`Reader mode interrupted: 0x80040a09`, followed by `nfc: Windows' foreground window is
+process N's (class "...", root owner's process M), this process is P`: which window had
+the foreground, by process id and class name only.
 
 **Tests.** `nfc_reader_test` (reader logic over a backend defined in the test),
 `nfc_broker_test` (sessions and the broker wire over a real Windows pipe),

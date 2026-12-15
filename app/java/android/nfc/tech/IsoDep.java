@@ -103,6 +103,8 @@ public final class IsoDep implements TagTechnology {
             case NfcHost.ACCESS_DENIED:
                 throw new TagLostException("Tag was lost.");
             default:
+                // The broker ended the session for a reason of its own: the tag is gone.
+                if (NfcHost.isRefusal(status[0])) throw new TagLostException("Tag was lost.");
                 throw new IOException("Transceive failed");
         }
     }
