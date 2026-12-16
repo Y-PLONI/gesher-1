@@ -5,6 +5,7 @@ import static com.gesher.app.locale.UiText.text;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -19,6 +20,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 import android.print.PrintDocumentAdapter;
+import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.util.Log;
 import android.view.DragEvent;
@@ -3126,6 +3128,8 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
 
     /** The app's Uris as Windows paths: file: as they are, content: copied to the cache. */
     private String[] paths(Uri[] uris) {
+        UploadNames.prune(new File(mContext.getCacheDir(), "webview-uploads"), 3_600_000L,
+                System.currentTimeMillis());
         List<String> out = new ArrayList<>();
         for (Uri u : uris) {
             if (u == null) continue;
@@ -3133,19 +3137,33 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
                 if ("file".equals(u.getScheme()) && u.getPath() != null) {
                     out.add(WebView2Host.windowsPath(u.getPath()));
                 } else if ("content".equals(u.getScheme())) {
-                    String name = u.getLastPathSegment();
-                    if (name == null || name.isEmpty()) name = "upload";
-                    name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
-                    File dir = new File(mContext.getCacheDir(), "webview-uploads");
+                    // One directory per copy, and the file's own name in it: a Windows path
+                    // of 260 characters or more reads as a missing file in WebView2
+                    // (DOM.setFileInputFiles succeeds, the page sees File.size == 0), and the
+                    // old name, the whole guest path of the document, overflowed it in a
+                    // protected private root.
+                    File dir = new File(new File(mContext.getCacheDir(), "webview-uploads"),
+                            Long.toString(mNextCallback.getAndIncrement()));
                     dir.mkdirs();
-                    File f = new File(dir, name);
+                    int room = UploadNames.MAX_PATH_CHARS
+                            - WebView2Host.windowsPath(dir.getAbsolutePath()).length() - 1;
+                    File f = new File(dir, UploadNames.fit(
+                            UploadNames.display(displayName(u), u.getLastPathSegment()), room));
+                    long copied = 0;
                     try (InputStream in = mContext.getContentResolver().openInputStream(u);
                          OutputStream o = new FileOutputStream(f)) {
+                        if (in == null) throw new java.io.FileNotFoundException("no stream");
                         byte[] buf = new byte[16384];
                         int n;
-                        while (in != null && (n = in.read(buf)) > 0) o.write(buf, 0, n);
+                        while ((n = in.read(buf)) != -1) {
+                            o.write(buf, 0, n);
+                            copied += n;
+                        }
                     }
-                    out.add(WebView2Host.windowsPath(f.getAbsolutePath()));
+                    String windows = UploadNames.longPath(WebView2Host.windowsPath(f.getAbsolutePath()));
+                    GesherWebView.log("file chooser: " + copied + " bytes, a path of "
+                            + windows.length() + " characters");
+                    out.add(windows);
                 } else {
                     GesherWebView.log("file chooser: cannot upload " + u);
                 }
@@ -3154,6 +3172,17 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
             }
         }
         return out.toArray(new String[0]);
+    }
+
+    /** The provider's display name for a content: Uri, null when it has none. */
+    private String displayName(Uri u) {
+        try (Cursor c = mContext.getContentResolver().query(u,
+                new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) return c.getString(0);
+        } catch (RuntimeException e) {
+            // A provider without the column: the Uri's own name.
+        }
+        return null;
     }
 
     /** IFileDialog filters ("Name|*.a;*.b" lines) for an input's accept types. */
