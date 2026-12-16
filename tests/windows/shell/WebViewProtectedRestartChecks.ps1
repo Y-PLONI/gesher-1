@@ -477,7 +477,9 @@ function Wait-GesherCommand($Run, [int] $Seconds, [int[]] $Exit = @(0)) {
 function Install-Fixture([string] $Label) {
     $run = Start-GesherCommand $Label @('install', $apkPath)
     $out = Wait-GesherCommand $run 300
-    if ($out -notmatch ('(?m)^installed\t' + [regex]::Escape($package) + '\t')) { Fail "install did not report $package`: $out" }
+    # This is the public CLI, which converts the private tab-delimited receipt
+    # to one readable confirmation line (private_device_launcher.cc).
+    if ($out -notmatch ('(?m)^installed ' + [regex]::Escape($package) + '\r?$')) { Fail "install did not report $package`: $out" }
 }
 function Get-DevicePids {
     $state = Join-Path $customRealm 'data\system\gesher-device'
