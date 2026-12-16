@@ -11,9 +11,9 @@ import java.util.ArrayDeque;
  * WebViewClient.onRenderProcessGone did not handle (GesherWebViewProvider). A renderer exit
  * reloads the page in a new renderer; a browser exit gives the WebView a new WebView2 and
  * loads its last URL again. At most {@link #MAX_PER_MINUTE} recoveries in any minute, so a
- * process that keeps failing does not loop. A browser exit reports one failure per WebView
- * of the process: another browser exit within {@link #DUPLICATE_MS} of a recovery is the
- * same failure. Times are a monotonic clock in milliseconds. Not thread-safe: the WebView's
+ * process that keeps failing does not loop. A browser exit right after a recovery is a new
+ * failure of the new WebView2 (the retired host's reports no longer arrive), so it is
+ * recovered from too, within that limit; {@link #DUPLICATE_MS} is 0. Times are a monotonic clock in milliseconds. Not thread-safe: the WebView's
  * Looper only.
  */
 final class WebViewRecovery {
@@ -23,7 +23,9 @@ final class WebViewRecovery {
 
     static final int MAX_PER_MINUTE = 3;
     static final long WINDOW_MS = 60_000;
-    static final long DUPLICATE_MS = 2_000;
+    // A failure of the new WebView2 right after a recovery is a new crash, not a repeat: the
+    // retired host's reports never arrive (WebView2Host.onEvent), so none is dropped as one.
+    static final long DUPLICATE_MS = 0;
 
     enum Action {
         /** Reload the page: a new renderer. */

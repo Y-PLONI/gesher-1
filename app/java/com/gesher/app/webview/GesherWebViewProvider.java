@@ -2175,7 +2175,9 @@ final class GesherWebViewProvider implements WebViewProvider, WebViewProvider.Vi
 
     @Override
     public void onFocusChanged(boolean focused, int direction, Rect previouslyFocusedRect) {
-        if (mHost != null) mHost.run(focused ? WebView2Host.FOCUS : WebView2Host.BLUR);
+        GesherWebView.log("view focus " + (focused ? "gained" : "lost") + ", direction " + direction);
+        // Experiment B: WebView2Host.FOCUS (MoveFocus) is not sent; BLUR is.
+        if (mHost != null && !focused) mHost.run(WebView2Host.BLUR);
     }
 
     @Override
