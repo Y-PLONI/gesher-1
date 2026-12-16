@@ -18,9 +18,11 @@
 
 #include <gesher/binder_endpoint.h>
 
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core_jni_helpers.h"
@@ -127,7 +129,7 @@ jint WindowsNfc_readerCount(JNIEnv* env, jclass, jstring markings) {
     for (int attempt = 0; rc != nfc::kScardSuccess && attempt < 8; ++attempt) {
       ALOGI("nfc: the desktop host did not count NFC readers: 0x%08X, asking again",
             static_cast<unsigned>(rc));
-      Sleep(1500);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
       rc = nfc::QueryBrokeredReaderCount(gesher::binder_endpoint::OpenNfcReaderQuery(), &count);
     }
     if (rc != nfc::kScardSuccess) {
