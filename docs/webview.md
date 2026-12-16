@@ -219,8 +219,9 @@ this result does not establish arbitrary accessibility or screen-reader UX.
 - **Input and focus.** Mouse, touch, pen and keys over the WebView go to
   WebView2's own window; the app's window and its InputChannel never see
   them. WebView2 getting focus (a click) makes the WebView the focused view
-  (`requestFocus`); the WebView getting Android focus moves keyboard focus
-  into WebView2 (`MoveFocus(PROGRAMMATIC)`); losing it gives the keyboard
+  (`requestFocus`); the WebView getting Android focus does not move keyboard focus
+  into WebView2 programmatically (no `MoveFocus(PROGRAMMATIC)`; a click in the page
+  focuses it, and the focus change is logged); losing Android focus gives the keyboard
   back to the app's window. Tab past either end of the page moves Android's
   focus to the next or previous view.
 - **Density.** The controller ignores the monitor's scale
@@ -560,7 +561,9 @@ would end the app's process; Gesher keeps the app and recovers the WebView inste
 reloads the page in a new renderer; a browser exit retires the WebView's host (its later
 callbacks, its destruction included, no longer reach the WebView), the native side drops
 the dead environment, and a new WebView2 is created with the app's settings, interfaces
-and scripts and loads the last URL again. At most three recoveries a minute; other failure
+and scripts and loads the last URL again. At most three recoveries a minute; a browser exit right after a recovery is a new failure
+of the new WebView2 and is recovered from again, within that limit (it is not dropped as a
+duplicate); other failure
 kinds (an unresponsive renderer, a frame's or a utility process) are only logged. The log
 line names the failure kind and, where the runtime gives them
 (`ICoreWebView2ProcessFailedEventArgs2`), its reason, exit code and process, for example
@@ -572,7 +575,9 @@ Windows Error Reporting, so a crash leaves no Event Log entry and WER's LocalDum
 fire. The log line therefore also names the environment's failure report folder
 (`ICoreWebView2Environment11::FailureReportFolderPath`, under the user data folder) and what
 it holds: `reports=<folder> dumps=N newest=<file> (<size> bytes, <age> s old)`, or
-`dumps=0` when the handler wrote none. Only names, sizes and ages are logged; collecting a
+`dumps=0` when the handler wrote none (the environment options enable custom crash
+reporting, `IsCustomCrashReportingEnabled`, so the runtime writes its dumps to that folder
+and sends nothing). Only names, sizes and ages are logged; collecting a
 dump (it is in the app's protected data) is left to whoever diagnoses the crash.
 
 The user data folder is the app's `app_webview` directory (as Android's
