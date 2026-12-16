@@ -120,6 +120,16 @@ jint WindowsNfc_readerCount(JNIEnv* env, jclass, jstring markings) {
   int32_t rc = nfc::kScardSuccess;
   if (gesher::binder_endpoint::UsesBrokeredNfcReaders()) {
     rc = nfc::QueryBrokeredReaderCount(gesher::binder_endpoint::OpenNfcReaderQuery(), &count);
+    // Right after the runtime is installed or started the desktop-user host may
+    // not be up yet (the query then fails with a broken pipe), and the answer is
+    // kept for the life of the system server: ask a few more times before
+    // settling for "cannot be known", which hides the NFC adapter from every app.
+    for (int attempt = 0; rc != nfc::kScardSuccess && attempt < 8; ++attempt) {
+      ALOGI("nfc: the desktop host did not count NFC readers: 0x%08X, asking again",
+            static_cast<unsigned>(rc));
+      Sleep(1500);
+      rc = nfc::QueryBrokeredReaderCount(gesher::binder_endpoint::OpenNfcReaderQuery(), &count);
+    }
     if (rc != nfc::kScardSuccess) {
       ALOGI("nfc: the desktop host did not count NFC readers: 0x%08X", static_cast<unsigned>(rc));
       return -1;
