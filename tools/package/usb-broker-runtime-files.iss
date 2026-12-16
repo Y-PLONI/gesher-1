@@ -91,6 +91,14 @@
 
 // Framework resources and the standard shared-library implementations.
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "framework-res.apk", "\system\framework")
+
+// The device's own bundled apps. CameraApp, TtsEngineApp, SttEngineApp and WidgetHostApp
+// .sync look for them next to the dalvikvm.exe of the system server, which is this runtime
+// directory in the protected runtime; the ordinary installation's copies are not seen there.
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-camera.apk", "")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-tts.apk", "")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-stt.apk", "")
+#emit EmitRuntimeFile(AddBackslash(BuildDir) + "gesher-widgets.apk", "")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "org.apache.http.legacy.jar", "\system\framework")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "com.android.location.provider.jar", "\system\framework")
 #emit EmitRuntimeFile(AddBackslash(BuildDir) + "android.test.base.jar", "\system\framework")

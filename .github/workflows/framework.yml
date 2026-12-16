@@ -602,22 +602,26 @@ jobs:
           # Gesher Camera (hwsvc2, ADR 0051): ACTION_IMAGE_CAPTURE's app, shipped with Gesher.
           BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" bash tests/apps/iconbundle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk
-          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/app/gesher-camera" tests/apps/lifecycle/build.sh out/app \
+          SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/app/gesher-camera" tests/apps/lifecycle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod
           # Gesher Text-to-speech (docs/tts.md): the TextToSpeechService engine over Windows' voices.
-          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/app/gesher-tts" tests/apps/lifecycle/build.sh out/app \
+          SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/app/gesher-tts" tests/apps/lifecycle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod \
             --app-classes out/app/gesher-app-classes.jar
           # Gesher Speech Recognition (docs/speech-recognition.md): the RecognitionService over Windows' recognizers.
-          BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/app/gesher-stt" tests/apps/lifecycle/build.sh out/app \
+          SIGN_TEST_APK=1 BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/app/gesher-stt" tests/apps/lifecycle/build.sh out/app \
             --framework-res out/framework-res/framework-res.apk \
             --framework-classes out/framework/classes --core-classes out/coremod \
             --app-classes out/app/gesher-app-classes.jar
           # Gesher Widgets (docs/app-widgets.md): the device's App Widget host, and the widget fixtures.
           for a in app/gesher-widgets tests/apps/widgetapp tests/apps/widgethost; do
-            BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/$a" tests/apps/lifecycle/build.sh out/app \
+            # The bundled widget host is signed like the other bundled apps (protected APK signing
+            # contract); the two fixtures stay unsigned.
+            sign=0
+            if [[ $a == app/gesher-widgets ]]; then sign=1; fi
+            SIGN_TEST_APK=$sign BUILD_TOOLS_DIR="$PWD/work/build-tools-36.1" APP_DIR="$PWD/$a" tests/apps/lifecycle/build.sh out/app \
               --framework-res out/framework-res/framework-res.apk \
               --framework-classes out/framework/classes --core-classes out/coremod
           done
