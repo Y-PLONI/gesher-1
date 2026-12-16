@@ -157,6 +157,34 @@ bool ParseHex(const char* text, std::vector<uint8_t>* out) {
 // among them) answer 6D00 to the ISO 7816 class 00 and take the Calypso class 94.
 uint8_t g_select_cla = 0x00;
 
+// --fci-experiment: after the tag is delivered, sends the read-only commands
+// that decide how a Calypso SELECT's FCI can reach the application over T=0.
+// Each exchange the TagReader makes on the wire is printed by the Recorder
+// (command bytes, return code, status word, data length; never the data).
+bool g_fci_experiment = false;
+
+void FciExperiment(TagReader& reader, const Tag& tag, const std::vector<uint8_t>& aid) {
+  const auto run = [&](const char* label, const std::vector<uint8_t>& command) {
+    std::vector<uint8_t> response;
+    printf("[%s]\n", label);
+    const int32_t rc = reader.Transceive(tag, command, &response);
+    printf("  => IsoDep answer: 0x%08x", static_cast<unsigned>(rc));
+    if (rc == kScardSuccess && response.size() >= 2) {
+      printf(", SW %02X%02X, %zu data bytes", response[response.size() - 2], response.back(),
+             response.size() - 2);
+    }
+    printf("\n");
+  };
+  std::vector<uint8_t> select = {0x00, 0xA4, 0x04, 0x00, static_cast<uint8_t>(aid.size())};
+  select.insert(select.end(), aid.begin(), aid.end());
+  run("A: SELECT by AID without Le, as the Rav-Kav app sends it", select);
+  run("B: GET RESPONSE after A (Le 00)", {0x00, 0xC0, 0x00, 0x00, 0x00});
+  std::vector<uint8_t> select94 = select;
+  select94[0] = 0x94;
+  run("C: the same SELECT in the Calypso class 94", select94);
+  run("D: GET RESPONSE after C (class 94, Le 00)", {0x94, 0xC0, 0x00, 0x00, 0x00});
+}
+
 int ReadTag(unsigned seconds, const ReaderPolicy& policy, Share share, const char* aid_hex) {
   std::vector<uint8_t> aid;
   if (aid_hex != nullptr && !ParseHex(aid_hex, &aid)) {
@@ -208,6 +236,7 @@ int ReadTag(unsigned seconds, const ReaderPolicy& policy, Share share, const cha
     }
     printf("\n");
   }
+  if (g_fci_experiment && !aid.empty()) FciExperiment(reader, tag, aid);
   printf("present: 0x%08x\n", static_cast<unsigned>(reader.Present(tag)));
   reader.Release(&tag);
   return 0;
@@ -230,6 +259,8 @@ int main(int argc, char** argv) {
       share = Share::kShared;
     } else if (strcmp(argv[i], "--select-aid") == 0 && i + 1 < argc) {
       aid = argv[++i];
+    } else if (strcmp(argv[i], "--fci-experiment") == 0) {
+      g_fci_experiment = true;
     } else if (strcmp(argv[i], "--select-cla") == 0 && i + 1 < argc) {
       const unsigned long cla = strtoul(argv[++i], nullptr, 16);
       // 0xFF is the PC/SC pseudo-APDU class; the reader layer refuses it, so refuse it here too.
