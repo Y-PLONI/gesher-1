@@ -422,6 +422,7 @@ std::vector<std::function<void(ICoreWebView2Environment*, HRESULT)>> g_env_waiti
 // ICoreWebView2EnvironmentOptions, as WebView2EnvironmentOptions.h would
 // give with WRL.
 class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions,
+                                 public ICoreWebView2EnvironmentOptions3,
                                  public ICoreWebView2EnvironmentOptions6 {
  public:
   explicit EnvironmentOptions(std::wstring args) : args_(std::move(args)) {}
@@ -430,6 +431,11 @@ class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions,
     if (out == nullptr) return E_POINTER;
     if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ICoreWebView2EnvironmentOptions)) {
       *out = static_cast<ICoreWebView2EnvironmentOptions*>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (IsEqualIID(riid, IID_ICoreWebView2EnvironmentOptions3)) {
+      *out = static_cast<ICoreWebView2EnvironmentOptions3*>(this);
       AddRef();
       return S_OK;
     }
@@ -480,6 +486,14 @@ class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions,
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE put_AreBrowserExtensionsEnabled(BOOL) override { return S_OK; }
+  // Crash reports stay in FailureReportFolderPath (not sent anywhere), whatever the
+  // Windows diagnostic-data setting says: without this the runtime wrote no dump (dumps=0).
+  HRESULT STDMETHODCALLTYPE get_IsCustomCrashReportingEnabled(BOOL* enabled) override {
+    if (enabled == nullptr) return E_POINTER;
+    *enabled = TRUE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE put_IsCustomCrashReportingEnabled(BOOL) override { return S_OK; }
 
  private:
   ~EnvironmentOptions() = default;
