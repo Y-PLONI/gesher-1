@@ -370,26 +370,29 @@ int32_t TagReader::TransceiveT0(const Tag& tag, ApduCase apdu_case,
     if (rc != kScardSuccess) return rc;
   }
   bool collect = apdu_case == ApduCase::kCase2 || apdu_case == ApduCase::kCase4;
-  if (apdu_case == ApduCase::kCase3 && command[1] == 0xA4 && answer.size() == 2 &&
+  if ((apdu_case == ApduCase::kCase3 || apdu_case == ApduCase::kCase4) && command[1] == 0xA4 &&
+      (command[3] & 0x0C) != 0x0C /* P2 asks for no FCI */ && answer.size() == 2 &&
       StatusWord(answer) == 0x9000) {
     // Android's IsoDep hands a SELECT to the card as it is and returns whatever
-    // the card answers: a Calypso card answers a SELECT by AID that carries no
-    // Le with its FCI all the same, and apps read the card's serial number and
-    // startup information from it. A contactless reader that presents the card
-    // as T=0 keeps to case 3 and returns the status word alone (the log of a
-    // real Rav-Kav card showed exactly that, and the app then failed in its own
-    // parser). SELECT only selects, so asking again with Le = 00 (case 4) costs
-    // nothing; the answer is used only when it brings the FCI.
-    std::vector<uint8_t> with_le = command;
-    with_le.push_back(0x00);
+    // the card answers: a Calypso card answers a SELECT by AID with its FCI,
+    // and apps read the card's serial number and startup information from it.
+    // A contactless reader that presents the card as T=0 answers the SELECT with
+    // the status word alone and keeps the FCI for a GET RESPONSE (the probe run
+    // on a real Rav-Kav card: SELECT with or without Le -> 9000 and no data,
+    // GET RESPONSE Le 00 -> 6C24, GET RESPONSE Le 24 -> the 36-byte FCI and
+    // 9000; the app, given the empty answer, failed in its own parser). So the
+    // FCI is asked for. A card with nothing pending answers GET RESPONSE with an
+    // error and the SELECT's 9000 stays as it was; GET RESPONSE only reads.
+    std::vector<uint8_t> get = {command[0], 0xC0, 0x00, 0x00, 0x00};
     std::vector<uint8_t> second;
-    if (backend_.Transmit(tag.card, tag.protocol, with_le, &second) == kScardSuccess &&
-        second.size() >= 2) {
-      const uint16_t second_sw = StatusWord(second);
-      if ((second_sw == 0x9000 && second.size() > 2) || (second_sw >> 8) == 0x61) {
-        answer = std::move(second);
-        collect = true;
-      }
+    int32_t get_rc = backend_.Transmit(tag.card, tag.protocol, get, &second);
+    if (get_rc == kScardSuccess && second.size() >= 2 && (StatusWord(second) >> 8) == 0x6C) {
+      get[4] = second.back();
+      get_rc = backend_.Transmit(tag.card, tag.protocol, get, &second);
+    }
+    if (get_rc == kScardSuccess && second.size() > 2 && StatusWord(second) == 0x9000) {
+      answer = std::move(second);
+      collect = true;
     }
   }
   if (!collect) {

@@ -70,9 +70,9 @@ struct FakeCard {
   Bytes t0_answer;
   size_t chunk = 256;
   uint8_t t0_case2_length = 4;
-  // A contactless reader behind T=0: a SELECT without Le gets the status word
-  // alone, one with Le = 00 gets the FCI with 9000 straight away.
-  bool select_needs_le = false;
+  // A contactless reader behind T=0: a SELECT (with or without Le) gets the
+  // status word alone and the FCI waits for a GET RESPONSE.
+  bool select_holds_fci = false;
 };
 
 struct FakeReader {
@@ -189,17 +189,10 @@ class FakeBackend final : public Backend {
       return kScardSuccess;
     }
     const size_t p3 = tpdu[4];
-    if (card.select_needs_le && tpdu[1] == 0xA4 && p3 != 0) {
-      if (tpdu.size() == 5 + p3) {
-        *out = {0x90, 0x00};
-        return kScardSuccess;
-      }
-      if (tpdu.size() == 6 + p3) {
-        *out = card.t0_answer;
-        out->push_back(0x90);
-        out->push_back(0x00);
-        return kScardSuccess;
-      }
+    if (card.select_holds_fci && tpdu[1] == 0xA4 && p3 != 0 && tpdu.size() == 5 + p3) {
+      connection->pending = card.t0_answer;
+      *out = {0x90, 0x00};
+      return kScardSuccess;
     }
     if (tpdu[1] == 0xC0) {  // GET RESPONSE
       const size_t wanted = p3 == 0 ? 256 : p3;
@@ -582,14 +575,15 @@ void CalypsoOverT0() {
         "case 2 re-sent with the card's length");
 
   // A SELECT by AID without Le (what the Rav-Kav app sends) against a reader
-  // that returns only the status word for case 3: it is asked again with Le and
-  // the FCI comes back, as Android's IsoDep returns it.
+  // that answers it with the status word alone and keeps the FCI for GET
+  // RESPONSE: the FCI is fetched (GET RESPONSE Le 00 -> 6Cxx -> GET RESPONSE
+  // with that length), as Android's IsoDep returns it with the SELECT.
   {
     FakeBackend contactless;
     contactless.readers.push_back(Reader(kContacted));
     FakeCard fci_card = CalypsoCard();
     for (int i = 0; i < 36; ++i) fci_card.t0_answer.push_back(static_cast<uint8_t>(0x30 + i));
-    fci_card.select_needs_le = true;
+    fci_card.select_holds_fci = true;
     contactless.Insert(kContacted, fci_card);
     TagReader fci_reader(contactless, Marked(kContacted));
     Tag fci_tag;
@@ -600,12 +594,29 @@ void CalypsoOverT0() {
     Bytes fci_expected = fci_card.t0_answer;
     fci_expected.push_back(0x90);
     fci_expected.push_back(0x00);
-    Check(fci == fci_expected, "case 3 SELECT returns the FCI after asking with Le");
-    Check(contactless.transmitted.size() == 2 && contactless.transmitted[0].second == select3 &&
-              contactless.transmitted[1].second.size() == select3.size() + 1 &&
-              contactless.transmitted[1].second.back() == 0x00,
-          "the SELECT is repeated once, with Le = 00");
-    // Other case 3 commands, and a card without an FCI, are not repeated.
+    Check(fci == fci_expected, "case 3 SELECT returns the FCI fetched with GET RESPONSE");
+    Check(contactless.transmitted.size() == 3 && contactless.transmitted[0].second == select3 &&
+              contactless.transmitted[1].second == Bytes({0x00, 0xC0, 0x00, 0x00, 0x00}) &&
+              contactless.transmitted[2].second == Bytes({0x00, 0xC0, 0x00, 0x00, 0x24}),
+          "the SELECT is followed by GET RESPONSE Le 00 and GET RESPONSE with the length 6Cxx names");
+    // Case 4 (Le = 00 on the SELECT) goes out without Le and gets the same FCI;
+    // the GET RESPONSE keeps the command's class.
+    contactless.transmitted.clear();
+    Bytes select4 = select3;
+    select4[0] = 0x94;
+    select4.push_back(0x00);
+    Check(fci_reader.Transceive(fci_tag, select4, &fci) == kScardSuccess && fci == fci_expected &&
+              contactless.transmitted.size() == 3 && contactless.transmitted[1].second[0] == 0x94,
+          "case 4 SELECT returns the FCI, GET RESPONSE in the command's class");
+    // A SELECT that asks for no FCI (P2 = 0C) is not followed by GET RESPONSE.
+    contactless.transmitted.clear();
+    Bytes select_no_fci = select3;
+    select_no_fci[3] = 0x0C;
+    Check(fci_reader.Transceive(fci_tag, select_no_fci, &fci) == kScardSuccess &&
+              fci == Bytes({0x90, 0x00}) && contactless.transmitted.size() == 1,
+          "a SELECT with P2 = 0C is sent once");
+    // Other case 3 commands, and a card without an FCI, are not followed up.
+    contactless.transmitted.clear();
     contactless.transmitted.clear();
     Check(fci_reader.Transceive(fci_tag, {0x00, 0x20, 0x00, 0x00, 0x01, 0x00}, &fci) ==
                   kScardSuccess && fci == Bytes({0x90, 0x00}) && contactless.transmitted.size() == 1,
