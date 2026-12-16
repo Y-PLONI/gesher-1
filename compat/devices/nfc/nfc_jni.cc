@@ -26,13 +26,11 @@
 #include <vector>
 
 #include "core_jni_helpers.h"
+#include "gesher_jni.h"
 #include "nfc/brokered_nfc.h"
 #include "nfc/nfc_session.h"
 
 namespace android {
-
-int RegisterGesherNatives(JNIEnv* env, const char* className, const JNINativeMethod* methods,
-                          int count);  // services_natives.cc
 
 namespace {
 
