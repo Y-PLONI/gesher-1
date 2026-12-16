@@ -2,8 +2,8 @@
 
 Status: proposed, 2026-12-14; revised the same day after a test on real hardware showed
 that reader names mislead and that transit cards present a T=0 ATR; revised 2026-12-15 with
-phases 2 and 3 implemented on the `feature/nfc-reader-mode` branch, not yet built or run in
-CI (see "Verification"). Phase 1 (the PC/SC layer) is in `compat/devices/nfc/`; phase 2
+phases 2 and 3 implemented and, on one laptop with a Calypso transit card and its app, run
+end to end (see "Verification"). Phase 1 (the PC/SC layer) is in `compat/devices/nfc/`; phase 2
 (framework classes, the unprotected runtime, foreground dispatch) and phase 3 (the
 protected-runtime broker) are linked into the runtime. The open questions below still need
 a maintainer decision; where the implementation had to choose, it says so ("Chosen pending
@@ -450,6 +450,26 @@ card's answers to the application's next APDUs is not known: a probe that skips 
 for Calypso-form ATRs has not been run. A reader that presents the card's own ATR rather
 than building a PC/SC Part 3 one may pass class `FF` to the card; skipping GET DATA for such
 tags (id empty, as now) may be the safer discovery and is for the maintainer to decide.
+
+A real read (2026-12-16), on the same laptop with the same Calypso transit card and
+Rav-Kav Online in the protected runtime, after the changes this record describes were
+installed from a CI build: the app's read completed and its screen advanced. What the app
+log showed, with no card data in it: the system server counted one NFC reader at start;
+discovery sent the card nothing (no GET DATA); the app's SELECT by AID answered `9000` with
+the 36-byte FCI (see below); its 21 following READ RECORD commands each answered `9000`
+with 31 bytes; and there was no app crash. Two earlier builds failed here and explain two
+rules above. First, discovery with the class `FF` GET DATA made every later APDU answer
+`6D00`. Second, this reader answers a SELECT by AID with a bare `9000` and keeps the FCI
+until GET RESPONSE (`00 C0 00 00 00` answers `6C24`, then `00 C0 00 00 24` returns the 36
+bytes); the app's reader library then indexed the empty FCI and its worker thread died
+(`ArrayIndexOutOfBoundsException`), which left the screen waiting even after the card was
+removed. The runtime now sends that GET RESPONSE itself after a SELECT answered with a bare
+`9000` and hands the app the FCI, as an ISO-DEP link does. The system server asks the desktop host for the
+reader count again for a few seconds when the host is not up yet; before that the count
+sometimes failed at start and the app reported that the device has no NFC component.
+The broker refuses a session with `0x80040A09` while the app's window is not in the
+foreground; the log shows the app asking again about once a second while that lasts. Not
+verified: other readers, other cards, other apps, and more than this one successful read.
 
 ## Open questions for maintainers
 
