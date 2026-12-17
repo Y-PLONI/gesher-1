@@ -13,12 +13,14 @@ import java.nio.charset.StandardCharsets;
  * (docs/decisions/0099-nfc-reader-mode-over-pcsc.md); the natives are
  * compat/devices/nfc/nfc_jni.cc.
  *
- * <p>A reader counts as the PC's NFC reader only when the user marked it so
- * ({@code gesher-app nfc-readers}, the {@code nfc-readers} setting) or its PC/SC name
- * says it is contactless; a contact slot, or a laptop interface whose name misleads and
- * is not marked, is not counted, whatever card lies on it. In an AppContainer the
- * process does not call PC/SC: its sessions go through the broker, whose host applies
- * the markings the authority gives it.
+ * <p>A reader counts as the PC's NFC reader only when the user marked it so: a "+NAME" line,
+ * NAME the exact PC/SC reader name, in the {@code nfc-readers} file in the desktop Gesher
+ * directory (docs/devices.md, "NFC reader mode"), which gesher-app passes as
+ * {@code GESHER_NFC_READERS} and the protected runtime's desktop resources snapshot carries.
+ * The marking is the user's explicit approval: no reader name counts a reader, so a contact
+ * slot or an unmarked reader is not counted, whatever card lies on it, and a contact-only
+ * reader must not be marked. In an AppContainer the process does not call PC/SC: its
+ * sessions go through the broker, whose host applies the markings the authority gives it.
  *
  * @hide
  */
@@ -43,9 +45,10 @@ public final class WindowsNfc {
     };
 
     /**
-     * The user's reader markings: {@code GESHER_NFC_READERS} (the desktop runtime sets it
-     * from the setting), else the protected runtime's desktop resources snapshot. Empty
-     * when the user marked none.
+     * The user's reader markings: {@code GESHER_NFC_READERS} (gesher-app sets it from the
+     * {@code nfc-readers} file in the desktop Gesher directory), else the {@code nfc-readers}
+     * file in the protected runtime's desktop resources snapshot. Empty when the user marked
+     * none or the text is too long; null when the file could not be read.
      */
     public static String markings() {
         String value = System.getenv(MARKINGS_ENV);
@@ -58,16 +61,18 @@ public final class WindowsNfc {
             byte[] bytes = input.readNBytes(MAX_MARKINGS + 1);
             return bytes.length <= MAX_MARKINGS ? new String(bytes, StandardCharsets.UTF_8) : "";
         } catch (java.io.IOException | RuntimeException unavailable) {
-            return "";
+            return null;
         }
     }
 
     /**
-     * How many readers count as the PC's NFC readers now; -1 when that cannot be known
-     * (the Smart Card service stopped, the desktop host did not answer, or an application
-     * process, which never calls PC/SC). The private system server's identity may not use
-     * the Smart Card service: its count comes from the desktop-user host through binderd,
-     * a number only. Never connects to a card.
+     * How many readers count as the PC's NFC readers now; 0 when the user marked no reader
+     * as NFC (nothing is asked then) or the Smart Card service does not run (Windows stops
+     * it while the PC has no reader); -1 when that cannot be known (the service refused, the
+     * desktop host did not answer within a few seconds, or an application process, which
+     * never calls PC/SC). The private system server's identity may not use the Smart Card
+     * service: its count comes from the desktop-user host through binderd, a number only.
+     * Never connects to a card.
      */
     public static int readerCount() {
         try {
