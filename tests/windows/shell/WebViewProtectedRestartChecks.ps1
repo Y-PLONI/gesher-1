@@ -21,12 +21,24 @@
 # skips: a missing authority, runtime, window or notice fails. A separate GESHER_PROFILE
 # keeps every other fixture's device and data untouched; everything it creates is
 # removed again through gesher-app (uninstall, shutdown) before it returns.
+#
+# Progress and bounds: a line is printed (and appended to EVIDENCE/progress.log) before
+# each case and each wait, with its deadline and the processes it concerns. Every case
+# runs before one overall deadline (-TimeoutMinutes); the cleanup after it has its own
+# (-CleanupMinutes). A wait for something to happen ends at that deadline and fails
+# saying so; a window in which nothing may happen is never shortened: the gate fails
+# instead. EVIDENCE/case-NAME.json is written when a case starts ("running") and again
+# when it ends, so a case that never ends is still named; once the setup checks have
+# passed, a case the gate never reached is written as "not-run".
+#Requires -PSEdition Core
 param(
     [Parameter(Mandatory)][string] $RuntimeDirectory,
     [Parameter(Mandatory)][string] $Apk,
     [Parameter(Mandatory)][string] $EvidenceDirectory,
     [ValidateSet('close', 'close-window', 'uninstall', 'shutdown', 'restart')]
-    [string[]] $Cases = @('close', 'close-window', 'uninstall', 'shutdown', 'restart')
+    [string[]] $Cases = @('close', 'close-window', 'uninstall', 'shutdown', 'restart'),
+    [ValidateRange(1, 240)][int] $TimeoutMinutes = 20,
+    [ValidateRange(1, 60)][int] $CleanupMinutes = 8
 )
 $ErrorActionPreference = 'Stop'
 $package = 'com.gesher.webapp'
@@ -56,7 +68,49 @@ if (-not ('PortableRuntimeProcess' -as [type])) {
 }
 
 function Fail([string] $Message) { throw "WebView protected restart: $Message" }
-function Step([string] $Message) { Write-Host "INFO  webview restart: $Message" }
+$script:Started = [DateTime]::UtcNow
+$script:Deadline = $script:Started.AddMinutes($TimeoutMinutes)
+$script:DeadlineSource = "-TimeoutMinutes $TimeoutMinutes"
+$script:Phase = 'setup'
+$script:Progress = Join-Path $evidence 'progress.log'
+function Format-Utc([DateTime] $Time) { $Time.ToString('HH:mm:ss') + 'Z' }
+function Step([string] $Message) {
+    $now = [DateTime]::UtcNow
+    $elapsed = $now - $script:Started
+    $line = 'INFO  webview restart: {0} +{1:00}:{2:00} [{3}] {4}' -f (Format-Utc $now), [int][Math]::Floor($elapsed.TotalMinutes), $elapsed.Seconds, $script:Phase, $Message
+    Write-Host $line
+    try { [IO.File]::AppendAllText($script:Progress, $line + [Environment]::NewLine) } catch { Write-Host "INFO  webview restart: progress.log not written: $_" }
+}
+function Format-Pids([hashtable] $Pids) {
+    if (-not $Pids -or -not $Pids.Count) { return '' }
+    '; ' + (($Pids.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key) $(if ($null -eq $_.Value -or "$($_.Value)" -eq '') { '-' } else { $_.Value -join ',' })" }) -join ', ')
+}
+# Announces a wait and gives its end: the requested length, or the overall deadline if
+# that comes first. With -Window the whole length is required (nothing may happen in
+# it), so a deadline that would shorten it fails the gate instead.
+function Start-Wait([string] $What, [int] $Seconds, [hashtable] $Pids = @{}, [switch] $Window) {
+    $now = [DateTime]::UtcNow
+    $remaining = ($script:Deadline - $now).TotalSeconds
+    if ($remaining -le 0) {
+        Fail "the deadline $(Format-Utc $script:Deadline) ($($script:DeadlineSource)) passed before waiting for $What$(Format-Pids $Pids)"
+    }
+    if ($Window -and $remaining -lt $Seconds) {
+        Fail "the deadline $(Format-Utc $script:Deadline) ($($script:DeadlineSource)) leaves $([int]$remaining) s, less than the $Seconds s needed to observe $What$(Format-Pids $Pids)"
+    }
+    $capped = $remaining -lt $Seconds
+    $until = if ($capped) { $script:Deadline } else { $now.AddSeconds($Seconds) }
+    Step ("{0} {1} s (until {2}{3}) for {4}{5}" -f $(if ($Window) { 'observing' } else { 'waiting up to' }),
+        [int][Math]::Ceiling(($until - $now).TotalSeconds), (Format-Utc $until),
+        $(if ($capped) { ', the deadline' } else { '' }), $What, (Format-Pids $Pids))
+    [pscustomobject]@{ What = $What; Seconds = $Seconds; Until = $until; Capped = $capped }
+}
+function Test-WaitOver($Wait) { [DateTime]::UtcNow -ge $Wait.Until }
+function Get-WaitMilliseconds($Wait) { [int][Math]::Max(0, [Math]::Ceiling(($Wait.Until - [DateTime]::UtcNow).TotalMilliseconds)) }
+# "within N s", and if the overall deadline cut the wait short, that too.
+function Get-WaitLimit($Wait) {
+    if ($Wait.Capped) { "within $($Wait.Seconds) s: the deadline $(Format-Utc $script:Deadline) ($($script:DeadlineSource)) ended the wait first" }
+    else { "within $($Wait.Seconds) s" }
+}
 $script:Summary = [ordered]@{}
 function Pass([string] $Message) {
     Write-Host "PASS  webview restart: $Message"
@@ -81,10 +135,12 @@ $machineWebView = foreach ($key in "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\
 }
 if (-not $machineWebView) { Fail 'the machine WebView2 runtime the protected account needs is not installed' }
 
+$cimSeconds = 30
 # The service is manual-start: its image and runtime directory are known from the
 # installation; a notice can only come from it while it runs (-Running).
 function Get-Authority([switch] $Running) {
-    $service = Get-CimInstance Win32_Service -Filter "Name = 'GesherUsbAuthority'"
+    # Every WMI query is bounded: an unbounded one could outlast the step.
+    $service = Get-CimInstance Win32_Service -Filter "Name = 'GesherUsbAuthority'" -OperationTimeoutSec $cimSeconds
     if (-not $service -or $service.StartName -ine 'LocalSystem' -or $service.PathName -notmatch '^"([^"]+)"(?:\s|$)') {
         Fail 'the installed LocalSystem protected authority service is not installed'
     }
@@ -423,6 +479,8 @@ $closeLabels = @('Close', [regex]::Unescape('\u05e1\u05d2\u05d9\u05e8\u05d4'))
 $script:Handles = [Collections.Generic.List[IntPtr]]::new()
 $script:Watch = $null
 $script:Notices = [Collections.Generic.List[object]]::new()
+# Every gesher-app command this gate started; the cleanup ends any still running.
+$script:Runs = [Collections.Generic.List[object]]::new()
 
 # --- Logs: the elevated test host's sanctioned read of the private realm ----------------
 function Read-SharedText([string] $Path) {
@@ -452,6 +510,10 @@ function Get-AppProcessLines([string] $Text) {
 
 # --- The installed gesher-app.exe, in the isolated profile --------------------------------
 function Start-GesherCommand([string] $Label, [string[]] $Arguments) {
+    # Nothing new is started past the deadline (the cases' or the cleanup's).
+    if ([DateTime]::UtcNow -ge $script:Deadline) {
+        Fail "the deadline $(Format-Utc $script:Deadline) ($($script:DeadlineSource)) passed before gesher-app $($Arguments -join ' ') ($Label) could start; it was not started"
+    }
     $log = Join-Path $evidence "$Label.log"
     $quoted = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $start = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, ('/d /s /c ""{0}" {1} > "{2}" 2>&1"' -f $gesherApp, $quoted, $log))
@@ -465,10 +527,39 @@ function Start-GesherCommand([string] $Label, [string[]] $Arguments) {
     }
     $start.Environment['GESHER_PROFILE'] = $customProfile
     $start.Environment['GESHER_SHORTCUTS'] = '0'
-    [pscustomobject]@{ Process = [Diagnostics.Process]::Start($start); Log = $log; Label = $Label }
+    $process = [Diagnostics.Process]::Start($start)
+    Step "started gesher-app $($Arguments -join ' ') ($Label; cmd pid $($process.Id), output $log)"
+    $run = [pscustomobject]@{ Process = $process; Log = $log; Label = $Label; Ended = $false }
+    $script:Runs.Add($run)
+    $run
+}
+# Ends a command of this gate: only its own cmd.exe and the gesher-app.exe client under
+# it. The device and the notice are the authority's processes, never children of it.
+# Says what happened: "it had already ended (exit N)", "it was ended" or "ending it
+# failed: ...". Kill does not throw for a process that has already exited.
+function Stop-GesherCommand($Run) {
+    if ($Run.Process.HasExited) {
+        $code = try { $Run.Process.ExitCode } catch { 'unknown' }
+        return "it had already ended (exit $code)"
+    }
+    try { $Run.Process.Kill($true); $Run.Ended = $true; 'it was ended' }
+    catch { "ending it failed: $($_.Exception.Message)" }
 }
 function Wait-GesherCommand($Run, [int] $Seconds, [int[]] $Exit = @(0)) {
-    if (-not $Run.Process.WaitForExit($Seconds * 1000)) { Fail "$($Run.Label) did not finish within ${Seconds}s (see $($Run.Log))" }
+    $ended = $false
+    $stopped = $null
+    try {
+        $wait = Start-Wait "$($Run.Label) to finish" $Seconds @{ cmd = $Run.Process.Id }
+        $ended = $Run.Process.WaitForExit((Get-WaitMilliseconds $wait))
+    } catch {
+        # The deadline passed between its start and this wait: it is ended too.
+        $stopped = Stop-GesherCommand $Run
+        throw "$($_.Exception.Message); $stopped (see $($Run.Log))"
+    } finally {
+        # A command that did not end in time is ended before the gate fails.
+        if (-not $ended -and -not $stopped) { $stopped = Stop-GesherCommand $Run }
+    }
+    if (-not $ended) { Fail "$($Run.Label) did not finish $(Get-WaitLimit $wait); $stopped (cmd pid $($Run.Process.Id); see $($Run.Log))" }
     [void]$Run.Process.WaitForExit()
     $text = if (Test-Path -LiteralPath $Run.Log) { Get-Content -Raw -LiteralPath $Run.Log } else { '' }
     if ($Exit -notcontains $Run.Process.ExitCode) { Fail "$($Run.Label) exited $($Run.Process.ExitCode): $text" }
@@ -496,16 +587,17 @@ function Invoke-FailureRun([string] $Label) {
     $mark = New-LogMark
     $run = Start-GesherCommand "$Label-launch" @('launch', $package, '--window', '--activity', $failureActivity)
     $pattern = 'app process for ' + [regex]::Escape($package) + ': pid (\d+), start seq (\d+)'
-    $until = [DateTime]::UtcNow.AddSeconds(300)
+    $wait = Start-Wait 'the failing app process to start' 300 @{ authority = $authority.ProcessId; cmd = $run.Process.Id }
     $match = $null
     while ($true) {
         $match = [regex]::Match((Get-LogSince $mark), $pattern)
         if ($match.Success) { break }
         if ($run.Process.HasExited) { Fail "$Label`: the launch ended (exit $($run.Process.ExitCode)) before the app process started: $(Get-Content -Raw -LiteralPath $run.Log)" }
-        if ([DateTime]::UtcNow -ge $until) { Fail "$Label`: no app process started within 300 s" }
+        if (Test-WaitOver $wait) { Fail "$Label`: no app process started $(Get-WaitLimit $wait)" }
         Start-Sleep -Milliseconds 100
     }
     $appPid = [int]$match.Groups[1].Value
+    Step "app process $appPid started (launch cmd pid $($run.Process.Id))"
     try { $handle = [GesherWebViewRestart]::Open($appPid) }
     catch { Fail "$Label`: could not retain app process ${appPid}: $($_.Exception.Message)" }
     $script:Handles.Add($handle)
@@ -514,28 +606,29 @@ function Invoke-FailureRun([string] $Label) {
     if ($image -ine $expectedImage) { Fail "$Label`: app process $appPid is '$image', not the protected runtime's $expectedImage" }
     $times = [GesherWebViewRestart]::Times($handle)
     # The app ends by itself (the ordinary uncaught-failure exit); nobody kills it here.
-    $until = [DateTime]::UtcNow.AddSeconds(240)
+    $wait = Start-Wait 'the app to end by itself after its renderer is killed' 240 @{ app = $appPid; authority = $authority.ProcessId; cmd = $run.Process.Id }
     while (-not [GesherWebViewRestart]::Exited($handle, 100)) {
-        if ([DateTime]::UtcNow -ge $until) { Fail "$Label`: app process $appPid did not end within 240 s of its start: $(Get-LogSince $mark)" }
+        if (Test-WaitOver $wait) { Fail "$Label`: app process $appPid did not end $(Get-WaitLimit $wait) of its start: $(Get-LogSince $mark)" }
     }
     $times = [GesherWebViewRestart]::Times($handle)
     $code = [GesherWebViewRestart]::ExitCode($handle)
+    Step "app process $appPid ended with exit code $code"
     $text = ''
-    $logUntil = [DateTime]::UtcNow.AddSeconds(15)
+    $wait = Start-Wait "the app's renderer, callback and failure lines in its log" 15 @{ app = $appPid }
     do {
         $text = Get-LogSince $mark
         $have = $text.Contains($crashMarker) -and $text.Contains($callbackMarker) -and $text.Contains($failureMarker)
         if (-not $have) { Start-Sleep -Milliseconds 200 }
-    } while (-not $have -and [DateTime]::UtcNow -lt $logUntil)
+    } while (-not $have -and -not (Test-WaitOver $wait))
     Write-Evidence "$Label-app.log" $text
     if ($code -ne 1) { Fail "$Label`: the app process exited with $code, not 1 (the ordinary uncaught-failure exit)`n$text" }
     foreach ($need in $crashMarker, $callbackMarker, $failureMarker) {
-        if (-not $text.Contains($need)) { Fail "$Label`: the app's log lacks '$need' (the real renderer failure through the Java provider)`n$text" }
+        if (-not $text.Contains($need)) { Fail "$Label`: the app's log lacks '$need' $(Get-WaitLimit $wait) of its end (the real renderer failure through the Java provider)`n$text" }
     }
     if ($text -match 'crash notice unavailable') { Fail "$Label`: the authority refused the report and the app fell back to its own notice`n$text" }
     Step "$Label`: app pid $appPid ended with exit code 1 (renderer killed through CDP, onRenderProcessGone returned false)"
     [pscustomobject]@{ Label = $Label; Mark = $mark; Handle = $handle; Pid = $appPid; Created = $times[0]; Exited = $times[1]
-        ExitCode = $code; Launch = $run; AppLines = @(Get-AppProcessLines $text).Count }
+        ExitCode = $code; Launch = $run; AppLines = @(Get-AppProcessLines $text).Count; Authority = $authority.ProcessId }
 }
 function Write-Evidence([string] $Name, [string] $Text) { [IO.File]::WriteAllText((Join-Path $evidence $Name), $Text) }
 
@@ -548,24 +641,27 @@ function Get-NoticeWindows {
     }
 }
 function Get-NoticeText($Controls) { (@($Controls) | ForEach-Object { $_.Text }) -join "`n" }
-function Wait-Notice([string] $Label, [int] $Seconds) {
-    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
-    while ([DateTime]::UtcNow -lt $until) {
+function Wait-Notice([string] $Label, [int] $Seconds, [hashtable] $Pids = @{}) {
+    $wait = Start-Wait "the authority's desktop notice for $package" $Seconds $Pids
+    while (-not (Test-WaitOver $wait)) {
         foreach ($window in @(Get-NoticeWindows)) {
             $controls = @([GesherWebViewRestart]::Controls($window.Handle))
             if ((Get-NoticeText $controls).Contains($package)) {
-                # The dialog's body and buttons are created in turn: settle on the buttons.
+                # The dialog's body and buttons are created in turn: settle on the buttons,
+                # never past the deadline.
                 $settle = [DateTime]::UtcNow.AddSeconds(5)
+                if ($script:Deadline -lt $settle) { $settle = $script:Deadline }
                 while (-not ($controls | Where-Object { $_.Id -in $idOk, $idYes, $idCancel }) -and [DateTime]::UtcNow -lt $settle) {
                     Start-Sleep -Milliseconds 100
                     $controls = @([GesherWebViewRestart]::Controls($window.Handle))
                 }
+                Step "notice window 0x$($window.Handle.ToString('x')) of process $($window.Pid) found"
                 return [pscustomobject]@{ Window = $window; Controls = $controls; Text = (Get-NoticeText $controls) }
             }
         }
         Start-Sleep -Milliseconds 100
     }
-    Fail "$Label`: no desktop notice for $package appeared within ${Seconds}s of the app's end (the authority's Reap -> CreateDesktop launch)"
+    Fail "$Label`: no desktop notice for $package appeared $(Get-WaitLimit $wait) of the app's end (the authority's Reap -> CreateDesktop launch)$(Format-Pids $Pids)"
 }
 function Find-Control($Notice, [int] $Id) { @($Notice.Controls | Where-Object { $_.Id -eq $Id }) | Select-Object -First 1 }
 
@@ -576,14 +672,14 @@ function Confirm-AuthorityNotice($Failure, $Notice) {
     $label = $Failure.Label
     $authority = Get-Authority -Running
     $noticePid = $Notice.Window.Pid
-    $info = Get-CimInstance Win32_Process -Filter "ProcessId=$noticePid"
+    $info = Get-CimInstance Win32_Process -Filter "ProcessId=$noticePid" -OperationTimeoutSec $cimSeconds
     if (-not $info) { Fail "$label`: the notice process $noticePid is gone" }
     $command = "$($info.CommandLine)"
     if ($command -notmatch '^"?([^"]+?)"?\s+--app-crash\s+(\S+)\s+(\S+)\s*$' -or
         [GesherWebViewRestart]::LongPath($Matches[1]) -ine $launchImage -or $Matches[2] -cne $package -or $Matches[3] -cne 'webview-restart') {
         Fail "$label`: the notice's command line is not the authority's fixed '--app-crash $package webview-restart': $command"
     }
-    $others = @(Get-CimInstance Win32_Process -Filter "Name = 'gesher-launch.exe'" |
+    $others = @(Get-CimInstance Win32_Process -Filter "Name = 'gesher-launch.exe'" -OperationTimeoutSec $cimSeconds |
         Where-Object { "$($_.CommandLine)" -match '--app-crash' -and "$($_.CommandLine)" -match [regex]::Escape($package) })
     if ($others.Count -ne 1) { Fail "$label`: expected exactly the authority's notice, found: $(($others | ForEach-Object { $_.CommandLine }) -join ' | ')" }
     if ([int]$info.ParentProcessId -ne $authority.ProcessId) {
@@ -641,7 +737,7 @@ function Confirm-AuthorityNotice($Failure, $Notice) {
 # no new app process, no new gesher-app.exe launcher.
 function Confirm-NothingStarted($Failure, $Notice, [int] $Seconds, [string] $Reason) {
     $label = $Failure.Label
-    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $wait = Start-Wait "nothing to start ($Reason)" $Seconds @{ notice = $Notice.Pid; app = $Failure.Pid } -Window
     do {
         $children = @($script:Watch.Descendants($Notice.Pid, $Notice.Created))
         if ($children) { Fail "$label`: $Reason, but the notice has started $(($children | ForEach-Object { "$($_.Name) $($_.Pid)" }) -join ', ')" }
@@ -650,18 +746,19 @@ function Confirm-NothingStarted($Failure, $Notice, [int] $Seconds, [string] $Rea
         $lines = @(Get-AppProcessLines (Get-LogSince $Failure.Mark)).Count
         if ($lines -gt $Failure.AppLines) { Fail "$label`: $Reason, but another app process started ($lines app process lines)" }
         Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $until)
+    } while (-not (Test-WaitOver $wait))
 }
 function Wait-NoticeEnded($Failure, $Notice, [int] $Seconds, [string] $Reason) {
-    if (-not [GesherWebViewRestart]::Exited($Notice.Handle, $Seconds * 1000)) {
-        Fail "$($Failure.Label)`: the notice (pid $($Notice.Pid)) did not end within ${Seconds}s of $Reason"
+    $wait = Start-Wait "the notice to end after $Reason" $Seconds @{ notice = $Notice.Pid }
+    if (-not [GesherWebViewRestart]::Exited($Notice.Handle, (Get-WaitMilliseconds $wait))) {
+        Fail "$($Failure.Label)`: the notice (pid $($Notice.Pid)) did not end $(Get-WaitLimit $wait) of $Reason"
     }
     if (@(Get-NoticeWindows | Where-Object { $_.Pid -eq $Notice.Pid }).Count) { Fail "$($Failure.Label)`: the notice's window outlived its process" }
     [GesherWebViewRestart]::ExitCode($Notice.Handle)
 }
 function Start-NoticeCase([string] $Label) {
     $failure = Invoke-FailureRun $Label
-    $found = Wait-Notice $Label 90
+    $found = Wait-Notice $Label 90 @{ app = $failure.Pid; authority = $failure.Authority }
     $notice = Confirm-AuthorityNotice $failure $found
     # The user has not answered yet: no app child may exist.
     Confirm-NothingStarted $failure $notice 4 'before the user chose'
@@ -684,6 +781,7 @@ function Invoke-CloseCase([string] $Label, [bool] $Escape) {
         if (-not [GesherWebViewRestart]::Click($case.Notice.Window.Handle, $idCancel)) { Fail "$Label`: no Close button" }
         $how = 'Close was chosen'
     }
+    Step "$how (notice pid $($case.Notice.Pid))"
     $code = Wait-NoticeEnded $case.Failure $case.Notice 30 $how
     if ($code -ne 0) { Fail "$Label`: the notice exited $code after $how, expected 0" }
     Confirm-NoRestart $case $how
@@ -699,6 +797,7 @@ function Invoke-UninstallCase {
     Install-Fixture 'uninstall-reinstall'
     # After the reinstall there is no pending restart that fires late.
     $mark = New-LogMark
+    $null = Start-Wait 'no app process to start after the uninstall and reinstall' 6 @{ notice = $case.Notice.Pid } -Window
     Start-Sleep -Seconds 6
     if (@(Get-AppProcessLines (Get-LogSince $mark)).Count) { Fail "$label`: an app process started after the uninstall and reinstall" }
     Pass 'uninstalling the failed app before the user chose closes the notice and starts nothing, not even after a reinstall'
@@ -708,9 +807,9 @@ function Invoke-ShutdownCase {
     $case = Start-NoticeCase $label
     $run = Start-GesherCommand "$label-command" @('shutdown')
     $null = Wait-GesherCommand $run 180
-    $until = [DateTime]::UtcNow.AddSeconds(90)
-    while ((Get-DevicePids).Count -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 500 }
-    if ((Get-DevicePids).Count) { Fail "$label`: shutdown left the device running: $(Get-DevicePids)" }
+    $wait = Start-Wait "the custom profile's device processes to end" 90 @{ device = @(Get-DevicePids); notice = $case.Notice.Pid }
+    while ((Get-DevicePids).Count -and -not (Test-WaitOver $wait)) { Start-Sleep -Milliseconds 500 }
+    if ((Get-DevicePids).Count) { Fail "$label`: shutdown left the device running $(Get-WaitLimit $wait): $(Get-DevicePids)" }
     $null = Wait-NoticeEnded $case.Failure $case.Notice 90 'the device was shut down'
     Confirm-NoRestart $case 'the device was shut down before the user chose'
     Pass 'shutting the device down before the user chose ends the notice and starts nothing'
@@ -723,24 +822,26 @@ function Invoke-RestartCase {
     $mark = New-LogMark
     if (-not [GesherWebViewRestart]::Click($notice.Window.Handle, $idYes)) { Fail "$label`: no Restart app button" }
     $clicked = [DateTime]::UtcNow
+    Step "Restart app chosen (notice pid $($notice.Pid))"
     # The notice runs the installed gesher-app.exe as its own child: `launch PACKAGE`,
     # the default activity (no --activity), observed while that child lives.
     $pattern = 'app process for ' + [regex]::Escape($package) + ': pid (\d+), start seq (\d+)'
-    $until = [DateTime]::UtcNow.AddSeconds(300)
+    $wait = Start-Wait 'a new app process after Restart app' 300 @{ notice = $notice.Pid; failed = $failure.Pid }
     $commandLines = [Collections.Generic.List[string]]::new()
     $match = $null
     while ($true) {
         foreach ($child in @($script:Watch.Descendants($notice.Pid, $notice.Created) | Where-Object { $_.Name -ieq 'gesher-app.exe' -and $_.Parent -eq $notice.Pid })) {
-            $info = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.Pid)" -ErrorAction SilentlyContinue
+            $info = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.Pid)" -OperationTimeoutSec $cimSeconds -ErrorAction SilentlyContinue
             if ($info -and "$($info.CommandLine)" -and -not $commandLines.Contains("$($info.CommandLine)")) { $commandLines.Add("$($info.CommandLine)") }
         }
         $text = Get-LogSince $mark
         $match = [regex]::Match($text, $pattern)
         if ($match.Success) { break }
-        if ([DateTime]::UtcNow -ge $until) { Fail "$label`: no new app process within 300 s of Restart app`n$text" }
+        if (Test-WaitOver $wait) { Fail "$label`: no new app process $(Get-WaitLimit $wait) of Restart app (launchers seen: $($commandLines -join ' | '))`n$text" }
         Start-Sleep -Milliseconds 100
     }
     $newPid = [int]$match.Groups[1].Value
+    Step "new app process $newPid started after Restart app (was $($failure.Pid))"
     if ($newPid -eq $failure.Pid) { Fail "$label`: Restart reused the failed process id $newPid" }
     $newHandle = [GesherWebViewRestart]::Open($newPid)
     $script:Handles.Add($newHandle)
@@ -760,7 +861,7 @@ function Invoke-RestartCase {
     }
     if (-not $commandLines.Count) { Fail "$label`: the restart's gesher-app.exe command line was not observed" }
     # The ordinary application lifecycle: the default WebActivity resumes and shows its window.
-    $appUntil = [DateTime]::UtcNow.AddSeconds(240)
+    $wait = Start-Wait 'the restarted default Activity to resume and draw its window' 240 @{ app = $newPid; notice = $notice.Pid }
     $window = $null
     while ($true) {
         $text = Get-LogSince $mark
@@ -770,7 +871,7 @@ function Invoke-RestartCase {
             break
         }
         if ([GesherWebViewRestart]::Exited($newHandle, 0)) { Fail "$label`: the restarted app $newPid ended before it resumed`n$text" }
-        if ([DateTime]::UtcNow -ge $appUntil) { Fail "$label`: the restarted app did not resume and draw within 240 s`n$text" }
+        if (Test-WaitOver $wait) { Fail "$label`: the restarted app did not resume and draw $(Get-WaitLimit $wait)`n$text" }
         Start-Sleep -Milliseconds 200
     }
     $owner = ([GesherWebViewRestart]::TopWindows() | Where-Object { $_.Handle -eq $window } | Select-Object -First 1)
@@ -790,6 +891,7 @@ function Invoke-RestartCase {
         Fail "$label`: $package appeared in the default profile's realm: the restart left the custom profile"
     }
     # The restarted app is stable (no crash loop) and no second notice appears.
+    $null = Start-Wait 'the restarted app to keep running (no crash loop)' 12 @{ app = $newPid; window = '0x' + $window.ToString('x') } -Window
     if ([GesherWebViewRestart]::Exited($newHandle, 12000)) {
         Fail "$label`: the restarted app $newPid ended within 12 s (exit $([GesherWebViewRestart]::ExitCode($newHandle)))`n$(Get-LogSince $mark)"
     }
@@ -797,31 +899,71 @@ function Invoke-RestartCase {
         Fail "$label`: another failure notice appeared after the restart"
     }
     $noticeExit = $null
-    if ([GesherWebViewRestart]::Exited($notice.Handle, 300000)) { $noticeExit = [GesherWebViewRestart]::ExitCode($notice.Handle) }
-    if ($noticeExit -ne 0) { Fail "$label`: the notice/launcher did not end with exit 0 once the app's window was up (exit: $noticeExit)" }
+    $wait = Start-Wait 'the notice and its launcher to end once the app window is up' 300 @{ notice = $notice.Pid; app = $newPid }
+    if ([GesherWebViewRestart]::Exited($notice.Handle, (Get-WaitMilliseconds $wait))) { $noticeExit = [GesherWebViewRestart]::ExitCode($notice.Handle) }
+    if ($noticeExit -ne 0) { Fail "$label`: the notice/launcher did not end with exit 0 $(Get-WaitLimit $wait) once the app's window was up (exit: $noticeExit)" }
     $script:Summary['restart']['restart'] = [ordered]@{ newPid = $newPid; failedPid = $failure.Pid; window = '0x' + $window.ToString('x')
         launchers = @($launchers | ForEach-Object { "$($_.Name) $($_.Pid) <- $($_.Parent)" }); commandLines = @($commandLines)
         noticeExit = $noticeExit; consentToLaunchSeconds = [int]([DateTime]::UtcNow - $clicked).TotalSeconds }
     # Close the restarted app through its own window, as a user does.
     [void][GesherWebViewRestart]::Post($window, $wmClose)
-    if (-not [GesherWebViewRestart]::Exited($newHandle, 60000)) { Step "$label`: the restarted app did not end after its window was closed; the uninstall below ends it" }
+    # Not a check: the cleanup's uninstall ends it otherwise. Never past the deadline.
+    $closeWait = [int][Math]::Min(60000, [Math]::Max(0, ($script:Deadline - [DateTime]::UtcNow).TotalMilliseconds))
+    Step "closed the restarted app's window 0x$($window.ToString('x')); waiting up to $([int]($closeWait / 1000)) s for app $newPid to end"
+    if (-not [GesherWebViewRestart]::Exited($newHandle, $closeWait)) { Step "$label`: the restarted app did not end after its window was closed; the uninstall below ends it" }
     Pass "Restart app (explicit consent) runs the installed gesher-app.exe 'launch $package' as the notice's child in the same custom profile: new app pid $newPid (was $($failure.Pid)), the default activity resumed with its window, no crash loop and no second notice"
 }
 
 # --- Run -------------------------------------------------------------------------------------
+# EVIDENCE/case-NAME.json: written as "running" when the case starts, then with its
+# outcome, timing, error and the processes it observed when it ends, so that each
+# finished case is on disk at once and a case that never ends is still named.
+function Write-CaseEvidence($Record) {
+    try { Write-Evidence "case-$($Record.case).json" ($Record | ConvertTo-Json -Depth 8) }
+    catch { Write-Host "INFO  webview restart: case evidence for $($Record.case) not written: $_" }
+}
+$script:CasesStarted = [Collections.Generic.List[string]]::new()
+function Invoke-Case([string] $Name, [scriptblock] $Body) {
+    $script:Phase = $Name
+    $script:CasesStarted.Add($Name)
+    $started = [DateTime]::UtcNow
+    $record = [ordered]@{ case = $Name; status = 'running'; started = $started.ToString('o')
+        deadline = $script:Deadline.ToString('o'); profile = $customProfile }
+    Write-CaseEvidence $record
+    try {
+        $authorityPid = try { (Get-Authority).ProcessId } catch { 'unknown' }
+        Step "case $Name starts (the gate's deadline $(Format-Utc $script:Deadline), $([int]($script:Deadline - $started).TotalSeconds) s left; authority pid $authorityPid)"
+        & $Body
+        $record.status = 'passed'
+    } catch {
+        $record.status = 'failed'
+        $record.error = $_.Exception.Message
+        # The app's whole log as it is now, whatever the case had reached.
+        try { Write-Evidence "case-$Name-failure-app.log" (Get-AppLog).Text } catch { }
+        throw
+    } finally {
+        $ended = [DateTime]::UtcNow
+        $record.ended = $ended.ToString('o')
+        $record.seconds = [Math]::Round(($ended - $started).TotalSeconds, 1)
+        if ($script:Summary.Contains($Name)) { $record.observed = $script:Summary[$Name] }
+        Write-CaseEvidence $record
+        Step "case $Name $($record.status) after $($record.seconds) s"
+    }
+}
+
 $problem = $null
 $cleanup = [Collections.Generic.List[string]]::new()
 $script:Watch = [GesherWebViewRestart+Watch]::new()
 try {
-    Step "custom profile $customProfile (private realm $customRealm); authority and runtime: $((Get-Authority).Image)"
-    Install-Fixture 'install'
+    Step "custom profile $customProfile (private realm $customRealm); authority and runtime: $((Get-Authority).Image); cases $($Cases -join ', '); deadline $(Format-Utc $script:Deadline) (-TimeoutMinutes $TimeoutMinutes), then up to $CleanupMinutes min of cleanup"
+    Invoke-Case 'install' { Install-Fixture 'install' }
     foreach ($case in $Cases) {
         switch ($case) {
-            'close' { Invoke-CloseCase 'close' $false }
-            'close-window' { Invoke-CloseCase 'close-window' $true }
-            'uninstall' { Invoke-UninstallCase }
-            'shutdown' { Invoke-ShutdownCase }
-            'restart' { Invoke-RestartCase }
+            'close' { Invoke-Case 'close' { Invoke-CloseCase 'close' $false } }
+            'close-window' { Invoke-Case 'close-window' { Invoke-CloseCase 'close-window' $true } }
+            'uninstall' { Invoke-Case 'uninstall' { Invoke-UninstallCase } }
+            'shutdown' { Invoke-Case 'shutdown' { Invoke-ShutdownCase } }
+            'restart' { Invoke-Case 'restart' { Invoke-RestartCase } }
         }
     }
 } catch {
@@ -829,6 +971,20 @@ try {
     Write-Host "FAIL  webview restart: $($_.Exception.Message)"
     try { Write-GesherPrivateOperatorFailureForTest $customProfile } catch { Write-Host "No operator evidence: $_" }
 } finally {
+    # A case the gate never reached is named too: case-NAME.json with "not-run".
+    foreach ($name in @('install') + @($Cases)) {
+        if (-not $script:CasesStarted.Contains($name)) {
+            Write-CaseEvidence ([ordered]@{ case = $name; status = 'not-run'; deadline = $script:Deadline.ToString('o'); profile = $customProfile
+                reason = $(if ($problem) { "the gate stopped before this case: $($problem.Exception.Message)" } else { 'the gate stopped before this case' }) })
+        }
+    }
+    # The cleanup has its own deadline, so a failure at the gate's deadline still cleans up,
+    # and a cleanup that hangs still ends.
+    $script:Phase = 'cleanup'
+    $script:Deadline = [DateTime]::UtcNow.AddMinutes($CleanupMinutes)
+    $script:DeadlineSource = "-CleanupMinutes $CleanupMinutes"
+    $devicePids = try { @(Get-DevicePids) -join ', ' } catch { "unknown ($_)" }
+    Step "cleanup starts (its deadline $(Format-Utc $script:Deadline)); device pids $devicePids"
     # Every dialog, app and the device are ended through the ordinary CLI and the dialogs'
     # own Close; only an exact notice of this gate that ignores that is terminated.
     try {
@@ -843,16 +999,30 @@ try {
         } catch { $cleanup.Add("cleanup $($command[0]): $_") }
     }
     try {
-        $until = [DateTime]::UtcNow.AddSeconds(90)
-        while ((Get-DevicePids).Count -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 500 }
-        if ((Get-DevicePids).Count) { $cleanup.Add('the custom profile device is still running') }
+        $wait = Start-Wait "the custom profile's device processes to end" 90 @{ device = @(Get-DevicePids) }
+        while ((Get-DevicePids).Count -and -not (Test-WaitOver $wait)) { Start-Sleep -Milliseconds 500 }
+        if ((Get-DevicePids).Count) { $cleanup.Add("the custom profile device is still running: $(@(Get-DevicePids) -join ', ')") }
     } catch { $cleanup.Add("waiting for the device: $_") }
+    # A command of this gate still running now (such as a failure run's own launch) is ended.
+    # One that Wait-GesherCommand already ended (and reported) is not reported again.
+    foreach ($run in $script:Runs) {
+        try {
+            if ($run.Ended -or $run.Process.HasExited) { continue }
+            $stopped = Stop-GesherCommand $run
+            if ($stopped -like 'it had already ended*') { continue }
+            $cleanup.Add($(if ($stopped -eq 'it was ended') { "ended lingering $($run.Label) (cmd pid $($run.Process.Id))" }
+                else { "lingering $($run.Label) (cmd pid $($run.Process.Id)): $stopped" }))
+        } catch { $cleanup.Add("lingering $($run.Label): $_") }
+    }
     try {
         foreach ($notice in $script:Notices) {
             $handle = $null
             try { $handle = [GesherWebViewRestart]::Open($notice.Pid) } catch { continue }
             try {
-                if (([GesherWebViewRestart]::Times($handle))[0] -eq $notice.Created -and -not [GesherWebViewRestart]::Exited($handle, 15000)) {
+                # Past the cleanup deadline a stuck notice is still ended, without waiting.
+                $grace = [int][Math]::Min(15000, [Math]::Max(0, ($script:Deadline - [DateTime]::UtcNow).TotalMilliseconds))
+                Step "waiting up to $([int]($grace / 1000)) s for this gate's notice $($notice.Pid) to end before ending it"
+                if (([GesherWebViewRestart]::Times($handle))[0] -eq $notice.Created -and -not [GesherWebViewRestart]::Exited($handle, $grace)) {
                     if ([GesherWebViewRestart]::TerminateExact($notice.Pid, $notice.Created)) { $cleanup.Add("terminated stuck notice $($notice.Pid)") }
                 }
             } finally { [GesherWebViewRestart]::Close($handle) }
@@ -870,6 +1040,7 @@ try {
     # The profile directory is this gate's own temporary folder; the private realm is the
     # service's and is retired with the installation.
     try { Remove-Item -LiteralPath $customProfile -Recurse -Force -ErrorAction Stop } catch { Write-Host "INFO  webview restart: the temporary profile folder was not removed: $_" }
+    Step "cleanup ended$(if ($cleanup.Count) { " with problems: $($cleanup -join '; ')" })"
 }
 if ($problem) { throw $problem }
 if ($cleanup.Count) { Fail "cleanup problems: $($cleanup -join '; ')" }
