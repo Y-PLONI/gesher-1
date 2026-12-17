@@ -171,6 +171,17 @@ int main() {
   longest += L"b";
   Check(!GesherAndroidPackageName(longest), "256 characters");
 
+  // The notice's image is the installation directory joined with one separator.
+  const std::wstring program = L"C:\\Users\\u\\AppData\\Local\\Programs\\Gesher";
+  Check(failure::InstallationDirectory(program + L"\\") == program,
+        "Inno Setup's InstallLocation loses its trailing separator");
+  Check(failure::InstallationDirectory(program) == program, "a directory without one is unchanged");
+  Check(failure::InstallationDirectory(program + L"\\/\\") + L"\\gesher-launch.exe" ==
+            program + L"\\gesher-launch.exe",
+        "every trailing separator is dropped");
+  Check(failure::InstallationDirectory(L"C:\\") == L"C:\\", "a drive root stays a root");
+  Check(failure::InstallationDirectory(L"").empty(), "nothing stays nothing");
+
   if (failures) {
     std::fprintf(stderr, "%d of %d protected app failure checks failed\n", failures, checks);
     return 1;
