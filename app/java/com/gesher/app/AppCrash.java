@@ -41,12 +41,12 @@ public final class AppCrash {
             // failure with the device's authority, which, once this exact process has
             // ended with exit code 1, shows the desktop notice itself (with the consented
             // restart). Without such an authority, or when it refuses, the notice is this
-            // process's own, as below. The report goes to the device's logs either way.
-            if ("webview".equals(kind) && reportedToDevice()) {
-                CrashReport.append(new java.io.File(Device.logsDir(), pkg + ".crash.log"), pkg, pid,
-                        failure);
-                return;
-            }
+            // process's own, as below. An accepted report writes no file of its own: the
+            // device's logs directory is the authority's, and this app identity cannot
+            // create files in it (protected_runtime_session.cc grants an app only its
+            // own .logcat). The failure and its stack trace already reached the device's
+            // log of this app through this process's standard error (GesherAppProcess).
+            if ("webview".equals(kind) && reportedToDevice()) return;
             String exe = Zygote.exePath();
             String reporter = exe.substring(0, exe.lastIndexOf('\\')) + "\\gesher-launch.exe";
             if (!Shell.exists(reporter)) return;
