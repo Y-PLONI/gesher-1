@@ -203,8 +203,12 @@ jobs:
           python3 tools/ci/artifact_receipt.py --name framework --producer "framework" --producer-suffix --destination ci-suppliers/framework
           python3 tools/surface/assemble-artifacts.py --source ci-suppliers/framework --destination fw --ledger ci-owners-fw.json --owner framework
 
+      # Signed: the package job's installed WebView failure gate installs it on the
+      # protected device, which starts only apps whose signers it verified.
       - name: Build webapp.apk
         if: inputs.apk
+        env:
+          SIGN_TEST_APK: '1'
         run: |
           mkdir -p fw-classes/classes fw-classes/coremod
           (cd fw-classes/classes && unzip -q ../framework-classes.zip)
