@@ -33,6 +33,7 @@ enum : int32_t {
   kScardNoService = static_cast<int32_t>(0x8010001D),
   kScardServiceStopped = static_cast<int32_t>(0x8010001E),
   kScardNoReadersAvailable = static_cast<int32_t>(0x8010002E),
+  kScardCommDataLost = static_cast<int32_t>(0x8010002F),
   kScardUnresponsiveCard = static_cast<int32_t>(0x80100066),
   kScardRemovedCard = static_cast<int32_t>(0x80100069),
   kScardResetCard = static_cast<int32_t>(0x80100068),
