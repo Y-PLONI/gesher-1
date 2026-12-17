@@ -205,10 +205,19 @@ exact app process ends with exit 1 before the authority's desktop notice,
 the notice token and profile, no launch before consent, Close and window X,
 uninstall and shutdown without a restart, and explicit Restart through the
 installed launcher to the default Activity in a fresh protected process. It
-requires real Windows, WebView2 and the installed service and fails if any is
-missing. The workflow retains its per-case process and window evidence. Wiring
-this gate is not proof of a successful run: review the final head's Windows
-job and artifacts before approving a merge.
+requires PowerShell 7 (`pwsh`), real Windows, WebView2 and the installed
+service and fails if any is missing. It prints a progress line before each
+case and each wait, with its deadline and the process ids it concerns (also in
+`progress.log`), writes each case's `case-NAME.json` when the case starts and
+when it ends (once the setup checks have passed, `not-run` for a case it never
+reached), runs its cases before one overall deadline (`-TimeoutMinutes`) and
+its cleanup before its own (`-CleanupMinutes`); a
+window in which nothing may start is never shortened by a deadline, the gate
+fails instead. The workflow keeps its `progress.log`,
+`case-NAME.json` and per-case process and window evidence
+(`out/webview-protected-restart`). Wiring this gate is not proof of a
+successful run: review the final head's Windows job and artifacts before
+approving a merge.
 
 `python tools/test_app_crash_runtime.py --runtime RUNTIME --fixture crashnotice.apk
 --output OUTPUT` runs on Windows without a Bluetooth radio. The isolated fixture
