@@ -18,11 +18,9 @@
 
 #include <gesher/binder_endpoint.h>
 
-#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "core_jni_helpers.h"
@@ -106,30 +104,37 @@ void LogForeground(int32_t rc) {
         static_cast<unsigned long>(GetCurrentProcessId()));
 }
 
-// How many readers count as the PC's NFC readers now (marked by the user, or
-// named contactless), or -1 when that cannot be known. Never connects to a card.
+// How many readers count as the PC's NFC readers now (those the user marked),
+// or -1 when that cannot be known. Never connects to a card.
 // - A process whose sessions go through the broker (a developer device's
 //   guest, an installed private application) never calls PC/SC: -1.
+// - With no reader marked as NFC (the default), none counts: 0, asking neither
+//   PC/SC nor the host. The private system server reads the same desktop
+//   resources snapshot the host is started with; when it could not read the
+//   file (`markings` null), the count is asked as below.
 // - The private system server, whose Windows identity may not use the Smart
 //   Card service, asks the desktop-user host through binderd; only the count
 //   crosses, and the host applies the markings the authority gave it.
 // - The desktop user's own processes (the unprotected runtime) ask winscard.
 jint WindowsNfc_readerCount(JNIEnv* env, jclass, jstring markings) {
   if (gesher::binder_endpoint::UsesBrokeredNfcSessions()) return -1;
+  const std::string text = Utf8(env, markings);
+  if (markings == nullptr) {
+    ALOGI("nfc: the nfc-readers file could not be read; asking for the reader count");
+  } else if (nfc::MarksNoNfcReader(text)) {
+    ALOGI("nfc: no reader is marked as NFC");
+    return 0;
+  }
   uint32_t count = 0;
   int32_t rc = nfc::kScardSuccess;
   if (gesher::binder_endpoint::UsesBrokeredNfcReaders()) {
-    rc = nfc::QueryBrokeredReaderCount(gesher::binder_endpoint::OpenNfcReaderQuery(), &count);
     // Right after the runtime is installed or started the desktop-user host may
-    // not be up yet (the query then fails with a broken pipe), and the answer is
-    // kept for the life of the system server: ask a few more times before
-    // settling for "cannot be known", which hides the NFC adapter from every app.
-    for (int attempt = 0; rc != nfc::kScardSuccess && attempt < 8; ++attempt) {
-      ALOGI("nfc: the desktop host did not count NFC readers: 0x%08X, asking again",
-            static_cast<unsigned>(rc));
-      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-      rc = nfc::QueryBrokeredReaderCount(gesher::binder_endpoint::OpenNfcReaderQuery(), &count);
-    }
+    // not be up yet (the query's connection breaks), and the answer is kept for
+    // the life of the system server: only that is asked again, for a few seconds
+    // at most, since PackageManagerService waits for it at every start. The
+    // host's answer, "no reader" included, is final.
+    rc = nfc::CountBrokeredReaders(gesher::binder_endpoint::OpenNfcReaderQuery,
+                                   nfc::kReaderCountBudgetMs, &count);
     if (rc != nfc::kScardSuccess) {
       ALOGI("nfc: the desktop host did not count NFC readers: 0x%08X", static_cast<unsigned>(rc));
       return -1;
@@ -139,7 +144,7 @@ jint WindowsNfc_readerCount(JNIEnv* env, jclass, jstring markings) {
   }
   std::vector<std::string> readers;
   rc = nfc::ContactlessReaders(nfc::WinScardBackend(),
-                               nfc::ParseReaderMarkings(Utf8(env, markings)), &readers);
+                               nfc::ParseReaderMarkings(text), &readers);
   if (rc != nfc::kScardSuccess) {
     ALOGI("nfc: listing PC/SC readers failed: 0x%08X", static_cast<unsigned>(rc));
     return -1;
