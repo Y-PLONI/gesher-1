@@ -79,13 +79,24 @@ class Session {
   virtual void Release(uint64_t serial) = 0;
 };
 
-// The user's reader markings ("Use this reader for NFC" / "not NFC") as stored
-// in the `nfc-readers` setting: entries separated by new lines or '|', each
-// "+NAME" (the PC's NFC reader) or "-NAME" (not NFC), NAME the exact PC/SC
-// reader name. Anything else, and entries beyond the bounds, is ignored.
+// The user's reader markings as stored in the `nfc-readers` file (the desktop
+// Gesher directory; docs/devices.md): entries separated by new lines or '|',
+// each "+NAME" (the PC's contactless NFC reader: the user's approval, the only
+// way a reader counts) or "-NAME" (not NFC), NAME the exact PC/SC reader name.
+// Anything else, and entries beyond the bounds, is ignored.
 inline constexpr size_t kMaxMarkingsText = 4096;
 inline constexpr size_t kMaxMarkings = 16;
 ReaderPolicy ParseReaderMarkings(std::string_view text);
+
+// Whether `markings`, the `nfc-readers` text as this process read it, marks no
+// reader as NFC however ParseReaderMarkings reads the same file elsewhere: true
+// only when ParseReaderMarkings(markings) marks none and no entry is '+' and a
+// name, with '\r' and U+FEFF dropped anywhere (protected_runtime_session.cc
+// drops them before starting the desktop-user host), at any length and past
+// kMaxMarkings. The reader count is then 0 without asking PC/SC or the host;
+// where the two readings could differ, it answers false and the count is
+// asked as before.
+bool MarksNoNfcReader(std::string_view markings);
 
 // How long after a card arrives a session keeps asking for an exclusive
 // connection before it settles for a shared one (TagReader's exclusive_wait_ms).
