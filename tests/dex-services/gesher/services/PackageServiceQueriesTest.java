@@ -335,8 +335,8 @@ public final class PackageServiceQueriesTest {
                 PackageManager.FEATURE_VERIFIED_BOOT}) {
             require(!service.hasSystemFeature(absent, 0), "Unimplemented feature claimed: " + absent);
         }
-        // NFC: android.hardware.nfc only while a reader Gesher counts as the PC's NFC
-        // reader (marked, or named contactless) is present; CI runners have none
+        // NFC: android.hardware.nfc only while a reader the user marked as the PC's NFC
+        // reader is present; CI runners have none
         // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
         int nfcReaders;
         try {
