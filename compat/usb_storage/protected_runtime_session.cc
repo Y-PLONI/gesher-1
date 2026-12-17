@@ -3094,7 +3094,7 @@ DWORD Session::OpenControlPanel() try {
 // the desktop resources snapshot the private system server reads for
 // android.hardware.nfc, joined with '|' into the NFC host's one argument
 // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). No snapshot, no file or
-// anything unreadable: no markings, so only readers named contactless count.
+// anything unreadable: no markings, so no reader counts as NFC.
 static std::wstring NfcReaderMarkings(const std::wstring& directory) {
   constexpr DWORD kMaxBytes = 4096;  // nfc_session.h's kMaxMarkingsText
   if (directory.empty()) return {};
