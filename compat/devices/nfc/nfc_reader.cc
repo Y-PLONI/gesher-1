@@ -80,6 +80,15 @@ bool CalypsoHistorical(const uint8_t* bytes, size_t length) {
   return i == length;
 }
 
+// What the Smart Card service answers when the PC has no reader now. Windows
+// stops the service when the last reader is removed, and on a PC without one it
+// does not run, so a context cannot be established (SCARD_E_NO_SERVICE, or
+// SCARD_E_SERVICE_STOPPED for a context it stopped under): that is no reader,
+// as SCARD_E_NO_READERS_AVAILABLE is, not a failure to ask again.
+bool NoReaders(int32_t rc) {
+  return rc == kScardNoReadersAvailable || rc == kScardNoService || rc == kScardServiceStopped;
+}
+
 uint16_t StatusWord(const std::vector<uint8_t>& response) {
   if (response.size() < 2) return 0;
   return static_cast<uint16_t>((response[response.size() - 2] << 8) | response.back());
@@ -140,9 +149,10 @@ bool HasContactlessName(std::string_view name) {
 }
 
 ReaderClass ClassifyReader(std::string_view name, const ReaderPolicy& policy) {
+  // Only the user's explicit marking counts a reader (maintainer decision): no
+  // name, attribute or card makes a reader the PC's NFC reader by itself.
   if (Listed(policy.not_nfc, name)) return ReaderClass::kUnknown;
-  if (Listed(policy.nfc, name)) return ReaderClass::kNfc;
-  return HasContactlessName(name) ? ReaderClass::kNfc : ReaderClass::kUnknown;
+  return Listed(policy.nfc, name) ? ReaderClass::kNfc : ReaderClass::kUnknown;
 }
 
 int32_t ObserveReaders(Backend& backend, const ReaderPolicy& policy,
@@ -150,7 +160,7 @@ int32_t ObserveReaders(Backend& backend, const ReaderPolicy& policy,
   observations->clear();
   std::vector<std::string> readers;
   int32_t rc = backend.ListReaders(&readers);
-  if (rc == kScardNoReadersAvailable) return kScardSuccess;
+  if (NoReaders(rc)) return kScardSuccess;
   if (rc != kScardSuccess) return rc;
   std::vector<ReaderState> states;
   for (const std::string& reader : readers) {
@@ -188,7 +198,7 @@ int32_t TagReader::ContactlessReaders(std::vector<std::string>* readers) {
   readers->clear();
   std::vector<std::string> all;
   const int32_t rc = backend_.ListReaders(&all);
-  if (rc == kScardNoReadersAvailable) return kScardSuccess;
+  if (NoReaders(rc)) return kScardSuccess;
   if (rc != kScardSuccess) return rc;
   for (const std::string& reader : all) {
     if (ClassifyReader(reader, policy_) == ReaderClass::kNfc) readers->push_back(reader);
@@ -358,15 +368,22 @@ int32_t TagReader::NextTag(uint32_t timeout_ms, Tag* tag) {
 int32_t TagReader::TransceiveT0(const Tag& tag, ApduCase apdu_case,
                                 const std::vector<uint8_t>& command,
                                 std::vector<uint8_t>* response) {
+  // Every T=0 answer ends with SW1 SW2. One without them is a failed exchange
+  // (SCARD_E_COMM_DATA_LOST), never data or a status word to make up.
+  const auto exchange = [&](const std::vector<uint8_t>& out, std::vector<uint8_t>* in) -> int32_t {
+    const int32_t result = backend_.Transmit(tag.card, tag.protocol, out, in);
+    if (result == kScardSuccess && in->size() < 2) return kScardCommDataLost;
+    return result;
+  };
   std::vector<uint8_t> tpdu = command;
   if (apdu_case == ApduCase::kCase1) tpdu.push_back(0x00);  // P3 = 0
   if (apdu_case == ApduCase::kCase4) tpdu.pop_back();       // Le travels in GET RESPONSE
   std::vector<uint8_t> answer;
-  int32_t rc = backend_.Transmit(tag.card, tag.protocol, tpdu, &answer);
+  int32_t rc = exchange(tpdu, &answer);
   if (rc != kScardSuccess) return rc;
   if (apdu_case == ApduCase::kCase2 && (StatusWord(answer) >> 8) == 0x6C) {
     tpdu[4] = answer.back();
-    rc = backend_.Transmit(tag.card, tag.protocol, tpdu, &answer);
+    rc = exchange(tpdu, &answer);
     if (rc != kScardSuccess) return rc;
   }
   bool collect = apdu_case == ApduCase::kCase2 || apdu_case == ApduCase::kCase4;
@@ -385,10 +402,10 @@ int32_t TagReader::TransceiveT0(const Tag& tag, ApduCase apdu_case,
     // error and the SELECT's 9000 stays as it was; GET RESPONSE only reads.
     std::vector<uint8_t> get = {command[0], 0xC0, 0x00, 0x00, 0x00};
     std::vector<uint8_t> second;
-    int32_t get_rc = backend_.Transmit(tag.card, tag.protocol, get, &second);
-    if (get_rc == kScardSuccess && second.size() >= 2 && (StatusWord(second) >> 8) == 0x6C) {
+    int32_t get_rc = exchange(get, &second);
+    if (get_rc == kScardSuccess && (StatusWord(second) >> 8) == 0x6C) {
       get[4] = second.back();
-      get_rc = backend_.Transmit(tag.card, tag.protocol, get, &second);
+      get_rc = exchange(get, &second);
     }
     if (get_rc == kScardSuccess && second.size() > 2 && StatusWord(second) == 0x9000) {
       answer = std::move(second);
@@ -406,14 +423,14 @@ int32_t TagReader::TransceiveT0(const Tag& tag, ApduCase apdu_case,
     // GET RESPONSE in the command's own class (its logical channel and
     // secure-messaging bits), for the length the card announced.
     std::vector<uint8_t> get = {command[0], 0xC0, 0x00, 0x00, static_cast<uint8_t>(sw & 0xFF)};
-    rc = backend_.Transmit(tag.card, tag.protocol, get, &answer);
+    rc = exchange(get, &answer);
     if (rc != kScardSuccess) return rc;
     if ((StatusWord(answer) >> 8) == 0x6C) {
       get[4] = answer.back();
-      rc = backend_.Transmit(tag.card, tag.protocol, get, &answer);
+      rc = exchange(get, &answer);
       if (rc != kScardSuccess) return rc;
     }
-    if (answer.size() < 2 || data.size() + answer.size() - 2 > kMaxResponse) return kScardInvalidParameter;
+    if (data.size() + answer.size() - 2 > kMaxResponse) return kScardInvalidParameter;
     data.insert(data.end(), answer.begin(), answer.end() - 2);
     sw = StatusWord(answer);
   }
