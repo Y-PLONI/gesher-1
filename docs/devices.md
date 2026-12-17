@@ -514,8 +514,8 @@ Contacted SmartCard 0") and PC/SC reports no reliable contactless attribute. Onl
 genuinely contactless reader (a USB contactless reader, a laptop's NFC interface) may be
 marked; a contact-only smart-card reader must not be, and an unmarked reader is not counted,
 whatever card lies on it. The marking is the `nfc-readers` file in the desktop Gesher
-directory (`%LOCALAPPDATA%\Gesher\nfc-readers`), which the user creates, one entry per
-line, the exact PC/SC reader name after `+` (the PC's NFC reader) or `-` (not NFC):
+directory (`%LOCALAPPDATA%\Gesher\nfc-readers`), one entry per line, the exact PC/SC reader
+name after `+` (the PC's NFC reader) or `-` (not NFC):
 
 ```
 +Broadcom Corp Contacted SmartCard 0
@@ -526,9 +526,56 @@ the user, never a classification), without connecting to any card. It does not r
 `nfc-readers` file: `--reader-is-nfc NAME` treats one reader as marked, to try a marking
 before writing it. The marking takes effect at the next start of the device
 (`gesher-app shutdown`), when system features are computed; with no reader marked, the
-system server asks nothing about readers at start. No command or Control Center page edits
-it yet; gesher-app passes the file as `GESHER_NFC_READERS`, and the protected runtime reads
-it into its desktop resources snapshot.
+system server asks nothing about readers at start. gesher-app passes the file as
+`GESHER_NFC_READERS`, and the protected runtime reads it into its desktop resources snapshot.
+
+**Marking a reader in the Control Center** (`tools/package/gesher-panel-nfc.ps1`; ADR 0099,
+"Marking a reader in the Control Center"). The user may edit the file by hand, or let the
+Control Center write it; it writes only after the user chooses, for one named reader:
+
+- *The offer.* Once per Control Center start, shortly after its window appears and only
+  while the window is active with nothing else open over it (App info, another dialog, a
+  file picker; until then it tries again every two seconds), a reader that Windows lists,
+  that the file does not
+  mention (neither `+` nor `-`) and that looks contactless is offered in a dialog. It looks
+  contactless when its name has a word `nfc_reader_probe`'s hint looks for ("Contactless",
+  "PICC", "NFC", "CL", not "SAM") or the card already on it has a PC/SC Part 3 ATR; the
+  dialog says that this is only a guess. It tells the user to choose "Use as NFC reader" only
+  for a contactless reader (a USB contactless reader, the laptop's NFC area) and never for a
+  contact reader into which a chip or ID card is inserted. "Use as NFC reader" writes
+  `+NAME`, "Not NFC" writes `-NAME` (the reader is not offered again), and "Not now", the
+  default button (Enter or Escape), writes nothing: the reader may be offered at the next
+  start. No reader, a stopped Smart Card service, a reader the file already mentions, or a
+  file that cannot be read reliably (below): no dialog. A marking saved from the offer is
+  shown at once in Settings > Device if it is open.
+- *Settings > Device > NFC reader* lists the readers Windows shows, each with the marking that
+  counts for it ("The PC's NFC reader", "Not NFC", "Not marked: not used for NFC", with "looks
+  contactless" for an unmarked reader the hint names), and a Change button that opens the same
+  dialog with the current marking. With no reader it says that Windows lists none. When the
+  file cannot be read reliably (larger than 4096 bytes, each character past U+FFFF such as an
+  emoji counting 6 bytes as the Java route hands it to `ParseReaderMarkings` in JNI's
+  modified UTF-8; not valid UTF-8; a control character other than a line end such as a tab or
+  a CR alone; a link or folder in its place; or a file that could not be opened), parts of
+  Gesher may read different markings from it, so the section says so, shows each reader as "Unknown", turns the Change buttons off, and
+  nothing is offered or written until the file is fixed or deleted.
+- *Observation* is read-only: `SCardListReaders` and `SCardGetStatusChange` without waiting,
+  for the names and the ATR of a card already present; no card is connected or sent
+  anything. If the list cannot be read, the section says so (with the smart-card error, or
+  that a Control Center component did not load or failed).
+- *Writing* replaces only that reader's `+`/`-` entries with one line (in place of the first,
+  else at the end; entries before and after the first on its line stay before and after the
+  new line, so no entry changes its order) and keeps every other line, comment, entry, line
+  end and a byte order mark; the new line, and a last line that gains a line after it, end as
+  the file does (CRLF when it has one, else LF), so no CR or LF is left alone. It refuses, and
+  writes nothing, rather than cut anything: a reader name an entry cannot carry exactly in
+  both runtimes (`|`, control characters, trailing spaces or tabs, or a character past U+FFFF
+  such as an emoji, which the unprotected runtime's JNI path spells differently from PC/SC), a
+  file that cannot be read reliably (above), a result past 16 entries or 4096 bytes (counted
+  as above), or a change that would alter another reader's marking (removing a reader's extra
+  entries moves later entries into the 16 that count). The file is written beside and moved
+  into place, then read back; the Control Center says that the reader is marked only when it
+  reads back so, and otherwise that the marking was not saved and why. The marking takes
+  effect at the device's next start.
 
 **What apps see.** With a marked reader present when the system server starts,
 `android.hardware.nfc` is reported and `NfcAdapter.getDefaultAdapter` returns an adapter;
@@ -613,9 +660,12 @@ the foreground, by process id and class name only.
 `nfc_broker_test` (sessions and the broker wire over a real Windows pipe),
 `desktop_media_host_test` (the production host refuses the NFC kind without the policy),
 `NfcReaderModeContractTest` (the Android contracts over a Java backend defined in the
-test) and `PackageServiceQueriesTest` (the feature follows the readers). No fake backend
-is linked into Gesher or selectable at run time. `nfc_reader_probe` (manual, read-only by
-default) exercises the production backend on a real PC.
+test), `PackageServiceQueriesTest` (the feature follows the readers) and
+`tests/windows/shell/NfcReaderMarkingChecks.ps1` (the Control Center's reading, editing and
+writing of the `nfc-readers` file and its offer, against a temporary file, with the reader
+list and dialogs as stand-ins). No fake backend is linked into Gesher or selectable at run
+time. `nfc_reader_probe` (manual, read-only by default) exercises the production backend
+on a real PC.
 
 ## Speech recognition
 
