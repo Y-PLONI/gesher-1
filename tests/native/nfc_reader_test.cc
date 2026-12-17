@@ -73,6 +73,11 @@ struct FakeCard {
   // A contactless reader behind T=0: a SELECT (with or without Le) gets the
   // status word alone and the FCI waits for a GET RESPONSE.
   bool select_holds_fci = false;
+  // A reader that loses the answer: from the T=0 exchange numbered
+  // `short_after` on (counted from 0 per connection), every answer is
+  // `short_answer`, shorter than a status word.
+  size_t short_after = SIZE_MAX;
+  Bytes short_answer;
 };
 
 struct FakeReader {
@@ -89,6 +94,7 @@ struct Connection {
   Bytes pending;  // T=0: answer bytes GET RESPONSE has not fetched yet
   Share share = Share::kExclusive;
   int depth = 0;  // open transactions
+  size_t t0_exchanges = 0;
 };
 
 class FakeBackend final : public Backend {
@@ -124,8 +130,11 @@ class FakeBackend final : public Backend {
     ++reader->generation;
   }
 
+  int32_t list_error = kScardSuccess;  // e.g. the Smart Card service not running
+
   int32_t ListReaders(std::vector<std::string>* out) override {
     out->clear();
+    if (list_error != kScardSuccess) return list_error;
     for (const auto& reader : readers) out->push_back(reader.name);
     return out->empty() ? kScardNoReadersAvailable : kScardSuccess;
   }
@@ -258,7 +267,13 @@ class FakeBackend final : public Backend {
       *response = reader->card.uid_answer;
       return kScardSuccess;
     }
-    if (protocol == Protocol::kT0) return AnswerT0(&connection->second, reader->card, command, response);
+    if (protocol == Protocol::kT0) {
+      if (connection->second.t0_exchanges++ >= reader->card.short_after) {
+        *response = reader->card.short_answer;
+        return kScardSuccess;
+      }
+      return AnswerT0(&connection->second, reader->card, command, response);
+    }
     // T=1: echo the command back followed by 90 00, so forwarding is observable.
     *response = command;
     response->push_back(0x90);
@@ -345,6 +360,13 @@ ReaderPolicy Marked(const char* reader) {
   return policy;
 }
 
+// How many readers a fresh TagReader over `policy` lists, or -1 on failure.
+int ContactlessReadersOf(Backend& backend, const ReaderPolicy& policy) {
+  TagReader reader(backend, policy);
+  std::vector<std::string> list;
+  return reader.ContactlessReaders(&list) == kScardSuccess ? static_cast<int>(list.size()) : -1;
+}
+
 void ReaderNames() {
   Check(HasContactlessName("Broadcom Corp Contactless SmartCard 0"), "contactless word");
   Check(!HasContactlessName("Broadcom Corp Contacted SmartCard 0"), "contacted: no hint");
@@ -357,19 +379,25 @@ void ReaderNames() {
   Check(!HasContactlessName("ClearCard Reader 0"), "CL must be a whole word");
   Check(!HasContactlessName(""), "empty name");
 
+  // Only the user's marking counts a reader (maintainer decision): a name never does.
   const ReaderPolicy none;
-  Check(ClassifyReader(kContactless, none) == ReaderClass::kNfc, "name hint classifies");
+  Check(ClassifyReader(kContactless, none) == ReaderClass::kUnknown,
+        "a contactless name alone is not NFC");
+  Check(ClassifyReader("Example NFC Reader PICC 0", none) == ReaderClass::kUnknown,
+        "no name word makes a reader NFC");
   Check(ClassifyReader(kContacted, none) == ReaderClass::kUnknown,
         "an unhelpful name alone is not NFC");
+  Check(ClassifyReader(kContactless, Marked(kContactless)) == ReaderClass::kNfc,
+        "a marked reader is NFC");
   Check(ClassifyReader(kContacted, Marked(kContacted)) == ReaderClass::kNfc,
         "a marking makes a misleadingly named reader NFC");
   Check(ClassifyReader("Example Contacted SmartCard 1", Marked(kContacted)) ==
             ReaderClass::kUnknown,
         "a marking names one reader exactly");
-  ReaderPolicy denied;
+  ReaderPolicy denied = Marked(kContactless);
   denied.not_nfc.push_back(kContactless);
   Check(ClassifyReader(kContactless, denied) == ReaderClass::kUnknown,
-        "a not-NFC marking wins over the name");
+        "a not-NFC marking wins");
 }
 
 void Atrs() {
@@ -427,6 +455,28 @@ void NoReaders() {
   Tag tag;
   Check(reader.NextTag(20, &tag) == kScardNoReadersAvailable, "no readers: no tag");
   Check(fake.connects.empty(), "no readers: no connect");
+
+  // Windows stops the Smart Card service while the PC has no reader, so no
+  // context can be established: that is no reader, not a failure.
+  fake.readers.push_back(Reader(kContacted));
+  std::vector<Observation> seen;
+  for (const int32_t stopped : {kScardNoService, kScardServiceStopped, kScardNoReadersAvailable}) {
+    fake.list_error = stopped;
+    list.assign(1, "stale");
+    Check(reader.ContactlessReaders(&list) == kScardSuccess && list.empty(),
+          "service not running: no readers");
+    Check(ContactlessReadersOf(fake, Marked(kContacted)) == 0,
+          "service not running: none even with a marked reader");
+    Check(ObserveReaders(fake, Marked(kContacted), &seen) == kScardSuccess && seen.empty(),
+          "service not running: nothing observed");
+  }
+  // Any other failure is reported as it was returned.
+  fake.list_error = static_cast<int32_t>(0x00000005);
+  Check(reader.ContactlessReaders(&list) == static_cast<int32_t>(0x00000005) && list.empty(),
+        "listing failure: reported");
+  Check(ObserveReaders(fake, Marked(kContacted), &seen) == static_cast<int32_t>(0x00000005),
+        "listing failure: reported by observation");
+  Check(fake.connects.empty(), "service not running: no connect");
 }
 
 void UnmarkedReaderIsNotNfc() {
@@ -461,11 +511,22 @@ void DiscoveryAndTransceive() {
   fake.readers.push_back(Reader(kContactless));
   fake.Insert(kContacted, Card(kContactAtr));
   fake.Insert(kContactless, IsoDepCard());
-  TagReader reader(fake);
+  {
+    TagReader unmarked(fake);
+    std::vector<std::string> none;
+    Check(unmarked.ContactlessReaders(&none) == kScardSuccess && none.empty(),
+          "a contactless name without a marking is not listed");
+    std::vector<Observation> seen;
+    Check(ObserveReaders(fake, ReaderPolicy{}, &seen) == kScardSuccess && seen.size() == 2 &&
+              seen[1].reader == kContactless && seen[1].name_hint &&
+              seen[1].reader_class == ReaderClass::kUnknown,
+          "observation: the name hint is shown, the reader is not NFC");
+  }
+  TagReader reader(fake, Marked(kContactless));
   std::vector<std::string> list;
   Check(reader.ContactlessReaders(&list) == kScardSuccess && list.size() == 1 &&
             list[0] == kContactless,
-        "only the contactless reader is listed");
+        "only the marked reader is listed");
   Check(fake.connects.empty(), "listing readers connects to nothing");
 
   Tag tag;
@@ -656,6 +717,71 @@ void CalypsoOverT0() {
 
 // Other clients of the Smart Card service (certificate propagation, a vendor's
 // security services) keep shared connections to the card: the reader is INUSE.
+// A T=0 answer shorter than a status word, at any step of an APDU's exchanges:
+// a failed exchange, with no answer made up (and no length_error thrown).
+void ShortT0Answers() {
+  const Bytes select = {0x00, 0xA4, 0x04, 0x00, 0x03, 0xA0, 0x00, 0x01, 0x00};  // case 4
+  const Bytes select_no_le = {0x00, 0xA4, 0x04, 0x00, 0x03, 0xA0, 0x00, 0x01};   // case 3
+  const Bytes read_binary = {0x00, 0xB0, 0x00, 0x00, 0x10};                      // case 2
+  const Bytes case1 = {0x00, 0x70, 0x00, 0x00};
+  struct Step {
+    const Bytes* command;
+    size_t short_after;  // which exchange loses its answer
+    bool holds_fci;
+    const char* what;
+  };
+  const Step steps[] = {
+      {&case1, 0, false, "case 1: short answer"},
+      {&select_no_le, 0, false, "case 3: short answer"},
+      {&read_binary, 0, false, "case 2: short answer"},
+      {&read_binary, 1, false, "case 2: short answer to the 6Cxx repeat"},
+      {&select, 0, false, "case 4: short answer"},
+      {&select, 1, false, "case 4: short answer to GET RESPONSE"},
+      {&select, 2, false, "case 4: short answer to the second GET RESPONSE"},
+  };
+  for (const Bytes& lost : {Bytes(), Bytes({0x90})}) {
+    for (const Step& step : steps) {
+      FakeBackend fake;
+      fake.readers.push_back(Reader(kContacted));
+      FakeCard card = CalypsoCard();
+      for (int i = 0; i < 300; ++i) card.t0_answer.push_back(static_cast<uint8_t>(i));
+      card.chunk = 200;
+      card.short_after = step.short_after;
+      card.short_answer = lost;
+      fake.Insert(kContacted, card);
+      TagReader reader(fake, Marked(kContacted));
+      Tag tag;
+      Check(reader.NextTag(200, &tag) == kScardSuccess, "short answer: tag");
+      Bytes response = {0x01};
+      Check(reader.Transceive(tag, *step.command, &response) == kScardCommDataLost &&
+                response.empty(),
+            step.what);
+      Check(fake.transmitted.size() == step.short_after + 1, "short answer: nothing sent after it");
+      reader.Release(&tag);
+    }
+  }
+  // The GET RESPONSE Gesher adds after a SELECT answered with a bare 9000 only
+  // reads: when its answer is lost, the SELECT's own 9000 is returned.
+  for (const Bytes& lost : {Bytes(), Bytes({0x90})}) {
+    FakeBackend fake;
+    fake.readers.push_back(Reader(kContacted));
+    FakeCard card = CalypsoCard();
+    for (int i = 0; i < 36; ++i) card.t0_answer.push_back(static_cast<uint8_t>(i));
+    card.select_holds_fci = true;
+    card.short_after = 1;
+    card.short_answer = lost;
+    fake.Insert(kContacted, card);
+    TagReader reader(fake, Marked(kContacted));
+    Tag tag;
+    Check(reader.NextTag(200, &tag) == kScardSuccess, "short FCI: tag");
+    Bytes response;
+    Check(reader.Transceive(tag, select_no_le, &response) == kScardSuccess &&
+              response == Bytes({0x90, 0x00}),
+          "short answer to the added GET RESPONSE: the SELECT's 9000 as the card gave it");
+    reader.Release(&tag);
+  }
+}
+
 void SharedCoexistence() {
   FakeCard card = CalypsoCard();
   for (int i = 0; i < 300; ++i) card.t0_answer.push_back(static_cast<uint8_t>(i));
@@ -765,7 +891,7 @@ void NonDeliverableCards() {
   FakeBackend fake;
   fake.readers.push_back(Reader(kContactless));
   fake.Insert(kContactless, Card(ContactlessAtr(kStorageHistorical)));
-  TagReader reader(fake);
+  TagReader reader(fake, Marked(kContactless));
   Tag tag;
   Check(reader.NextTag(40, &tag) == kScardTimeout, "storage card is not an IsoDep tag");
   Check(fake.connects.empty(), "storage card never connected");
@@ -789,7 +915,7 @@ void UidUnavailableAndRetry() {
   card.uid_answer = {0x6A, 0x81};
   card.sharing_violations = 2;
   fake.Insert(kContactless, card);
-  TagReader reader(fake);
+  TagReader reader(fake, Marked(kContactless));
   Tag tag;
   Check(reader.NextTag(1000, &tag) == kScardSuccess, "tag after sharing violations");
   Check(tag.id.empty(), "no id when the reader does not answer GET DATA");
@@ -799,7 +925,7 @@ void UidUnavailableAndRetry() {
 
 void ReaderArrivalAndCancel() {
   FakeBackend fake;
-  TagReader reader(fake);
+  TagReader reader(fake, Marked(kContactless));
   Tag tag;
   Check(reader.NextTag(20, &tag) == kScardNoReadersAvailable, "before arrival");
   fake.readers.push_back(Reader(kContactless));
@@ -827,6 +953,7 @@ int main() {
   UnmarkedReaderIsNotNfc();
   DiscoveryAndTransceive();
   CalypsoOverT0();
+  ShortT0Answers();
   SharedCoexistence();
   SharedFallback();
   NonDeliverableCards();
