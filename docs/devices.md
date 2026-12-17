@@ -506,27 +506,34 @@ contactless cards (ISO-DEP and Calypso transit cards) use the PC's contactless P
 reader: a USB reader, or a laptop's NFC interface that Windows exposes as a smart-card
 reader.
 
-**Which reader.** A reader counts as the PC's NFC reader when the user marked it so, or
-when its PC/SC name says it is contactless ("Contactless", "PICC", "NFC" or "CL", and not
-"SAM"). Names mislead (a laptop's contactless interface may be called "... Contacted
-SmartCard 0"), so a reader with neither is not counted, whatever card lies on it. The
-marking is the `nfc-readers` file in the desktop Gesher directory
-(`%LOCALAPPDATA%\Gesher\nfc-readers`), one entry per line, the exact PC/SC reader name
-after `+` (the PC's NFC reader) or `-` (not NFC, whatever its name):
+**Which reader.** A reader counts as the PC's NFC reader only when the user marked it as
+the PC's contactless reader. The marking is the user's explicit approval (maintainer
+decision, CONTRIBUTING.md): no reader name, attribute or card makes a reader NFC by itself,
+since names mislead in both directions (a laptop's contactless interface may be called "...
+Contacted SmartCard 0") and PC/SC reports no reliable contactless attribute. Only a
+genuinely contactless reader (a USB contactless reader, a laptop's NFC interface) may be
+marked; a contact-only smart-card reader must not be, and an unmarked reader is not counted,
+whatever card lies on it. The marking is the `nfc-readers` file in the desktop Gesher
+directory (`%LOCALAPPDATA%\Gesher\nfc-readers`), which the user creates, one entry per
+line, the exact PC/SC reader name after `+` (the PC's NFC reader) or `-` (not NFC):
 
 ```
 +Broadcom Corp Contacted SmartCard 0
 ```
 
-`nfc_reader_probe` lists the readers and shows how each is classified, without connecting
-to any card. The marking takes effect at the next start of the device (`gesher-app
-shutdown`), when system features are computed. No command or Control Center page edits it
-yet (ADR 0099, open question 1).
+`nfc_reader_probe` lists the readers and whether each name looks contactless (a hint for
+the user, never a classification), without connecting to any card. It does not read the
+`nfc-readers` file: `--reader-is-nfc NAME` treats one reader as marked, to try a marking
+before writing it. The marking takes effect at the next start of the device
+(`gesher-app shutdown`), when system features are computed; with no reader marked, the
+system server asks nothing about readers at start. No command or Control Center page edits
+it yet; gesher-app passes the file as `GESHER_NFC_READERS`, and the protected runtime reads
+it into its desktop resources snapshot.
 
-**What apps see.** With such a reader present when the system server starts,
+**What apps see.** With a marked reader present when the system server starts,
 `android.hardware.nfc` is reported and `NfcAdapter.getDefaultAdapter` returns an adapter;
 otherwise it is null, Android's answer for a device without NFC. `isEnabled()` is true
-while a counted reader is present (an AppContainer app cannot ask the Smart Card service
+while a marked reader is present (an AppContainer app cannot ask the Smart Card service
 and knows only that the adapter exists). `enableReaderMode` (with `FLAG_READER_NFC_A` or
 `_NFC_B`) and `enableForegroundDispatch` need `android.permission.NFC` and poll only while
 the activity that enabled them is resumed. Cards whose PC/SC answer is a PC/SC Part 3
