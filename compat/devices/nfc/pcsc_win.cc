@@ -28,6 +28,7 @@ static_assert(kScardReaderUnavailable == static_cast<int32_t>(SCARD_E_READER_UNA
 static_assert(kScardNoService == static_cast<int32_t>(SCARD_E_NO_SERVICE));
 static_assert(kScardServiceStopped == static_cast<int32_t>(SCARD_E_SERVICE_STOPPED));
 static_assert(kScardNoReadersAvailable == static_cast<int32_t>(SCARD_E_NO_READERS_AVAILABLE));
+static_assert(kScardCommDataLost == static_cast<int32_t>(SCARD_E_COMM_DATA_LOST));
 static_assert(kScardUnresponsiveCard == static_cast<int32_t>(SCARD_W_UNRESPONSIVE_CARD));
 static_assert(kScardRemovedCard == static_cast<int32_t>(SCARD_W_REMOVED_CARD));
 static_assert(kScardResetCard == static_cast<int32_t>(SCARD_W_RESET_CARD));
