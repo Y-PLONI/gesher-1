@@ -273,13 +273,37 @@ void Markings() {
         "markings: not-NFC entry, '|' separates");
   Check(ParseReaderMarkings("+a\x01" "b").nfc.empty(), "markings: control characters refused");
   Check(ParseReaderMarkings(std::string(kMaxMarkingsText + 1, '+')).nfc.empty(),
-        "markings: an oversized setting is ignored");
+        "markings: an oversized nfc-readers file is ignored");
   std::string many;
   for (int i = 0; i < 40; ++i) many += "+Reader " + std::to_string(i) + "\n";
   Check(ParseReaderMarkings(many).nfc.size() == kMaxMarkings, "markings: bounded count");
   Check(ClassifyReader(kReader, Marked()) == ReaderClass::kNfc &&
             ClassifyReader(kReader, ParseReaderMarkings("")) == ReaderClass::kUnknown,
         "markings: a marked contact-named reader is NFC, unmarked it is not");
+}
+
+// The reader count's shortcut: 0 without asking PC/SC or the host only when
+// no reading of the file could mark a reader as NFC.
+void NoNfcMarking() {
+  Check(MarksNoNfcReader("") && MarksNoNfcReader("\r\n\n|  "), "no marking: empty");
+  Check(MarksNoNfcReader("-Example Corp Contactless SAM 0|-Reader+1\n+\n + \njunk +x\n"),
+        "no marking: only not-NFC entries, a bare '+' and a '+' inside an entry");
+  Check(!MarksNoNfcReader("+" + std::string(kReader)), "no marking: a marked reader");
+  Check(!MarksNoNfcReader("\xEF\xBB\xBF+a") && !MarksNoNfcReader("-b\n\xEF\xBB\xBF+a") &&
+            !MarksNoNfcReader("-b\r\n\r+a\r") && !MarksNoNfcReader("-b| \t+a"),
+        "no marking: U+FEFF and '\\r' anywhere, blanks around an entry");
+  Check(!MarksNoNfcReader("+\xEF\xBB\xBF"),
+        "no marking: an entry ParseReaderMarkings reads as a marking");
+  Check(!MarksNoNfcReader("+a\x01" "b"),
+        "no marking: an entry ParseReaderMarkings refuses still asks");
+  std::string many;
+  for (size_t i = 0; i < kMaxMarkings; ++i) many += "-Reader " + std::to_string(i) + "\n";
+  Check(!MarksNoNfcReader(many + "+Late") &&
+            !MarksNoNfcReader(std::string(kMaxMarkingsText, ' ') + "|+a"),
+        "no marking: past kMaxMarkings or kMaxMarkingsText still asks");
+  Check(ParseReaderMarkings("-b\n\xEF\xBB\xBF+a").nfc.empty() &&
+            ParseReaderMarkings(std::string(kMaxMarkingsText, ' ') + "|+a").nfc.empty(),
+        "no marking: where ParseReaderMarkings alone would find none");
 }
 
 void Refused() {
@@ -500,6 +524,13 @@ void ReaderCountQuery() {
         "count: a marked reader counts");
   Check(CountThroughHost(fake, ReaderPolicy{}, &status) == 0 && status == kScardSuccess,
         "count: an unmarked contact-named reader does not");
+  // Windows stops the Smart Card service while the PC has no reader: the host
+  // answers no reader, which the system server takes as final.
+  for (const int32_t stopped : {kScardNoService, kScardServiceStopped, kScardNoReadersAvailable}) {
+    fake.list_error = stopped;
+    Check(CountThroughHost(fake, Marked(), &status) == 0 && status == kScardSuccess,
+          "count: the Smart Card service not running is no reader");
+  }
   fake.list_error = static_cast<int32_t>(0x00000005);
   Check(CountThroughHost(fake, Marked(), &status) == 0 && status == 5,
         "count: the host's failure reaches the system server, with no readers");
@@ -515,6 +546,40 @@ void ReaderCountQuery() {
             GetTickCount64() - started < 8000,
         "count: a silent host is bounded");
   CloseHandle(host);
+
+  // The system server's retries: only a lost connection (binderd or the host
+  // not up yet) is asked again, and no attempt starts after the budget.
+  int opened = 0;
+  ULONGLONG begun = GetTickCount64();
+  Check(CountBrokeredReaders([&] { ++opened; return INVALID_HANDLE_VALUE; }, 1200, &count) ==
+                kBrokerLost && count == 0,
+        "count: no broker after the retries, no readers");
+  Check(opened >= 2 && GetTickCount64() - begun < 1200,
+        "count: a lost connection is asked again within the budget");
+  // The host's answer is final: asked once, whatever it says.
+  const int32_t answers[] = {kScardNoService, static_cast<int32_t>(0x00000005), kScardSuccess};
+  for (const int32_t answer : answers) {
+    fake.list_error = answer;
+    HANDLE served = INVALID_HANDLE_VALUE, asking = INVALID_HANDLE_VALUE;
+    Check(PipePair(&served, &asking), "count: pipe pair");
+    std::thread serve([&] {
+      ServeBrokeredReaderCount(served, fake, Marked());
+      CloseHandle(served);
+    });
+    opened = 0;
+    begun = GetTickCount64();
+    const int32_t rc = CountBrokeredReaders(
+        [&] { return ++opened == 1 ? asking : INVALID_HANDLE_VALUE; }, kReaderCountBudgetMs,
+        &count);
+    serve.join();
+    Check(opened == 1 && GetTickCount64() - begun < kReaderCountRetryMs,
+          "count: the host's answer is not asked again");
+    Check(answer == static_cast<int32_t>(0x00000005)
+              ? rc == answer && count == 0
+              : rc == kScardSuccess && count == (answer == kScardSuccess ? 1u : 0u),
+          "count: the host's answer is kept");
+  }
+  fake.list_error = kScardSuccess;
 }
 
 void Direct() {
@@ -525,6 +590,10 @@ void Direct() {
         "direct: the marked reader is listed");
   Check(ContactlessReaders(fake, ReaderPolicy{}, &readers) == kScardSuccess && readers.empty(),
         "direct: unmarked, no reader");
+  fake.list_error = kScardNoService;
+  Check(ContactlessReaders(fake, Marked(), &readers) == kScardSuccess && readers.empty(),
+        "direct: the Smart Card service not running is no reader");
+  fake.list_error = kScardSuccess;
   Check(fake.Connects() == 0, "direct: listing connects nothing");
   DirectSession session(fake, Marked(), kFlagNfcA);
   TagInfo first;
@@ -791,6 +860,7 @@ void ExclusivePreferred() {
 
 int main() {
   Markings();
+  NoNfcMarking();
   Refused();
   Malformed();
   Reading();
