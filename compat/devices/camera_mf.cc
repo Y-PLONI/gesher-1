@@ -847,9 +847,10 @@ bool TransientProbeFailure(HRESULT error) {
 }
 
 // What the process that was refused looks like to Windows (no device paths, no names of
-// people): its token, the job it runs in, and the window station and desktop. Written
+// people): its token, and the job it runs in. Written
 // only where the camera's activation is answered with E_ACCESSDENIED, to tell which of
-// them Frame Server objects to.
+// them Frame Server objects to. (The window station and desktop are not read: that needs
+// user32, which this binary must not import.)
 std::string AccessDeniedContext() {
   char text[1024];
   int n = 0;
@@ -898,19 +899,6 @@ std::string AccessDeniedContext() {
   } else {
     GESHER_DENIED_ADD(" job none");
   }
-  auto object_name = [](HANDLE object, char* out, size_t size) {
-    WCHAR wide[64]{};
-    DWORD needed = 0;
-    out[0] = 0;
-    if (!object || !GetUserObjectInformationW(object, UOI_NAME, wide, sizeof(wide), &needed)) return;
-    size_t i = 0;
-    for (; wide[i] && i + 1 < size; ++i) out[i] = wide[i] < 128 ? static_cast<char>(wide[i]) : '?';
-    out[i] = 0;
-  };
-  char station[64], desktop[64];
-  object_name(GetProcessWindowStation(), station, sizeof(station));
-  object_name(GetThreadDesktop(GetCurrentThreadId()), desktop, sizeof(desktop));
-  GESHER_DENIED_ADD(" station %s desktop %s", station, desktop);
   DWORD process_session = 0;
   if (ProcessIdToSessionId(GetCurrentProcessId(), &process_session)) GESHER_DENIED_ADD(" process session %lu", process_session);
 #undef GESHER_DENIED_ADD
