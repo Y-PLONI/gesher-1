@@ -348,7 +348,7 @@ DWORD DesktopResources::Refresh(const char** startup_stage) {
   if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) status = ERROR_SUCCESS;
   if (status == ERROR_SUCCESS) status = Write(L"camera-rear", camera);
   if (status != ERROR_SUCCESS) return status;
-  // The user's NFC reader markings (`gesher-app nfc-readers`, nfc_session.h):
+  // The user's NFC reader markings (the `nfc-readers` file, nfc_session.h):
   // the system server reports android.hardware.nfc from them and the NFC host
   // serves only the readers they mark (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
   // The user writes this file by hand: one that cannot be read (UTF-16, a NUL,
