@@ -15,9 +15,11 @@
 //       service's other clients, runs each command sequence in a transaction
 //       and releases the card without a reset; the default is exclusive.
 //
-// --reader-is-nfc marks one reader as the PC's NFC reader, as the user would
-// in the Control Center (ADR 0099). The tag mode stops before connecting when
-// another process uses the reader (holds it exclusively, or at all without
+// --reader-is-nfc marks one reader as the PC's NFC reader, as the user's
+// "+NAME" line in the nfc-readers file does (ADR 0099); the probe does not read
+// that file, so without the option no reader is NFC, whatever its name (the
+// name hint is printed for the user only). The tag mode stops before connecting
+// when another process uses the reader (holds it exclusively, or at all without
 // --shared) or the card is not one Gesher delivers. It makes at most one
 // SCardConnect: a failed connection is not retried. It
 // prints the commands it sent and the status words returned, never the UID,
@@ -129,7 +131,7 @@ int Observe(const ReaderPolicy& policy, std::vector<Observation>* seen) {
   for (const Observation& o : *seen) {
     nfc += o.reader_class == ReaderClass::kNfc;
     printf("reader: %s\n  class: %s (name hint: %s)\n  state: %s\n", o.reader.c_str(),
-           o.reader_class == ReaderClass::kNfc ? "NFC" : "not justified as NFC",
+           o.reader_class == ReaderClass::kNfc ? "NFC (marked)" : "not marked as NFC",
            o.name_hint ? "yes" : "no", States(o.state).c_str());
     if (o.state & kStatePresent) {
       printf("  card: %s, ATR %zu bytes\n", TypeName(o.card), o.atr_length);
