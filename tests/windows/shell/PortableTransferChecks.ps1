@@ -71,7 +71,12 @@ function Invoke-TransferApp([string[]] $Arguments, [string] $Name, [switch] $App
 function Assert-FixtureOnly {
     param([switch] $AfterIsolationTransition,
           [AllowNull()][AllowEmptyCollection()][string[]] $ExpectedRetiredDirectories)
-    $entries = @(Get-Content -LiteralPath (Join-Path $data 'system/packages.list') | Where-Object { $_ -and -not $_.StartsWith('#') })
+    # The device's own bundled apps (CameraApp, TtsEngineApp, SttEngineApp, WidgetHostApp) are
+    # installed by the system server whenever their APKs sit next to its dalvikvm.exe; they are
+    # not part of the profile this check guards.
+    $bundled = @('com.gesher.camera', 'com.gesher.tts', 'com.gesher.stt', 'com.gesher.widgets')
+    $entries = @(Get-Content -LiteralPath (Join-Path $data 'system/packages.list') |
+        Where-Object { $_ -and -not $_.StartsWith('#') -and ($bundled -cnotcontains ($_ -split "`t")[0]) })
     if ($entries.Count -ne 1 -or ($entries[0] -split "`t")[0] -cne $package) {
         throw 'Refusing transfer: the fresh profile contains something other than the single synthetic fixture APK.'
     }
