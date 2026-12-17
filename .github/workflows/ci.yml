@@ -256,6 +256,15 @@ jobs:
           if errorlevel 1 exit /b 1
           out\user32-cfg-tool\Scripts\python.exe tools\ci\prepare_user32_cfg.py --output user32-cfg.bin --selftest
           if errorlevel 1 exit /b 1
+      - name: Private directory startup reasons preserve the actual Windows security policy
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNOMINMAX tests\native\protected_private_directory_test.cc /Fe:protected-private-directory-test.exe advapi32.lib
+          if errorlevel 1 exit /b 1
+          protected-private-directory-test.exe
+          if errorlevel 1 exit /b 1
       - name: Actual protected runtime identity, AppContainer launch and bounded cleanup
         id: protected_launch_observed
         if: ${{ !cancelled() }}
@@ -311,6 +320,15 @@ jobs:
         if: ${{ !cancelled() }}
         shell: cmd
         run: python tools/test_legacy_keystore_archive.py --cxx cl --system
+      - name: Camera discovery transient and permission-denial contracts
+        timeout-minutes: 2
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++20 /EHsc /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /D_WIN32_WINNT=0x0A00 tests/devices/camera_discovery/camera_discovery_test.cc /Fe:camera-discovery-test.exe ole32.lib mfuuid.lib uuid.lib
+          if ($LASTEXITCODE -ne 0) { throw 'Camera discovery fixture compilation failed' }
+          & .\camera-discovery-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Camera discovery production regression failed' }
       - name: Launch failure text with native Windows direction classification
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -390,6 +408,24 @@ jobs:
         run: |
           python tools/test_dns_resolver_admission.py --java-home "$JAVA_HOME"
           python tools/test_dns_deadline_retirement_controls.py --java-home "$JAVA_HOME"
+      - name: Build actual Windows Share DataPackage natives without UI
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /Icompat\devices tests\share\share_windows_test.cc compat\devices\share_win.cc compat\devices\winrt.cc /Fe:share-windows-test.exe ole32.lib user32.lib uuid.lib
+      - name: Fill a real DataPackage through the DataRequested handler; release sessions and files
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          & .\share-windows-test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Share DataPackage checks failed' }
+      - name: Build the manual Windows Share probe (tests/share/HUMAN_TEST.md)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c++17 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /Icompat\devices tests\share\share_probe.cc compat\devices\share_win.cc compat\devices\winrt.cc /Fe:share-probe.exe ole32.lib user32.lib uuid.lib
+      - name: Windows Share copies, bounds, abandonment and removal on Windows files
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python tools/test_windows_share.py --java-home "$JAVA_HOME"
       - name: Durable settings journal, replacement and crash recovery contracts
         if: ${{ !cancelled() }}
         shell: bash
@@ -566,6 +602,10 @@ jobs:
           cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN32_WINNT=0x0A00 /DNOMINMAX tests\native\protected_profile_name_test.cc /Fe:protected_profile_name_test.exe bcrypt.lib
           if errorlevel 1 exit /b 1
           protected_profile_name_test.exe
+      - name: Account chooser fixture compiles with MSVC (it runs in the microg-security track)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: cl /nologo /std:c11 /W4 /WX tests\native\account_chooser_test.c /Fe:account_chooser_test.exe user32.lib dwmapi.lib
       - name: Real Windows server identity rejects forged lowbox startup role
         if: ${{ !cancelled() }}
         shell: cmd

@@ -38,6 +38,75 @@ try {
         $start.ArgumentList.Count -ne 1 -or $start.ArgumentList[0] -cne ('"' + $logs + '"')) {
         throw 'Explorer must receive the exact active folder as one quoted argument'
     }
+    # Exercise the real location reader and Open preflight. Only the native
+    # boundary is replaced; Windows runs actual cmd stderr/exit codes so the
+    # 5.1 Stop/ErrorRecord behavior is covered in its existing CI host.
+    function Get-GesherText([string] $Key, [object[]] $Arguments = @()) {
+        return $Key + '|' + ($Arguments -join '|')
+    }
+    $native = Join-Path $runtime 'gesher-app.exe'
+    [IO.File]::WriteAllBytes($native, [byte[]]@())
+    function Invoke-FixtureLogsLocation {
+        if ($script:LookupNoStatus) { return $script:LookupPath }
+        if ($script:LookupCode -eq 0) {
+            $global:LASTEXITCODE = 0
+            return $script:LookupPath
+        }
+        if ($env:OS -eq 'Windows_NT') {
+            & (Join-Path $env:WINDIR 'System32/cmd.exe') /d /c ("echo fixture native stderr 1>&2 & exit /b " + $script:LookupCode)
+        } else {
+            # Linux truncates exit statuses to 8 bits. Model the 5.1 stderr
+            # ErrorRecord while retaining the Windows status for local checks.
+            Write-Error 'fixture native stderr'
+            $global:LASTEXITCODE = $script:LookupCode
+        }
+    }
+    Set-Alias -Name $native -Value Invoke-FixtureLogsLocation
+    try {
+        # Positive control: this exact nested native boundary must expose the
+        # PowerShell 5.1 stderr/Stop trap that the production reader handles.
+        if ($env:OS -eq 'Windows_NT' -and $PSVersionTable.PSVersion.Major -eq 5) {
+            $script:LookupCode = 1223
+            $nativeStderrStopped = $false
+            try { & $native logs-location 2>$null | Out-Null } catch { $nativeStderrStopped = $true }
+            if (-not $nativeStderrStopped) { throw 'The Windows 5.1 native-stderr positive control did not exercise Stop' }
+        }
+        # A previous command's successful status cannot authenticate a path
+        # from a boundary that did not publish its own status.
+        $script:LookupPath = $logs
+        $script:LookupNoStatus = $true
+        $global:LASTEXITCODE = 0
+        $offer = Get-PanelLogsOpenMessage $runtime $profile
+        $script:LookupNoStatus = $false
+        if ($offer -cne 'cp_logs_unresolved_export_offer|' -or $script:Started.Count -ne 1) {
+            throw 'A stale successful exit status must not make an unconfirmed location valid'
+        }
+        $script:LookupCode = 1060
+        $offer = Get-PanelLogsOpenMessage $runtime $profile
+        if ($offer -cne 'cp_logs_unresolved_export_offer|' -or $script:Started.Count -ne 1 -or $ErrorActionPreference -ne 'Stop') {
+            throw 'Failed location lookup must offer available diagnostics without opening or guessing a directory, and restore Stop'
+        }
+        $script:LookupCode = 1223
+        $cancelled = $false
+        try { Get-PanelLogsOpenMessage $runtime $profile } catch [OperationCanceledException] { $cancelled = $true }
+        if (-not $cancelled -or $script:Started.Count -ne 1 -or $ErrorActionPreference -ne 'Stop') {
+            throw 'Cancelled location lookup must not offer a second consent request, and must restore Stop'
+        }
+        $script:LookupCode = 0
+        $script:LookupPath = $logs
+        $offer = Get-PanelLogsOpenMessage $runtime $profile
+        if ($offer -cne ('cp_logs_export_offer|' + $logs) -or $script:Started.Count -ne 1) {
+            throw 'Known protected location must offer export with the actual location'
+        }
+    } finally {
+        Remove-Item -LiteralPath ('Microsoft.PowerShell.Core\Alias::' + $native)
+        Remove-Item -LiteralPath $native
+    }
+    if ($null -ne (Get-PanelLogsOpenMessage $runtime $profile) -or $script:Started.Count -ne 2) {
+        throw 'Readable legacy logs must still open directly without an export question'
+    }
+    # Keep the existing export-only assertions below independent of that open.
+    $script:Started.RemoveAt(1)
     # The protected directory is readable even without elevation in this fixture.
     # Native mode must still route to export, never Explorer's permission prompt.
     $protectedLogs = Join-Path $scratch 'protected logs'
@@ -79,6 +148,7 @@ try {
     try {
         $fixture = @'
 2026-12-15 10:20:30.405 win32=87 status=0xc0000005 java.lang.ExceptionInInitializerError
+Gesher protected startup: stage=data.desktop-owner-root.validate win32=5 private_directory_reason=ace_desktop_user
 Caused by: java.nio.file.AccessDeniedException: C:\Users\SAFE_MARKER\secret document.txt
     at com.gesher.server.Installer.install(Installer.java:432)
 user=SAFE_MARKER
@@ -116,7 +186,7 @@ O:S-1-12-1-123456789-123456789-123456789-123456789G:SY
         foreach ($private in @('SAFE_MARKER','U0FGRV9NQVJLRVI=','person@example.test','972-50-123-4567','192.0.2.42','fe80::42','12:34:56:78:9a:bc','S-1-12-1-', $profile, $runtime)) {
             if ($combined.Contains($private)) { throw "Private fixture survived filtering: $private" }
         }
-        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3')) {
+        foreach ($technical in @('2026-12-15 10:20:30.405','win32=87','0xc0000005','java.lang.ExceptionInInitializerError','Caused by: java.nio.file.AccessDeniedException','Installer.java:432','Files omitted after filtering failure: 3','stage=data.desktop-owner-root.validate','private_directory_reason=ace_desktop_user')) {
             if (-not $combined.Contains($technical)) { throw "Useful diagnostics lost: $technical" }
         }
         if ([IO.File]::ReadAllText($personal) -cne $fixture) { throw 'Filtering changed source bytes' }
