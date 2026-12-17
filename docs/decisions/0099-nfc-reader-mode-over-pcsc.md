@@ -3,12 +3,14 @@
 Status: proposed, 2026-12-14; revised the same day after a test on real hardware showed
 that reader names mislead and that transit cards present a T=0 ATR; revised 2026-12-15 with
 phases 2 and 3 implemented and, on one laptop with a Calypso transit card and its app, run
-end to end (see "Verification"). Phase 1 (the PC/SC layer) is in `compat/devices/nfc/`; phase 2
-(framework classes, the unprotected runtime, foreground dispatch) and phase 3 (the
-protected-runtime broker) are linked into the runtime. The open questions below still need
-a maintainer decision; where the implementation had to choose, it says so ("Chosen pending
-the maintainer"). Without a reader counted as NFC, `NfcAdapter.getDefaultAdapter` stays
-`null` and no `android.hardware.nfc` is reported, as before.
+end to end (see "Verification"); revised 2026-12-16 with the maintainer's decision on open
+questions 1 and 7 (only the user's explicit marking counts a reader as NFC). Phase 1 (the
+PC/SC layer) is in `compat/devices/nfc/`; phase 2 (framework classes, the unprotected
+runtime, foreground dispatch) and phase 3 (the protected-runtime broker) are linked into the
+runtime. Open questions 2 to 6 below still need a maintainer decision; where the
+implementation had to choose, it says so ("Chosen pending the maintainer"). Without a reader
+the user marked as NFC, `NfcAdapter.getDefaultAdapter` stays `null` and no
+`android.hardware.nfc` is reported, as before.
 
 ## Context
 
@@ -61,34 +63,45 @@ CONTRIBUTING.md requires that such a PC keeps Android's no-NFC behaviour.
 
 ### Which readers are the PC's NFC readers
 
-An NFC adapter exists only while Windows exposes a reader Gesher can justify as the PC's
-contactless reader (`ClassifyReader`). The signals, strongest first:
+*Decided by the maintainer (2026-12-16, PR #882; CONTRIBUTING.md):* reporting
+`android.hardware.nfc` and giving an app NFC access never follow from a name match on the
+PC/SC reader, or from any other signal Gesher reads by itself: they need the user's explicit
+approval first. Only a genuinely contactless reader counts as the PC's equivalent of a
+phone's NFC; a contact-only smart-card reader must not be reported as NFC.
 
-1. **An explicit marking**, by exact PC/SC reader name (phase 2 adds the device instance ID
-   from `SCardGetReaderDeviceInstanceId`, which survives renaming): the user's choice in the
-   Control Center ("Use this reader for NFC"), or a maintainer-decided list of known
-   readers. A "not NFC" marking also exists. Markings win over every other signal; like
-   choosing a real camera or describing its mounting, the user describes real hardware.
-2. **The reader's name** says it is contactless: the words "Contactless", "PICC", "NFC" or
-   "CL", and not "SAM" (`HasContactlessName`). A hint only: an absent word proves nothing,
-   so a contact-sounding name is no veto.
-3. **WinRT `SmartCardReader.Kind == Nfc`** (phase 2; read-only, no card access).
+An NFC adapter exists only while Windows exposes a reader the user marked as the PC's
+contactless reader (`ClassifyReader`). The marking, by exact PC/SC reader name, is that
+approval: a `+NAME` line in the `nfc-readers` file in the desktop Gesher directory, which
+the user writes (docs/devices.md). A `-NAME` line marks a reader as not NFC and wins over a
+`+NAME` line for the same reader. Like choosing a real camera or describing its mounting,
+the user describes real hardware, and the user must mark only a contactless reader. No
+command or Control Center page writes the file yet.
 
-A card's ATR is **not** a signal for the adapter. An adapter that appeared only while a card
-lay on the reader would answer `isEnabled()` wrongly for apps that check before the user
-presents the card (Rav-Kav Online asks at start). Instead, Gesher observes readers
-read-only (`ObserveReaders`: `SCardGetStatusChange`, no connection) and, when an unmarked
-reader reports a contactless-card ATR, the Control Center proposes the marking: "A
-contactless card was detected on <reader>. Use this reader for NFC?". The marking is stored
-per PC and takes effect at the next runtime start, when system features are computed.
-Whether a PC/SC Part 3 ATR, which only contactless readers build, may mark a reader without
-asking is open question 1; a Calypso-form ATR may not, because dual-interface cards present
-the same form on a contact slot. `SCardGetAttrib` (vendor name, IFD type) needs a connection
-and has no standard "contactless" attribute; it is diagnostic only.
+Nothing else counts a reader, because nothing else Gesher can read is reliable:
 
-A reader without a marking, a contactless name or `Kind == Nfc` is not classified, whatever
-card lies on it, and Android apps see no adapter (`null`, no `android.hardware.nfc`).
-Gesher does not guess.
+- **The reader's name** (`HasContactlessName`: "Contactless", "PICC", "NFC", "CL", not
+  "SAM") misleads in both directions: the test laptop's contactless interface is named
+  "Broadcom Corp Contacted SmartCard 0". It is kept only as a hint the diagnostics show the
+  user (`ObserveReaders`' `name_hint`, `nfc_reader_probe`); it never classifies a reader.
+- **WinRT `SmartCardReader.Kind`** reports `Generic`, not `Nfc`, for that same contactless
+  interface. Not used.
+- **`SCardGetAttrib`** (vendor name, IFD type) needs a connection and has no standard
+  "contactless" attribute; diagnostic only.
+- **A card's ATR** exists only while a card lies on the reader, so it cannot decide at
+  start, when system features are computed, and an adapter that appeared only with a card
+  would answer `isEnabled()` wrongly for apps that check before the user presents the card
+  (Rav-Kav Online asks at start). A PC/SC Part 3 ATR is built only by contactless readers,
+  but a Calypso-form ATR is presented by contact slots too (dual-interface cards).
+
+So Gesher has no reliable signal that refuses a contact-only reader the user marked, and
+does not invent one: the user's marking of a contactless reader is the approval, and the
+documentation says that a contact-only reader must not be marked. A future proposal in the
+Control Center may use a read-only observation (`ObserveReaders`: `SCardGetStatusChange`,
+no connection), for example of a contactless-card ATR, to suggest a marking, but only the
+user's confirmation marks the reader.
+
+A reader without a marking is not classified, whatever its name or the card on it, and
+Android apps see no adapter (`null`, no `android.hardware.nfc`). Gesher does not guess.
 
 ### Which cards are tags
 
@@ -147,7 +160,9 @@ back:
   and when the card answers `61xx` Gesher fetches the answer with GET RESPONSE
   (`<CLA> C0 00 00 xx`, in the command's own class so a logical channel or Calypso's class
   `94` is kept), repeating while the card says `61xx` (at most 256 exchanges and 64 KiB);
-  case 2 answered `6Cxx` is sent again with Le `xx`. The application receives the
+  case 2 answered `6Cxx` is sent again with Le `xx`. An answer shorter than SW1 SW2, at any
+  of these exchanges, fails the transceive (`SCARD_E_COMM_DATA_LOST`, an `IOException`); no
+  data or status word is made up for it. The application receives the
   assembled data and the card's final status word, the same APDU-level result an Android
   phone's ISO-DEP link gives. Extended-length APDUs cannot travel over T=0 and are refused.
   A case 4 answered with a warning (`62xx`/`63xx`) is returned as the card gave it, without
@@ -217,7 +232,7 @@ this must not be widened).
   serial), transceive (serial, APDU) and its answer or error, presence, release. It never
   carries reader names chosen by the app, `SCardControl`, CLA `FF` APDUs or a raw
   `SCARDHANDLE`.
-- **As implemented:** `binder_wire.h` op `kNfc` (39, guests only) and
+- **As implemented:** `binder_wire.h` op `kNfc` (40, guests only) and
   `binder_endpoint::OpenNfc`; `binderd.cc` `ServeNfc` (application role, one session per
   process, at most 16) asks `capture_policy::Kind::kNfcStart`/`kNfcCheck`/`kNfcFinish`
   (`kCameraReset`, sent when the policy channel closes, ends NFC sessions too) and relays to
@@ -258,7 +273,10 @@ this must not be widened).
   the user's markings count as NFC (at most 64), nothing else, connecting no card.
   `WindowsNfc.readerCount` takes that count in the private system server, asks winscard in
   the desktop user's own processes, and answers -1 (unknown) in an application process,
-  which never calls PC/SC.
+  which never calls PC/SC. When the markings it read mark no reader as NFC (the default),
+  it answers 0 and asks neither PC/SC nor the host: the private system server reads the
+  `nfc-readers` file of the same desktop resources snapshot the host is started with, so
+  the start of a PC whose user marked no reader does not wait for the host.
 
 ### Framework surface (phase 2)
 
@@ -312,8 +330,9 @@ while such an app runs is noticed only when its session finds no reader.
 `getTimeout` (0 until set) and imposes no limit: PC/SC has no portable bound for one
 exchange, and the reader applies the card's own frame waiting time. The marking is the
 `nfc-readers` file in the desktop Gesher directory ("+NAME" / "-NAME" lines, exact PC/SC
-names, at most 16 entries and 4 KiB), passed by gesher-app as `GESHER_NFC_READERS`; there
-is no command or Control Center page to edit it yet, and no WinRT `Kind == Nfc` signal.
+names, at most 16 entries and 4 KiB), which the user writes, passed by gesher-app as
+`GESHER_NFC_READERS`; there is no command or Control Center page to edit it yet. Only the
+marking counts a reader (see "Which readers are the PC's NFC readers").
 
 ### Permissions, consent and lifecycle
 
@@ -331,11 +350,16 @@ is no command or Control Center page to edit it yet, and no WinRT `Kind == Nfc` 
 
 ### Honesty and failures
 
-- No reader justified as NFC (no marking, no contactless name, no `Kind == Nfc`):
-  `getDefaultAdapter` is `null`, no NFC feature, whatever card lies on a reader. A reader removed
-  while an app runs: `isEnabled()` becomes false and `ACTION_ADAPTER_STATE_CHANGED`
-  (`STATE_OFF`) is broadcast; Gesher never reports `STATE_ON` without a reader.
-- Smart Card service stopped or denied: the adapter is disabled, not faked.
+- No reader marked by the user: `getDefaultAdapter` is `null`, no NFC feature, whatever its
+  name or the card on it. A marked reader removed while an app runs: in the unprotected
+  runtime `isEnabled()` becomes false (it asks the Smart Card service); in an AppContainer
+  the removal is noticed only when the session finds no reader, and
+  `ACTION_ADAPTER_STATE_CHANGED` is not broadcast yet (see "As implemented (phase 2)").
+- Smart Card service not running (`SCARD_E_NO_SERVICE`, `SCARD_E_SERVICE_STOPPED`): Windows
+  stops it while the PC has no reader, so this counts as no reader, as
+  `SCARD_E_NO_READERS_AVAILABLE` does, in the direct listing and in the desktop host's count
+  alike. Any other failure (the service denied): the count is unknown and the adapter is not
+  reported; nothing is faked.
 - A card Gesher cannot present (storage, Type F/V, unresponsive) is not delivered at all,
   rather than delivered with technologies it does not have.
 - Transceive failures surface as `IOException`/`TagLostException`, never as an invented
@@ -348,11 +372,14 @@ is no command or Control Center page to edit it yet, and no WinRT `Kind == Nfc` 
   every app container, and gives an app every reader and `SCardControl`. Rejected.
 - **Counting every PC/SC reader as NFC.** A contact slot would appear as NFC hardware.
   Rejected (CONTRIBUTING.md, honest capabilities).
-- **Trusting reader names alone, in either direction.** The test PC's contactless interface
-  is named "Contacted SmartCard". Names are a positive hint only; markings decide the rest.
+- **Trusting reader names, in either direction.** The test PC's contactless interface is
+  named "Contacted SmartCard". Counting a reader whose name looks contactless was the first
+  implementation; the maintainer decided that no name match may report NFC without the
+  user's approval. Names are a diagnostic hint only.
 - **An adapter while a contactless-card ATR is present.** The adapter would come and go
   with the card, and `isEnabled()` would be false when apps ask before the card is
-  presented. Rejected; the ATR only proposes a stable marking.
+  presented, and it would count a reader without the user's approval. Rejected; the ATR
+  may at most help propose a marking the user confirms.
 - **Passing T=0's `61xx`/`6Cxx` to the application.** Android apps written for an ISO-DEP
   link expect the whole answer of a case 4 APDU; `61xx` is a T=0 transport detail that
   ISO/IEC 7816-3 resolves below the APDU layer. Rejected (open question 4).
@@ -363,11 +390,11 @@ is no command or Control Center page to edit it yet, and no WinRT `Kind == Nfc` 
 
 ## Consequences
 
-- On a PC with a contactless PC/SC reader that is named so or marked (USB, or a laptop's
-  NFC interface), apps using reader mode with `IsoDep` can exchange APDUs with ISO-DEP and
+- On a PC with a contactless PC/SC reader the user marked (USB, or a laptop's NFC
+  interface), apps using reader mode with `IsoDep` can exchange APDUs with ISO-DEP and
   Calypso cards through it.
-- A laptop whose NFC interface has a misleading name needs one marking (Control Center)
-  before apps see an adapter.
+- Every contactless reader needs the user's marking before apps see an adapter, whatever
+  its name.
 - On a PC without one, nothing changes for applications.
 - Apps that need `NfcA`/`NfcB` objects, MIFARE, NDEF tags, foreground dispatch (until
   phase 3) or card emulation still find those unavailable.
@@ -379,7 +406,7 @@ is no command or Control Center page to edit it yet, and no WinRT `Kind == Nfc` 
    (`ClassifyReader` with a `ReaderPolicy` of markings, `ObserveReaders`, ISO-DEP and
    Calypso tags, T=0 APDU transport, exclusive and shared connections); `tests/native/nfc_reader_test.cc` (CI native shard);
    `tests/native/nfc_reader_probe.cc` (manual developer tool; `--reader-is-nfc` stands in
-   for the Control Center marking, `--shared` selects the shared mode).
+   for the user's marking, `--shared` selects the shared mode).
 2. **Implemented, not yet CI-verified.** Framework and unprotected runtime: `compat/devices/nfc/nfc_jni.cc` (natives
    `nativeReaders`, `nativeStart`, `nativeNextTag`, `nativeTransceive`, `nativePresent`,
    `nativeRelease`, `nativeCancel`, registered from `devices_jni.cc`'s
@@ -388,8 +415,8 @@ is no command or Control Center page to edit it yet, and no WinRT `Kind == Nfc` 
    (natives); `NfcAdapter`, `NfcManager`, `Tag`, `TagLostException`, `tech/TagTechnology`,
    `tech/BasicTagTechnology`, `tech/IsoDep`; `NfcFrameworkInitializer` moved to `app/java`;
    `PackageManagerService.addNfcFeatures` (feature `android.hardware.nfc` only, at start,
-   from the same classification and the stored markings); the Control Center's reader
-   marking and its read-only proposal from `ObserveReaders`; WinRT `Kind == Nfc`;
+   from the same classification and the stored markings); the user's marking (the
+   `nfc-readers` file; a Control Center page to write it is not done);
    `docs/system-features.md` (move the row to Reported), `docs/devices.md`;
    `tests/dex-services/gesher/services/NdefDataContractTest.java` hardware contracts
    updated (null adapter without a reader) and a new `NfcReaderModeContractTest` over a
@@ -465,7 +492,9 @@ bytes); the app's reader library then indexed the empty FCI and its worker threa
 (`ArrayIndexOutOfBoundsException`), which left the screen waiting even after the card was
 removed. The runtime now sends that GET RESPONSE itself after a SELECT answered with a bare
 `9000` and hands the app the FCI, as an ISO-DEP link does. The system server asks the desktop host for the
-reader count again for a few seconds when the host is not up yet; before that the count
+reader count again when the host is not up yet (only while the query's connection breaks,
+every 0.5 s, no new attempt after 3 s, since `PackageManagerService` waits for it at every
+start; the host's answer, "no reader" included, is final); before that the count
 sometimes failed at start and the app reported that the device has no NFC component.
 The broker refuses a session with `0x80040A09` while the app's window is not in the
 foreground; the log shows the app asking again about once a second while that lasts. Not
@@ -473,10 +502,14 @@ verified: other readers, other cards, other apps, and more than this one success
 
 ## Open questions for maintainers
 
-1. **Reader marking.** May the Control Center mark a reader as NFC on the user's
-   confirmation after a read-only observation of a contactless-card ATR, as proposed? May a
-   PC/SC Part 3 ATR (built only by contactless readers) mark it without asking? Key by
-   reader name or device instance ID? Should a maintainer list of known readers exist?
+1. **Reader marking.** *Decided (maintainer, 2026-12-16, CONTRIBUTING.md):* reporting
+   `android.hardware.nfc` and giving an app NFC access need the user's explicit approval
+   first, never a name match on the reader. The user's `+NAME` marking is that approval and
+   the only way a reader counts; no name, ATR or other observation marks a reader without
+   the user, and there is no maintainer list of readers counted automatically. A Control
+   Center page that proposes a marking from a read-only observation and writes it on the
+   user's confirmation would fit this decision but is not implemented. Still open: keying
+   by device instance ID rather than reader name.
 2. **Adapter presence.** This record rejects an adapter that exists only while a card is
    present and requires a stable classification. Agreed?
 3. **NfcA/NfcB.** Report `IsoDep` alone, or add `NfcA`/`NfcB` only for readers whose
@@ -495,7 +528,10 @@ verified: other readers, other cards, other apps, and more than this one success
    per-reader setting? Is per-APDU transaction atomicity enough, given that other clients
    may send commands between an app's APDUs? Should Gesher tell the user when another
    process holds a card exclusively?
-7. **Scope.** Is backing `IsoDep` with the PC's own contactless interface or a USB reader the
-   user attaches "the PC's real equivalent" of a phone's NFC, and is the user's reader
-   marking a description of real hardware that needs no listed adaptation? (This record
-   assumes yes for both.)
+7. **Scope.** *Decided (maintainer, 2026-12-16, CONTRIBUTING.md):* only a genuinely
+   contactless reader (the PC's own contactless interface, or a contactless USB reader the
+   user attaches) counts as the PC's equivalent of a phone's NFC; a contact-only smart-card
+   reader must not be reported as NFC. Gesher has no reliable signal that tells a
+   contact-only reader apart (see "Which readers are the PC's NFC readers"), so the user's
+   marking of a contactless reader is what counts it, and the documentation tells the user
+   not to mark a contact-only one.
