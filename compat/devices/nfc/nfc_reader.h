@@ -5,12 +5,13 @@
 // reader-mode logic between Android's NfcAdapter and a PC/SC Backend (pcsc.h).
 //
 // What this layer reports is what the PC's contactless reader reports:
-// - An NFC adapter exists only while Windows exposes a reader Gesher can justify
-//   as contactless (ClassifyReader): one the user (or a maintainer-decided
-//   list) marked as the PC's NFC reader, or one whose PC/SC name says it is
-//   contactless. A reader name can mislead (a laptop's NFC interface may be
-//   named "... Contacted SmartCard 0"), so names are a hint, never a veto, and
-//   a reader with neither a marking nor a contactless name is not counted.
+// - An NFC adapter exists only while Windows exposes a reader the user marked
+//   as the PC's contactless (NFC) reader (ClassifyReader). The marking is the
+//   user's explicit approval (maintainer decision, CONTRIBUTING.md): nothing
+//   counts a reader by itself, not its name (a laptop's NFC interface may be
+//   named "... Contacted SmartCard 0", and a contact reader may carry any
+//   name), and PC/SC has no reliable contactless attribute. A contact-only
+//   reader must not be marked.
 // - A tag is delivered only for a card whose ATR is one a contactless reader
 //   presents (ParseAtr): PC/SC Part 3's ISO/IEC 14443-4 ATR, or the T=0 ATR
 //   carrying Calypso startup information that readers present for Calypso
@@ -68,26 +69,28 @@ struct AtrInfo {
 AtrInfo ParseAtr(const std::vector<uint8_t>& atr);
 
 // Whether a PC/SC reader name says it is a contactless (PICC/NFC) interface:
-// the words "Contactless", "PICC", "NFC" or "CL", and not a "SAM" slot. A hint
-// only: absent words prove nothing (see ClassifyReader).
+// the words "Contactless", "PICC", "NFC" or "CL", and not a "SAM" slot. A
+// diagnostic hint for the user (Observation, nfc_reader_probe) only: it never
+// classifies a reader (see ClassifyReader).
 bool HasContactlessName(std::string_view name);
 
-// Explicit markings, by exact PC/SC reader name: what the user set in the
-// Control Center, or a maintainer-decided list. Markings win over names.
+// The user's markings, by exact PC/SC reader name (the nfc-readers file,
+// nfc_session.h's ParseReaderMarkings). Only a reader in `nfc` and not in
+// `not_nfc` is the PC's NFC reader.
 struct ReaderPolicy {
-  std::vector<std::string> nfc;      // these readers are the PC's NFC readers
-  std::vector<std::string> not_nfc;  // these readers are not, whatever their name
+  std::vector<std::string> nfc;      // the user marked these as the PC's contactless readers
+  std::vector<std::string> not_nfc;  // the user marked these as not NFC
 };
 
 enum class ReaderClass {
-  kNfc,      // justified as contactless: Gesher's NFC adapter
-  kUnknown,  // not justified (contact slot, or a contactless reader not yet known)
+  kNfc,      // marked by the user: Gesher's NFC adapter
+  kUnknown,  // not marked (a contact slot, or a contactless reader the user did not mark)
 };
 
 ReaderClass ClassifyReader(std::string_view name, const ReaderPolicy& policy);
 
 // What the Smart Card service reports for a reader without connecting to its
-// card: for Control Center and diagnostics to propose a marking, never to
+// card: for diagnostics that help the user decide on a marking, never to
 // create an adapter by itself (an adapter that exists only while a card lies
 // on the reader would tell isNfcEnabled the wrong answer before the card comes).
 struct Observation {
@@ -143,7 +146,9 @@ class TagReader {
   TagReader& operator=(const TagReader&) = delete;
 
   // The readers ClassifyReader counts as NFC now. Never connects to a card.
-  // kScardSuccess with an empty list means no reader is justified as NFC.
+  // kScardSuccess with an empty list means no reader is justified as NFC,
+  // including when the Smart Card service does not run (Windows stops it
+  // while the PC has no reader: SCARD_E_NO_SERVICE, SCARD_E_SERVICE_STOPPED).
   int32_t ContactlessReaders(std::vector<std::string>* readers);
 
   // Waits up to `timeout_ms` for a card that entered an NFC reader's field,
