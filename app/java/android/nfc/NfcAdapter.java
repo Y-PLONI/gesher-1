@@ -17,8 +17,8 @@ import android.util.Log;
  * NFC reader mode over the PC's contactless PC/SC reader
  * (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
  *
- * <p>An adapter exists only on a PC whose system server found a reader it counts as NFC
- * (marked by the user, or named contactless) when the device started: then
+ * <p>An adapter exists only on a PC whose system server found a reader the user marked as
+ * the PC's contactless reader (the {@code nfc-readers} file) when the device started: then
  * PackageManager reports {@code android.hardware.nfc}. Elsewhere
  * {@link #getDefaultAdapter(Context)} is null, Android's answer for a device without NFC.
  * Reader mode and foreground dispatch deliver ISO-DEP cards as {@code IsoDep} tags while
