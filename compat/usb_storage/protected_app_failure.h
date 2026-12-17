@@ -95,4 +95,13 @@ inline Start MayStart(size_t running, bool running_for_package) {
   return Start::kStart;
 }
 
+// The desktop user's installation directory as the session joins file names to
+// it (DIRECTORY\gesher-launch.exe): Inno Setup records InstallLocation with a
+// trailing separator, so trailing separators are dropped and the notice's
+// command line names its image with exactly one. A drive root (C:\) stays.
+inline std::wstring InstallationDirectory(std::wstring path) {
+  while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
+  return path;
+}
+
 }  // namespace gesher::usb_storage::app_failure
