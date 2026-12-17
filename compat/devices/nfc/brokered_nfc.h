@@ -86,4 +86,16 @@ int32_t QueryBrokeredReaderCount(HANDLE pipe, uint32_t* count);
 // The host side of that query.
 void ServeBrokeredReaderCount(HANDLE pipe, Backend& backend, const ReaderPolicy& readers);
 
+// The system server asks while PackageManagerService starts, so every start
+// waits for the answer. QueryBrokeredReaderCount over a connection `open`
+// makes, asked again only while the connection itself is lost (kBrokerLost:
+// binderd or the desktop-user host is not up yet), every kReaderCountRetryMs
+// and with no new attempt after `budget_ms`. The host's own answer is final,
+// including no reader (the Smart Card service not running, as on a PC
+// without one, is counted as none there).
+inline constexpr uint32_t kReaderCountRetryMs = 500;
+inline constexpr uint32_t kReaderCountBudgetMs = 3000;
+int32_t CountBrokeredReaders(const std::function<HANDLE()>& open, uint32_t budget_ms,
+                             uint32_t* count);
+
 }  // namespace gesher::devices::nfc
