@@ -3136,7 +3136,7 @@ DWORD Session::DesktopInstallation(std::wstring* installed) try {
     PWSTR local = nullptr;
     const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, desktop_token_.get(), &local);
     if (FAILED(hr)) return HRESULT_CODE(hr);
-    *installed = std::wstring(local) + L"\Programs\Gesher"; CoTaskMemFree(local);
+    *installed = std::wstring(local) + L"\\Programs\\Gesher"; CoTaskMemFree(local);
   }
   // Inno Setup records InstallLocation with a trailing separator, and every
   // caller appends its own before a file name: drop it, so the path has one.
