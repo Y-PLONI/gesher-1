@@ -30,13 +30,9 @@ target_sources(framework_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_win.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_recognition_jni.cc
   ${CMAKE_SOURCE_DIR}/compat/devices/speech_recognition_win.cc
-  ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc
-  # NFC reader mode (docs/decisions/0099-nfc-reader-mode-over-pcsc.md).
-  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/brokered_nfc.cc
-  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_jni.cc
-  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_reader.cc
-  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/nfc_session.cc
-  ${CMAKE_SOURCE_DIR}/compat/devices/nfc/pcsc_win.cc)
+  ${CMAKE_SOURCE_DIR}/compat/devices/share_jni.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/share_win.cc
+  ${CMAKE_SOURCE_DIR}/compat/devices/winrt.cc)
 target_include_directories(framework_runtime PRIVATE ${CMAKE_SOURCE_DIR}/compat/devices
   ${CMAKE_SOURCE_DIR}/compat/bionic/include  # gesher/rgba_buffers.h
   ${AOSP_DIR}/frameworks/native/include)  # android/sensor.h
