@@ -188,6 +188,7 @@ public static class GesherWebViewRestart {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process, int kind, IntPtr buffer, int length, out int returned);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr buffer, int length, out int needed);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool IsTokenRestricted(IntPtr token);
@@ -272,10 +273,38 @@ public static class GesherWebViewRestart {
         var image = new StringBuilder(32768); uint size = (uint)image.Capacity;
         return QueryFullProcessImageNameW(process, 0, image, ref size) ? image.ToString() : "";
     }
+    // The authority creates the processes it starts, the app and its desktop notice alike,
+    // with a SYSTEM-only DACL (AuthorityLaunch's object policy): a plain open is denied, so
+    // the observer retries with SeDebugPrivilege, enabled around that one open only.
+    // Zero when the process is gone or still cannot be opened.
+    static IntPtr OpenObserved(uint access, int pid) {
+        IntPtr process = OpenProcess(access, false, pid);
+        if (process != IntPtr.Zero || Marshal.GetLastWin32Error() != 5) return process;
+        using (new DebugScope()) return OpenProcess(access, false, pid);
+    }
     public static string ImagePath(int pid) {
-        IntPtr process = OpenProcess(0x1000, false, pid);
+        IntPtr process = OpenObserved(0x1000, pid);
         if (process == IntPtr.Zero) return "";
         try { return HandleImage(process); } finally { CloseHandle(process); }
+    }
+    // The process's own command line (ProcessCommandLineInformation), read through the same
+    // observed open rather than through WMI, whose provider is not this gate's debug-enabled
+    // token. "" when the process is gone or cannot be read.
+    public static string CommandLine(int pid) {
+        IntPtr process = OpenObserved(0x1000, pid);
+        if (process == IntPtr.Zero) return "";
+        try {
+            int needed;
+            NtQueryInformationProcess(process, 60, IntPtr.Zero, 0, out needed);
+            if (needed <= 0 || needed > (1 << 20)) return "";
+            IntPtr buffer = Marshal.AllocHGlobal(needed);
+            try {
+                if (NtQueryInformationProcess(process, 60, buffer, needed, out needed) != 0) return "";
+                int bytes = (ushort)Marshal.ReadInt16(buffer);
+                IntPtr text = Marshal.ReadIntPtr(buffer, IntPtr.Size);
+                return bytes == 0 || text == IntPtr.Zero ? "" : Marshal.PtrToStringUni(text, bytes / 2);
+            } finally { Marshal.FreeHGlobal(buffer); }
+        } finally { CloseHandle(process); }
     }
     public static string LongPath(string path) {
         var result = new StringBuilder(32768);
@@ -285,7 +314,7 @@ public static class GesherWebViewRestart {
     // Only an exact, already verified process of this gate (a stuck notice): its identity is
     // re-checked against the creation time retained when it was verified.
     public static bool TerminateExact(int pid, long created) {
-        IntPtr process = OpenProcess(0x101001, false, pid);
+        IntPtr process = OpenObserved(0x101001, pid);
         if (process == IntPtr.Zero) return false;
         try {
             long birth, exited, kernel, user;
@@ -661,7 +690,13 @@ function Wait-Notice([string] $Label, [int] $Seconds, [hashtable] $Pids = @{}) {
         }
         Start-Sleep -Milliseconds 100
     }
-    Fail "$Label`: no desktop notice for $package appeared $(Get-WaitLimit $wait) of the app's end (the authority's Reap -> CreateDesktop launch)$(Format-Pids $Pids)"
+    # The authority records why it could not start the notice (a static phase and Win32
+    # status, runtime.app-failure-notice) in the realm's own startup record, not the app's log.
+    $record = Join-Path (Join-Path $customRealm 'logs') 'protected-startup.log'
+    $recorded = if (Test-Path -LiteralPath $record -PathType Leaf) {
+        "`nthe realm's startup record ($record, last written $((Get-Item -LiteralPath $record).LastWriteTimeUtc.ToString('o'))):`n" + ((Get-Content -LiteralPath $record -Tail 5 -ErrorAction SilentlyContinue) -join "`n")
+    } else { "`nno startup record in the realm ($record)" }
+    Fail "$Label`: no desktop notice for $package appeared $(Get-WaitLimit $wait) of the app's end (the authority's Reap -> CreateDesktop launch)$(Format-Pids $Pids)$recorded"
 }
 function Find-Control($Notice, [int] $Id) { @($Notice.Controls | Where-Object { $_.Id -eq $Id }) | Select-Object -First 1 }
 
@@ -674,14 +709,17 @@ function Confirm-AuthorityNotice($Failure, $Notice) {
     $noticePid = $Notice.Window.Pid
     $info = Get-CimInstance Win32_Process -Filter "ProcessId=$noticePid" -OperationTimeoutSec $cimSeconds
     if (-not $info) { Fail "$label`: the notice process $noticePid is gone" }
-    $command = "$($info.CommandLine)"
+    # The authority's notice is SYSTEM-only: read its command line through the observed open.
+    $command = [GesherWebViewRestart]::CommandLine($noticePid)
+    if (-not $command) { $command = "$($info.CommandLine)" }
     if ($command -notmatch '^"?([^"]+?)"?\s+--app-crash\s+(\S+)\s+(\S+)\s*$' -or
         [GesherWebViewRestart]::LongPath($Matches[1]) -ine $launchImage -or $Matches[2] -cne $package -or $Matches[3] -cne 'webview-restart') {
         Fail "$label`: the notice's command line is not the authority's fixed '--app-crash $package webview-restart': $command"
     }
     $others = @(Get-CimInstance Win32_Process -Filter "Name = 'gesher-launch.exe'" -OperationTimeoutSec $cimSeconds |
-        Where-Object { "$($_.CommandLine)" -match '--app-crash' -and "$($_.CommandLine)" -match [regex]::Escape($package) })
-    if ($others.Count -ne 1) { Fail "$label`: expected exactly the authority's notice, found: $(($others | ForEach-Object { $_.CommandLine }) -join ' | ')" }
+        ForEach-Object { $line = [GesherWebViewRestart]::CommandLine([int]$_.ProcessId); if ($line) { $line } else { "$($_.CommandLine)" } } |
+        Where-Object { $_ -match '--app-crash' -and $_ -match [regex]::Escape($package) })
+    if ($others.Count -ne 1) { Fail "$label`: expected exactly the authority's notice, found: $($others -join ' | ')" }
     if ([int]$info.ParentProcessId -ne $authority.ProcessId) {
         Fail "$label`: the notice's parent is process $($info.ParentProcessId), not the authority service $($authority.ProcessId)"
     }
@@ -831,8 +869,9 @@ function Invoke-RestartCase {
     $match = $null
     while ($true) {
         foreach ($child in @($script:Watch.Descendants($notice.Pid, $notice.Created) | Where-Object { $_.Name -ieq 'gesher-app.exe' -and $_.Parent -eq $notice.Pid })) {
-            $info = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.Pid)" -OperationTimeoutSec $cimSeconds -ErrorAction SilentlyContinue
-            if ($info -and "$($info.CommandLine)" -and -not $commandLines.Contains("$($info.CommandLine)")) { $commandLines.Add("$($info.CommandLine)") }
+            $line = [GesherWebViewRestart]::CommandLine($child.Pid)
+            if (-not $line) { $line = "$((Get-CimInstance Win32_Process -Filter "ProcessId=$($child.Pid)" -OperationTimeoutSec $cimSeconds -ErrorAction SilentlyContinue).CommandLine)" }
+            if ($line -and -not $commandLines.Contains($line)) { $commandLines.Add($line) }
         }
         $text = Get-LogSince $mark
         $match = [regex]::Match($text, $pattern)
