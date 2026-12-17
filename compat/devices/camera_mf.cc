@@ -846,6 +846,77 @@ bool TransientProbeFailure(HRESULT error) {
          error == MF_E_HW_MFT_FAILED_START_STREAMING || error == MF_E_NOT_AVAILABLE;
 }
 
+// What the process that was refused looks like to Windows (no device paths, no names of
+// people): its token, the job it runs in, and the window station and desktop. Written
+// only where the camera's activation is answered with E_ACCESSDENIED, to tell which of
+// them Frame Server objects to.
+std::string AccessDeniedContext() {
+  char text[1024];
+  int n = 0;
+#define GESHER_DENIED_ADD(...) (n += snprintf(text + n, sizeof(text) - static_cast<size_t>(n), __VA_ARGS__))
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    return "; denied context: no token (" + std::to_string(GetLastError()) + ")";
+  }
+  auto dword = [&](TOKEN_INFORMATION_CLASS cls) -> long long {
+    DWORD value = 0, got = 0;
+    return GetTokenInformation(token, cls, &value, sizeof(value), &got) ? static_cast<long long>(value) : -1;
+  };
+  GESHER_DENIED_ADD("; denied context: elevation type %lld elevated %lld session %lld restricted %d appcontainer %lld",
+      dword(TokenElevationType), dword(TokenElevation), dword(TokenSessionId),
+      IsTokenRestricted(token) ? 1 : 0, dword(TokenIsAppContainer));
+  TOKEN_STATISTICS stats{};
+  DWORD got = 0;
+  if (GetTokenInformation(token, TokenStatistics, &stats, sizeof(stats), &got)) {
+    GESHER_DENIED_ADD(" type %d logon %lx:%lx", static_cast<int>(stats.TokenType),
+        static_cast<unsigned long>(stats.AuthenticationId.HighPart),
+        static_cast<unsigned long>(stats.AuthenticationId.LowPart));
+  }
+  BYTE label[128]{};
+  if (GetTokenInformation(token, TokenIntegrityLevel, label, sizeof(label), &got)) {
+    PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(label)->Label.Sid;
+    GESHER_DENIED_ADD(" integrity %lx", static_cast<unsigned long>(
+        *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1)));
+  }
+  DWORD privileges = 0;
+  if (!GetTokenInformation(token, TokenPrivileges, nullptr, 0, &privileges) && privileges) {
+    std::vector<BYTE> buffer(privileges);
+    if (GetTokenInformation(token, TokenPrivileges, buffer.data(), privileges, &got)) {
+      GESHER_DENIED_ADD(" privileges %lu", static_cast<unsigned long>(
+          reinterpret_cast<TOKEN_PRIVILEGES*>(buffer.data())->PrivilegeCount));
+    }
+  }
+  CloseHandle(token);
+  BOOL in_job = FALSE;
+  if (IsProcessInJob(GetCurrentProcess(), nullptr, &in_job) && in_job) {
+    JOBOBJECT_BASIC_UI_RESTRICTIONS ui{};
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    const bool have_ui = QueryInformationJobObject(nullptr, JobObjectBasicUIRestrictions, &ui, sizeof(ui), nullptr);
+    const bool have_limits = QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr);
+    GESHER_DENIED_ADD(" job ui %lx limits %lx", have_ui ? static_cast<unsigned long>(ui.UIRestrictionsClass) : 0xffffffffUL,
+        have_limits ? static_cast<unsigned long>(limits.BasicLimitInformation.LimitFlags) : 0xffffffffUL);
+  } else {
+    GESHER_DENIED_ADD(" job none");
+  }
+  auto object_name = [](HANDLE object, char* out, size_t size) {
+    WCHAR wide[64]{};
+    DWORD needed = 0;
+    out[0] = 0;
+    if (!object || !GetUserObjectInformationW(object, UOI_NAME, wide, sizeof(wide), &needed)) return;
+    size_t i = 0;
+    for (; wide[i] && i + 1 < size; ++i) out[i] = wide[i] < 128 ? static_cast<char>(wide[i]) : '?';
+    out[i] = 0;
+  };
+  char station[64], desktop[64];
+  object_name(GetProcessWindowStation(), station, sizeof(station));
+  object_name(GetThreadDesktop(GetCurrentThreadId()), desktop, sizeof(desktop));
+  GESHER_DENIED_ADD(" station %s desktop %s", station, desktop);
+  DWORD process_session = 0;
+  if (ProcessIdToSessionId(GetCurrentProcessId(), &process_session)) GESHER_DENIED_ADD(" process session %lu", process_session);
+#undef GESHER_DENIED_ADD
+  return text;
+}
+
 std::vector<Device> FindDevices(std::string* status, bool include_test, bool* retry = nullptr) {
   std::vector<Device> list;
   IMFActivate** devices = nullptr;
@@ -890,7 +961,10 @@ std::vector<Device> FindDevices(std::string* status, bool include_test, bool* re
         if (status->size() < 1024) {
           *status += "; device " + std::to_string(i) + " ";
           if (d.id.empty()) *status += "missing id";
-          else if (FAILED(probe)) *status += std::string(stage) + " " + Hr(probe);
+          else if (FAILED(probe)) {
+            *status += std::string(stage) + " " + Hr(probe);
+            if (probe == E_ACCESSDENIED) *status += AccessDeniedContext();
+          }
           else *status += "no supported sizes";
         }
         // Re-enumeration probes every device. Only do so if all of the
