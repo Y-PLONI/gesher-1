@@ -42,7 +42,10 @@ function Get-PortableTransferInventory {
     $retiredLeaf = $null
     $directories = [Collections.Generic.List[string]]::new()
     foreach ($parent in $parents) {
-        $entries = @(Get-ChildItem -LiteralPath (Join-Path $DataDirectory $parent) -Force -ErrorAction Stop)
+        # The device's own bundled apps (camera, TTS, STT, widget host) are installed by the system
+        # server and keep data of their own; they are not part of the profile this guards.
+        $entries = @(Get-ChildItem -LiteralPath (Join-Path $DataDirectory $parent) -Force -ErrorAction Stop |
+            Where-Object { @('com.gesher.camera', 'com.gesher.tts', 'com.gesher.stt', 'com.gesher.widgets') -cnotcontains $_.Name })
         foreach ($entry in $entries) { & $requireDirectory $entry }
         if (-not $AfterIsolationTransition -and $parent -ceq 'user_de/0' -and $entries.Count -eq 0) { continue }
         $live = @($entries | Where-Object { $_.Name -ceq $package })
