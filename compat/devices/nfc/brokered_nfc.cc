@@ -451,6 +451,17 @@ int32_t QueryBrokeredReaderCount(HANDLE pipe, uint32_t* count) {
   return status;
 }
 
+int32_t CountBrokeredReaders(const std::function<HANDLE()>& open, uint32_t budget_ms,
+                             uint32_t* count) {
+  const ULONGLONG deadline = GetTickCount64() + budget_ms;
+  int32_t status = QueryBrokeredReaderCount(open(), count);
+  while (status == kBrokerLost && GetTickCount64() + kReaderCountRetryMs < deadline) {
+    Sleep(kReaderCountRetryMs);
+    status = QueryBrokeredReaderCount(open(), count);
+  }
+  return status;
+}
+
 void ServeBrokeredReaderCount(HANDLE pipe, Backend& backend, const ReaderPolicy& readers) {
   if (!Nonblocking(pipe)) return;
   std::vector<std::string> names;
