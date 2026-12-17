@@ -49,6 +49,28 @@ ReaderPolicy ParseReaderMarkings(std::string_view text) {
   return policy;
 }
 
+bool MarksNoNfcReader(std::string_view markings) {
+  if (!ParseReaderMarkings(markings).nfc.empty()) return false;
+  std::string text;
+  text.reserve(markings.size());
+  for (size_t i = 0; i < markings.size(); ++i) {
+    if (markings[i] == '\r') continue;
+    if (markings.compare(i, 3, "\xEF\xBB\xBF") == 0) {
+      i += 2;
+      continue;
+    }
+    text.push_back(markings[i]);
+  }
+  std::string_view rest = text;
+  while (!rest.empty()) {
+    const size_t end = rest.find_first_of("\n|");
+    const std::string_view entry = Trim(rest.substr(0, end));
+    if (entry.size() >= 2 && entry[0] == '+') return false;
+    rest.remove_prefix(end == std::string_view::npos ? rest.size() : end + 1);
+  }
+  return true;
+}
+
 DirectSession::DirectSession(Backend& backend, ReaderPolicy policy, uint32_t flags,
                              uint32_t exclusive_wait_ms)
     : reader_(backend, std::move(policy), Share::kExclusive, /*shared_fallback=*/true,
