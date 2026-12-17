@@ -1274,7 +1274,7 @@ public final class PackageManagerService extends IPackageManager.Default {
      * ({@link #addSensorFeatures}). Telephony (docs/telephony.md) is there only when
      * Windows reports a cellular (WWAN) modem at boot: telephony, subscription, radio
      * access and data, plus GSM for a 3GPP modem; never calling or messaging. FEATURE_NFC
-     * is there when a reader Gesher counts as the PC's NFC reader is present
+     * is there when a reader the user marked as the PC's NFC reader is present
      * ({@link #addNfcFeatures}). Bluetooth
      * (docs/bluetooth.md) is there when the host has a radio: FEATURE_BLUETOOTH with an
      * adapter, FEATURE_BLUETOOTH_LE when Windows reports LE support (apps such as
@@ -1749,9 +1749,11 @@ public final class PackageManagerService extends IPackageManager.Default {
     }
 
     /**
-     * FEATURE_NFC while a reader counted as the PC's NFC reader is present when the system
-     * server starts: one the user marked ({@code gesher-app nfc-readers}) or one whose PC/SC
-     * name says it is contactless (docs/decisions/0099-nfc-reader-mode-over-pcsc.md). The
+     * FEATURE_NFC while a reader the user marked as the PC's contactless reader is present
+     * when the system server starts: a "+NAME" line in the {@code nfc-readers} file in the
+     * desktop Gesher directory (docs/devices.md, "NFC reader mode"). The marking is the
+     * user's explicit approval; no reader name or other signal counts a reader by itself
+     * (docs/decisions/0099-nfc-reader-mode-over-pcsc.md, CONTRIBUTING.md). The
      * private system server learns the count from the desktop-user host ({@link
      * WindowsNfc#readerCount}). None when it cannot be known ({@code readers} -1). Reader
      * mode is the only NFC operation: no card emulation (FEATURE_NFC_HOST_CARD_EMULATION)
