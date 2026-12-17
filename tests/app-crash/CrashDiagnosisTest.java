@@ -129,8 +129,10 @@ public final class CrashDiagnosisTest {
 
         // An app of the protected device: its process only asks the device's authority
         // (no arguments cross: the native boundary takes none) and starts no notice of
-        // its own; the authority shows it after this process has ended. The report still
-        // goes to the device's logs. Other kinds never ask the authority.
+        // its own; the authority shows it after this process has ended. It writes no
+        // report file of its own (the device's logs directory is the authority's; the
+        // failure reached the app's device log on standard error). Other kinds never ask
+        // the authority.
         int reportsBefore = Zygote.webViewReports;
         AppCrash.report(npe);
         check(Zygote.webViewReports == reportsBefore);
@@ -142,7 +144,7 @@ public final class CrashDiagnosisTest {
         AppCrash.report(browser);
         check(Zygote.webViewReports == reportsBefore + 1);
         check(Zygote.command == null && Zygote.startTimePid == 0);
-        check(deviceReport.length() > reportBytes);
+        check(deviceReport.length() == reportBytes);
         // Hidden/headless: not asked.
         WindowSession.shown = false;
         AppCrash.report(browser);
