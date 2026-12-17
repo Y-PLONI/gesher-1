@@ -4,7 +4,9 @@ Status: proposed, 2026-12-14; revised the same day after a test on real hardware
 that reader names mislead and that transit cards present a T=0 ATR; revised 2026-12-15 with
 phases 2 and 3 implemented and, on one laptop with a Calypso transit card and its app, run
 end to end (see "Verification"); revised 2026-12-16 with the maintainer's decision on open
-questions 1 and 7 (only the user's explicit marking counts a reader as NFC). Phase 1 (the
+questions 1 and 7 (only the user's explicit marking counts a reader as NFC); revised
+2026-12-17 with the Control Center's offer and Settings > Device section that write the
+marking on the user's choice (see "Marking a reader in the Control Center"). Phase 1 (the
 PC/SC layer) is in `compat/devices/nfc/`; phase 2 (framework classes, the unprotected
 runtime, foreground dispatch) and phase 3 (the protected-runtime broker) are linked into the
 runtime. Open questions 2 to 6 below still need a maintainer decision; where the
@@ -74,8 +76,10 @@ contactless reader (`ClassifyReader`). The marking, by exact PC/SC reader name, 
 approval: a `+NAME` line in the `nfc-readers` file in the desktop Gesher directory, which
 the user writes (docs/devices.md). A `-NAME` line marks a reader as not NFC and wins over a
 `+NAME` line for the same reader. Like choosing a real camera or describing its mounting,
-the user describes real hardware, and the user must mark only a contactless reader. No
-command or Control Center page writes the file yet.
+the user describes real hardware, and the user must mark only a contactless reader. The
+user writes the file by hand or through the Control Center, which writes a line only for
+the button the user chose (see "Marking a reader in the Control Center"); no command writes
+it.
 
 Nothing else counts a reader, because nothing else Gesher can read is reliable:
 
@@ -95,10 +99,60 @@ Nothing else counts a reader, because nothing else Gesher can read is reliable:
 
 So Gesher has no reliable signal that refuses a contact-only reader the user marked, and
 does not invent one: the user's marking of a contactless reader is the approval, and the
-documentation says that a contact-only reader must not be marked. A future proposal in the
-Control Center may use a read-only observation (`ObserveReaders`: `SCardGetStatusChange`,
-no connection), for example of a contactless-card ATR, to suggest a marking, but only the
-user's confirmation marks the reader.
+documentation says that a contact-only reader must not be marked. The Control Center uses
+a read-only observation (`SCardListReaders` and `SCardGetStatusChange`, no connection) to
+suggest a marking, but only the user's confirmation marks the reader.
+
+### Marking a reader in the Control Center
+
+*Implemented 2026-12-17 (maintainer request in PR #882).* The Control Center
+(`tools/package/gesher-panel-nfc.ps1`) never marks a reader by itself:
+
+- **Observation.** It lists the PC/SC readers and, for a card already in a reader, the ATR
+  the Smart Card service reports in the reader's state (`Gesher.PanelSmartCardReaders` in
+  `gesher-panel-native.ps1`: `SCardListReaders`, then `SCardGetStatusChange` with
+  `SCARD_STATE_UNAWARE` and no wait). It never connects to a card, powers it or sends it
+  anything. A stopped Smart Card service or no reader is no reader.
+- **The hint.** A reader looks contactless when its name has the words `HasContactlessName`
+  looks for, or the card on it has a PC/SC Part 3 ATR (`3B 8n 80 01`, n historical bytes,
+  TCK), which only contactless readers build. A Calypso-form ATR is not a hint (contact
+  slots present it too). The hint only chooses what to offer and is shown as a guess.
+- **The offer.** Once per Control Center start, two seconds after the window appears and
+  only while the window is active with no other dialog, file picker or App info open (else
+  it tries again every two seconds), the first reader Windows lists that the
+  `nfc-readers` file does not mention (neither `+` nor `-`) and that looks contactless is
+  offered in a dialog: the reader's name, that the hint is only a guess, what NFC is used
+  for, and that only a contactless reader may be marked, never a contact reader into which a
+  chip or ID card is inserted. "Use as NFC reader" writes `+NAME`; "Not NFC" writes `-NAME`,
+  so the reader is not offered again; "Not now" (the default button, also Escape) writes
+  nothing, and the reader may be offered at the next start. A reader is offered only when
+  "Not NFC" could be saved. A marking saved from the offer refreshes Settings > Device if it
+  is open.
+- **Changing it later.** Settings > Device lists the readers with the marking that counts for
+  each ("The PC's NFC reader", "Not NFC", "Not marked") and a Change button that opens the
+  same dialog, with the current marking. A file that cannot be read reliably (over 4096 bytes,
+  counting each character past U+FFFF as 6 bytes since the Java route hands the markings to
+  `ParseReaderMarkings` as JNI's modified UTF-8, whose 4096-byte cut is the strictest of the
+  routes; not UTF-8; a control character other than a line end; a link or folder; or a file
+  that could not be opened) may be read differently by different parts of Gesher, so the
+  readers show "Unknown", Change is off, and nothing is
+  offered or written.
+- **Writing.** Only that reader's entries change: each `+NAME`/`-NAME` entry for it (also
+  between `|` on a shared line) is removed and one line takes the place of the first (what
+  shared its line stays before or after it, as it was), or is added at the end. Every other
+  line, comment and entry, their order, the line ends and a byte order mark stay; the new line
+  ends as the file does (CRLF when it has one) and no CR or LF is left alone. Names are
+  compared exactly, as `ClassifyReader` does. The panel refuses rather than cuts: a name an
+  entry cannot carry exactly in both runtimes (`|`, a control character, trailing spaces or
+  tabs, a character past U+FFFF or a lone surrogate, since `nfc_jni.cc` takes the markings as
+  JNI's modified UTF-8 and `pcsc_win.cc` the names as UTF-8), a file that cannot be read
+  reliably, a result past 4096 bytes (counted as above) or 16 entries, or a result in which
+  any other reader's marking, as `ParseReaderMarkings` counts the first 16 entries, would
+  change (removing a reader's extra entries moves later entries into the counted ones). It
+  writes a sibling and moves it into place, reads the file back, and reports the marking only
+  when the file now marks the reader as chosen; otherwise it says that the marking was not
+  saved and why.
+- **Effect.** As for a hand-written marking, at the device's next start.
 
 A reader without a marking is not classified, whatever its name or the card on it, and
 Android apps see no adapter (`null`, no `android.hardware.nfc`). Gesher does not guess.
@@ -330,9 +384,9 @@ while such an app runs is noticed only when its session finds no reader.
 `getTimeout` (0 until set) and imposes no limit: PC/SC has no portable bound for one
 exchange, and the reader applies the card's own frame waiting time. The marking is the
 `nfc-readers` file in the desktop Gesher directory ("+NAME" / "-NAME" lines, exact PC/SC
-names, at most 16 entries and 4 KiB), which the user writes, passed by gesher-app as
-`GESHER_NFC_READERS`; there is no command or Control Center page to edit it yet. Only the
-marking counts a reader (see "Which readers are the PC's NFC readers").
+names, at most 16 entries and 4 KiB), which the user writes by hand or through the
+Control Center ("Marking a reader in the Control Center"), passed by gesher-app as
+`GESHER_NFC_READERS`. Only the marking counts a reader (see "Which readers are the PC's NFC readers").
 
 ### Permissions, consent and lifecycle
 
@@ -416,7 +470,9 @@ marking counts a reader (see "Which readers are the PC's NFC readers").
    `tech/BasicTagTechnology`, `tech/IsoDep`; `NfcFrameworkInitializer` moved to `app/java`;
    `PackageManagerService.addNfcFeatures` (feature `android.hardware.nfc` only, at start,
    from the same classification and the stored markings); the user's marking (the
-   `nfc-readers` file; a Control Center page to write it is not done);
+   `nfc-readers` file, written by hand or by the Control Center's offer and Settings >
+   Device section on the user's choice: `gesher-panel-nfc.ps1`,
+   `tests/windows/shell/NfcReaderMarkingChecks.ps1`);
    `docs/system-features.md` (move the row to Reported), `docs/devices.md`;
    `tests/dex-services/gesher/services/NdefDataContractTest.java` hardware contracts
    updated (null adapter without a reader) and a new `NfcReaderModeContractTest` over a
@@ -500,16 +556,22 @@ The broker refuses a session with `0x80040A09` while the app's window is not in 
 foreground; the log shows the app asking again about once a second while that lasts. Not
 verified: other readers, other cards, other apps, and more than this one successful read.
 
+The Control Center's marking (2026-12-17): `tests/windows/shell/NfcReaderMarkingChecks.ps1`
+(run by `CameraImagePickerChecks.ps1` in the Windows PowerShell 5.1 CI step) runs the
+production reading, editing, writing and offer logic against a temporary file with the reader
+list and the dialogs as stand-ins. Not yet verified on a PC with a reader: the PC/SC
+observation, the dialog and the Settings > Device section.
+
 ## Open questions for maintainers
 
 1. **Reader marking.** *Decided (maintainer, 2026-12-16, CONTRIBUTING.md):* reporting
    `android.hardware.nfc` and giving an app NFC access need the user's explicit approval
    first, never a name match on the reader. The user's `+NAME` marking is that approval and
    the only way a reader counts; no name, ATR or other observation marks a reader without
-   the user, and there is no maintainer list of readers counted automatically. A Control
-   Center page that proposes a marking from a read-only observation and writes it on the
-   user's confirmation would fit this decision but is not implemented. Still open: keying
-   by device instance ID rather than reader name.
+   the user, and there is no maintainer list of readers counted automatically. The Control
+   Center proposes a marking from a read-only observation and writes it only on the user's
+   choice (maintainer request, 2026-12-17; "Marking a reader in the Control Center"). Still
+   open: keying by device instance ID rather than reader name.
 2. **Adapter presence.** This record rejects an adapter that exists only while a card is
    present and requires a stable classification. Agreed?
 3. **NfcA/NfcB.** Report `IsoDep` alone, or add `NfcA`/`NfcB` only for readers whose
