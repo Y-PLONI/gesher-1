@@ -29,7 +29,8 @@ namespace {
 
 constexpr wchar_t kMicrogEnv[] = L"GESHER_MICROG_SPOOF";
 constexpr wchar_t kCameraRearEnv[] = L"GESHER_CAMERA_REAR_ID";
-// The user's NFC reader markings, from the nfc-readers setting
+// The user's NFC reader markings, from the nfc-readers file in the desktop
+// Gesher directory, which the user writes by hand
 // (docs/decisions/0099-nfc-reader-mode-over-pcsc.md, compat/devices/nfc/nfc_session.h).
 constexpr wchar_t kNfcReadersEnv[] = L"GESHER_NFC_READERS";
 constexpr wchar_t kLaunchErrorEnv[] = L"GESHER_LAUNCH_ERROR_FILE";
