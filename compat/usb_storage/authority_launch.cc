@@ -1268,6 +1268,37 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
         (!IsWellKnownSid(supplied.Integrity(), WinMediumLabelSid) &&
          !IsWellKnownSid(supplied.Integrity(), WinHighLabelSid))) return ERROR_ACCESS_DENIED;
   }
+  // For an administrator, WTS returns the elevated half of a split token, which lives in
+  // its own (linked) logon session, not the one Explorer and the user's apps run in.
+  // Windows' camera path (Media Foundation, Frame Server) answers E_ACCESSDENIED to a
+  // process of the other logon session before it reaches the service (observed: the
+  // helper's camera reader failed with 0x80070005 where an ordinary process of the user
+  // succeeds). The helper is derived from the filtered half instead, as an ordinary app
+  // of the user gets it; that is the less privileged token, and the account was verified
+  // above on the original.
+  Handle filtered;
+  bool filtered_half = false;
+  if (desktop_mode) {
+    stage("desktop.filtered-half");
+    TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
+    DWORD bytes = 0;
+    if (!GetTokenInformation(desktop_token, TokenElevationType, &type, sizeof(type), &bytes)) {
+      return GetLastError();
+    }
+    if (type == TokenElevationTypeFull) {
+      TOKEN_LINKED_TOKEN linked{};
+      if (!GetTokenInformation(desktop_token, TokenLinkedToken, &linked, sizeof(linked), &bytes)) {
+        return GetLastError();
+      }
+      const Handle linked_owner(linked.LinkedToken);
+      HANDLE primary = nullptr;
+      if (!DuplicateTokenEx(linked.LinkedToken, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
+                            TokenPrimary, &primary)) return GetLastError();
+      filtered.reset(primary);
+      desktop_token = filtered.get();
+      filtered_half = true;
+    }
+  }
   HANDLE restricted = nullptr;
   stage("launch.restricted-token");
   const DWORD restrictions = DISABLE_MAX_PRIVILEGE | (desktop_mode ? LUA_TOKEN : 0);
@@ -1313,9 +1344,12 @@ DWORD AuthorityLaunch::CreateImpl(HANDLE desktop_token, const AuthorityLaunchSpe
     HANDLE actual_raw = nullptr;
     if (!WTSQueryUserToken(spec.desktop_session, &actual_raw)) return GetLastError();
     Handle actual(actual_raw); Identity identity;
+    // With the filtered half the logon session differs from the elevated token WTS returns
+    // by design; the account and the terminal session were verified above and here.
     if (!identity.Read(actual_raw) || !identity.MatchesAccount(spec) || identity.contained || identity.ui_access ||
-        identity.stats.AuthenticationId.LowPart != desktop.stats.AuthenticationId.LowPart ||
-        identity.stats.AuthenticationId.HighPart != desktop.stats.AuthenticationId.HighPart)
+        (!filtered_half &&
+         (identity.stats.AuthenticationId.LowPart != desktop.stats.AuthenticationId.LowPart ||
+          identity.stats.AuthenticationId.HighPart != desktop.stats.AuthenticationId.HighPart)))
       return ERROR_ACCESS_DENIED;
   }
 

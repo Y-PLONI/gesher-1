@@ -236,11 +236,13 @@ HRESULT NewReaderFor(IMFMediaSource** source, IMFSourceReader** reader,
 
 // A source reader over a device's media source.
 HRESULT NewReader(IMFActivate* device, IMFMediaSource** source, IMFSourceReader** reader,
-                  IMFSourceReaderCallback* callback = nullptr) {
+                  IMFSourceReaderCallback* callback = nullptr, const char** stage = nullptr) {
   *source = nullptr;
   *reader = nullptr;
+  if (stage) *stage = "activate";
   HRESULT hr = device->ActivateObject(__uuidof(IMFMediaSource), reinterpret_cast<void**>(source));
   if (FAILED(hr)) return hr;
+  if (stage) *stage = "reader";
   return NewReaderFor(source, reader, callback);
 }
 
@@ -872,8 +874,8 @@ std::vector<Device> FindDevices(std::string* status, bool include_test, bool* re
       }
       IMFMediaSource* source = nullptr;
       IMFSourceReader* reader = nullptr;
-      HRESULT probe = NewReader(devices[i], &source, &reader);
-      const char* stage = "reader";
+      const char* stage = "activate";
+      HRESULT probe = NewReader(devices[i], &source, &reader, nullptr, &stage);
       if (SUCCEEDED(probe)) {
         stage = "native type";
         SetModes(&d, reader, &probe);
