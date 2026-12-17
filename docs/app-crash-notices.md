@@ -61,8 +61,11 @@ separate service identity, or, when the operator approved it, unisolated under
 the desktop user's account started by the device's authority
 (`AuthorityLaunch::CreateDesktop`, docs/sandbox.md). Either way a notice the app
 started itself could not start the app again as the desktop user, and its report
-is in the device's private logs. So its process only reports the failure to the
-device's authority (`kReportWebViewFailure`,
+is in the device's private logs: the failure and its stack trace, which the process
+writes to standard error, in the app's device log (the authority's handle). The app
+writes no separate `PACKAGE.crash.log` there, since the logs directory is the
+authority's and an app identity cannot create files in it. So its process only
+reports the failure to the device's authority (`kReportWebViewFailure`,
 `compat/usb_storage/protected_app_failure.h`) and starts no notice of its own:
 
 - The request has no payload and every other field is zero. The authority
